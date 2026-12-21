@@ -30,11 +30,14 @@ use tokio_tungstenite::tungstenite::Message;
 struct TempDirGuard(PathBuf);
 impl TempDirGuard {
     fn new(prefix: &str) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos));
+        let dir =
+            std::env::temp_dir().join(format!("{prefix}_{}_{}_{}", std::process::id(), nanos, seq));
         std::fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }
@@ -1404,4 +1407,226 @@ async fn p0_2_r4_unknown_delivery_restart_frozen_turn_reconcile_and_orphan_side_
         .expect("human confirm committed");
     assert_eq!(resolved.status, SideEffectStatus::Committed);
     assert_eq!(resolved.business_executions, 1);
+}
+
+#[tokio::test]
+async fn p0_2_r5_regression_atomic_space_post_resolve_slots_and_duplicate_commit() {
+    let tmp = TempDirGuard::new("khora_p02_r5_reg");
+
+    // 1. Resolve frozen dispatch: BOTH ConfirmNotAppliedAllowRetry AND ConfirmCommitted must
+    //    release the stale active turn slot on the node (no 2-active leak).
+    let slot_db = tmp.path().join("slot.db");
+    let (host, engine, state, server) = spawn_live_hub(&slot_db).await;
+    let (_ws, _) = connect_and_register(&host, "n_win", "win_p02", vec![]).await;
+
+    // 1a. ConfirmNotAppliedAllowRetry releases old slot so retry leaves strictly 1 active turn.
+    let input_retry = ClientInputPayload {
+        space_id: "sp_ops".to_string(),
+        target_node_id: Some("n_win".to_string()),
+        input_type: 0,
+        content: "r5 retry slot".to_string(),
+    };
+    let first = engine
+        .reserve_client_input_dispatch(
+            "admin_0",
+            input_retry.clone(),
+            "r5-slot-retry",
+            state.now_ts(),
+        )
+        .expect("reserve 1");
+    let tid1 = first.turn_id.clone();
+    let (rep1, _) = engine
+        .reconcile_node_state("n_win", NodeReconcileRequest::default(), state.now_ts())
+        .expect("reconcile 1");
+    assert!(rep1.reconciled_frozen_unknown.contains(&tid1));
+    engine
+        .resolve_frozen_dispatch(
+            "r5-slot-retry",
+            "admin_0",
+            SideEffectHumanResolution::ConfirmNotAppliedAllowRetry,
+            state.now_ts(),
+        )
+        .expect("resolve allow retry");
+    assert!(engine.nodes().get_active_turn("n_win", &tid1).is_err());
+    let retry_out = state
+        .submit_and_dispatch_idempotent("admin_0", input_retry, Some("r5-slot-retry"))
+        .expect("retry dispatch");
+    assert!(retry_out.dispatch.is_some());
+    assert_ne!(retry_out.turn_id, tid1);
+    let active_turns = engine
+        .nodes()
+        .get_node("n_win")
+        .expect("get")
+        .expect("some")
+        .active_turns;
+    assert_eq!(active_turns.len(), 1);
+    assert_eq!(active_turns[0].turn_id, retry_out.turn_id);
+    // Complete the retried turn cleanly before testing ConfirmCommitted
+    engine
+        .handle_turn_done_with_flows(
+            "n_win",
+            TurnDonePayload {
+                turn_id: retry_out.turn_id,
+                status_code: 0,
+                output: "ok".to_string(),
+                usage: UsageStats::default(),
+                phases: Vec::new(),
+            },
+            state.now_ts(),
+        )
+        .expect("done retry");
+
+    // 1b. ConfirmCommitted also releases old slot AND persists TurnReceipt so replay is idempotent.
+    let input_commit = ClientInputPayload {
+        space_id: "sp_ops".to_string(),
+        target_node_id: Some("n_win".to_string()),
+        input_type: 0,
+        content: "r5 committed slot".to_string(),
+    };
+    let second = engine
+        .reserve_client_input_dispatch("admin_0", input_commit, "r5-slot-committed", state.now_ts())
+        .expect("reserve 2");
+    let tid2 = second.turn_id.clone();
+    let (rep2, _) = engine
+        .reconcile_node_state("n_win", NodeReconcileRequest::default(), state.now_ts())
+        .expect("reconcile 2");
+    assert!(rep2.reconciled_frozen_unknown.contains(&tid2));
+    engine
+        .resolve_frozen_dispatch(
+            "r5-slot-committed",
+            "admin_0",
+            SideEffectHumanResolution::ConfirmCommitted,
+            state.now_ts(),
+        )
+        .expect("resolve committed");
+    assert!(engine.nodes().get_active_turn("n_win", &tid2).is_err());
+    assert!(
+        engine
+            .reliability_ledger()
+            .get_turn_receipt(&tid2)
+            .is_some()
+    );
+    assert_eq!(
+        engine
+            .nodes()
+            .get_node("n_win")
+            .expect("get")
+            .expect("some")
+            .active_turns
+            .len(),
+        0
+    );
+    server.abort();
+
+    // 2. Duplicate identical commit acknowledgement keeps business_executions == 1 across restart.
+    let dup_db = tmp.path().join("dup_commit.db");
+    let eng_c1 = HubEngine::with_db_path(&dup_db).expect("db c1");
+    eng_c1.hydrate_from_store().expect("hydrate c1");
+    let req_c = SideEffectReserveRequest {
+        idempotency_key: "r5-commit-once".to_string(),
+        operation: "simulated_publish".to_string(),
+        node_id: "n_win".to_string(),
+        turn_id: Some("t_r5".to_string()),
+        space_id: Some("sp_ops".to_string()),
+        payload: json!({ "item": 7 }),
+        safety: RetrySafety::NonIdempotentUnknownFreeze,
+    };
+    assert!(matches!(
+        eng_c1.reserve_side_effect(&req_c, 10).expect("res"),
+        SideEffectReserveOutcome::ProceedExecute { .. }
+    ));
+    let ack = json!({ "published": 7 });
+    eng_c1
+        .commit_side_effect(&req_c.idempotency_key, None, ack.clone(), 11)
+        .expect("commit 1");
+    eng_c1
+        .commit_side_effect(&req_c.idempotency_key, None, ack, 12)
+        .expect("commit 2 idempotent");
+    assert_eq!(
+        eng_c1.commit_side_effect(
+            &req_c.idempotency_key,
+            None,
+            json!({ "published": 999 }),
+            13
+        ),
+        Err(ErrCode::InvalidPayload)
+    );
+    drop(eng_c1);
+    let eng_c2 = HubEngine::with_db_path(&dup_db).expect("db c2");
+    eng_c2.hydrate_from_store().expect("hydrate c2");
+    assert_eq!(
+        eng_c2
+            .get_side_effect(&req_c.idempotency_key)
+            .expect("rec")
+            .business_executions,
+        1
+    );
+    drop(eng_c2);
+
+    // 3. Atomic space_post & khora_speak receipt write failure rolls back event_log cleanly;
+    //    after restart and node switch, retry produces strictly 1 event!
+    let msg_db = tmp.path().join("atomic_msg.db");
+    let (host1, eng_m1, state_m1, srv1) = spawn_live_hub(&msg_db).await;
+    let (_ws1, _) = connect_and_register(&host1, "n_win", "win_p02", vec![]).await;
+    eng_m1.set_ext_write_fault_key(Some("ledger"));
+    let post_args = json!({
+        "space_id": "sp_ops",
+        "content": "r5 atomic post once",
+        "idempotency_key": "r5-atomic-post"
+    });
+    let (_, first_post) = mcp_call_p02(
+        &format!("http://{host1}"),
+        "win_p02",
+        "khora_space_post",
+        post_args.clone(),
+    )
+    .await;
+    assert_eq!(first_post["result"]["isError"], json!(true));
+    assert_eq!(
+        eng_m1
+            .poll_space_events("n_win", TokenRole::Node, "sp_ops", None, 50)
+            .expect("poll")
+            .into_iter()
+            .filter(|e| e.payload["delta"] == post_args["content"])
+            .count(),
+        0
+    );
+    eng_m1.set_ext_write_fault_key(None);
+    srv1.abort();
+    drop(state_m1);
+    drop(eng_m1);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let (host2, eng_m2, _state_m2, srv2) = spawn_live_hub(&msg_db).await;
+    let (_ws2, _) = connect_and_register(&host2, "n_mac", "mac_p02", vec![]).await;
+    let (_, second_post) = mcp_call_p02(
+        &format!("http://{host2}"),
+        "mac_p02",
+        "khora_space_post",
+        post_args.clone(),
+    )
+    .await;
+    assert_eq!(second_post["result"]["isError"], json!(false));
+    let (_, third_post) = mcp_call_p02(
+        &format!("http://{host2}"),
+        "mac_p02",
+        "khora_space_post",
+        post_args.clone(),
+    )
+    .await;
+    assert_eq!(third_post["result"]["isError"], json!(false));
+    assert_eq!(
+        third_post["result"]["structuredContent"]["idempotent_replay"],
+        json!(true)
+    );
+    assert_eq!(
+        eng_m2
+            .poll_space_events("n_mac", TokenRole::Node, "sp_ops", None, 50)
+            .expect("poll2")
+            .into_iter()
+            .filter(|e| e.payload["delta"] == post_args["content"])
+            .count(),
+        1
+    );
+    srv2.abort();
 }

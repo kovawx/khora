@@ -31,11 +31,14 @@ use tokio_tungstenite::tungstenite::Message;
 struct TempDirGuard(PathBuf);
 impl TempDirGuard {
     fn new(prefix: &str) -> Self {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let seq = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("{prefix}_{}_{}", std::process::id(), nanos));
+        let dir =
+            std::env::temp_dir().join(format!("{prefix}_{}_{}_{}", std::process::id(), nanos, seq));
         fs::create_dir_all(&dir).expect("create temp dir");
         Self(dir)
     }
@@ -2194,4 +2197,261 @@ async fn p0_1_r4_regression_second_wake_partial_build_same_second_conflict_and_l
             .expect("sweep after late confirm"),
         0
     );
+}
+
+#[tokio::test]
+async fn p0_1_r5_regression_progress_with_history_conflicting_ack_and_stop_failed_limit() {
+    let base_ts = 1_797_950_000_i64;
+    let engine = Arc::new(HubEngine::new().expect("engine"));
+    engine
+        .set_stall_policy(StallPolicyConfig {
+            post_command_stall_sec: 120,
+            telemetry_stale_sec: 90,
+            wake_grace_sec: 60,
+            generic_stall_alert_sec: 600,
+            recovery_confirm_timeout_sec: 60,
+            max_recovery_attempts_per_turn: 2,
+            max_recovery_attempts_per_node: 5,
+            node_recovery_window_sec: 3_600,
+        })
+        .expect("policy");
+    engine
+        .spaces()
+        .create_space(Space {
+            space_id: "sp_r5".to_string(),
+            space_type: SpaceType::DynamicGroup,
+            gov_policy: GovPolicy::Autonomous,
+            member_ids: vec!["n_r5".to_string()],
+            shared_mem_scope_id: "mem_r5".to_string(),
+            stage_hint: None,
+            max_turns: 50,
+            token_budget_cap: 100_000,
+            on_close_archive_mode: 0,
+        })
+        .expect("space");
+    engine
+        .nodes()
+        .upsert_profile(NodeMeta {
+            node_id: "n_r5".to_string(),
+            meta_version: 1,
+            lifecycle_state: LifecycleState::Offline,
+            reason_code: ReasonCode::Normal,
+            feature_flags: FeatureFlags::empty(),
+            contract: NodeContract {
+                cap_codes: vec![1],
+                effective_ctx_tokens: 32_000,
+                protocol_caps: PROTOCOL_CAP_TARGETED_TURN_RECOVERY,
+                allowed_tools: vec!["fs.read".to_string()],
+                approval_required_tools: Vec::new(),
+                idle_sleep_sec: 300,
+                token_budget_daily: 500_000,
+            },
+            empirical: EmpiricalStats::default(),
+            core_payload: CorePayload::default(),
+            metrics: BTreeMap::new(),
+            metric_rules: Vec::new(),
+            runtime_control: None,
+            capability_note: None,
+        })
+        .expect("upsert");
+    engine
+        .handle_node_register(
+            RegisterPayload {
+                node_id: "n_r5".to_string(),
+                node_kind: NodeKind::ExternalAdapter,
+                cached_meta_version: 0,
+                local_tools: vec!["fs.read".to_string()],
+                quota_ratio: 1.0,
+                load_ratio: 0.1,
+                security_policy: None,
+            },
+            base_ts,
+        )
+        .expect("reg");
+    let tokens = Arc::new(TokenStore::new());
+    tokens
+        .insert_token("adm_r5", "admin_0", TokenRole::Admin)
+        .expect("adm");
+    tokens
+        .insert_token("node_r5", "n_r5", TokenRole::Node)
+        .expect("node");
+    let state = Arc::new(HubState::new(Arc::clone(&engine), tokens));
+    let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(16);
+    state.bind_node_conn("n_r5", 1, ws_tx).expect("bind");
+
+    let disp = engine
+        .submit_client_input(
+            "admin_0",
+            ClientInputPayload {
+                space_id: "sp_r5".to_string(),
+                target_node_id: Some("n_r5".to_string()),
+                input_type: 0,
+                content: "r5 recovery safety test".to_string(),
+            },
+            base_ts,
+        )
+        .expect("disp");
+    let t1 = disp.payload.turn_id;
+
+    // 1. Initial historical command completion -> stalled at seq 11
+    let t_cmd_done = base_ts + 100;
+    let t_stalled = t_cmd_done + 3_000;
+    engine
+        .ingest_execution_telemetry(
+            "n_r5",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(t_cmd_done),
+                progress_seq: Some(10),
+                reported_at: Some(t_stalled),
+                ..Default::default()
+            },
+            t_stalled,
+        )
+        .expect("init stall");
+    engine
+        .ingest_execution_telemetry(
+            "n_r5",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                progress_seq: Some(11),
+                reported_at: Some(t_stalled + 10),
+                ..Default::default()
+            },
+            t_stalled + 10,
+        )
+        .expect("seq 11");
+
+    // 2. Progress 11 -> 12 accompanied by revised historical command timestamp MUST reset 120s window!
+    let t_later = t_stalled + 400;
+    engine
+        .ingest_execution_telemetry(
+            "n_r5",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(t_cmd_done + 1),
+                progress_seq: Some(12),
+                reported_at: Some(t_later),
+                ..Default::default()
+            },
+            t_later,
+        )
+        .expect("seq 12 with history");
+    let view_1s = engine
+        .describe_node_execution("n_r5", t_later + 1)
+        .expect("view 1s");
+    assert_eq!(view_1s.activity, ExecutionActivityKind::ModelWaiting);
+    let (r_no_kill, _) = state
+        .recover_stalled_turn("admin_0", "n_r5", &t1, None, None, true, t_later + 1)
+        .expect("no kill 1s");
+    assert!(!r_no_kill.pending_confirmation);
+    assert!(ws_rx.try_recv().is_err());
+
+    // 3. After full silence window, conflicting TargetStopped with active_child_processes=2
+    //    MUST preserve occupancy, escalate to human, and count as 1 attempt.
+    let t_stall2 = t_later + 200;
+    engine
+        .ingest_execution_telemetry(
+            "n_r5",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(t_cmd_done + 1),
+                reported_at: Some(t_stall2),
+                ..Default::default()
+            },
+            t_stall2,
+        )
+        .expect("stall2");
+    let (p1, _) = state
+        .recover_stalled_turn("admin_0", "n_r5", &t1, None, None, true, t_stall2 + 1)
+        .expect("p1");
+    assert!(p1.pending_confirmation);
+    let req1 = p1.recovery_request_id.expect("req1");
+    assert!(ws_rx.try_recv().is_ok());
+
+    let (conf_conflict, _) = state
+        .confirm_stalled_turn_recovery(
+            "n_r5",
+            "n_r5",
+            &khora_core::TurnRecoveryConfirmation {
+                target_turn_id: t1.clone(),
+                recovery_request_id: req1,
+                observed_progress_seq: Some(12),
+                command_exit_code: Some(0),
+                active_child_processes: Some(2),
+                result_code: RecoveryConfirmationCode::TargetStopped,
+            },
+            t_stall2 + 2,
+        )
+        .expect("conflict confirm");
+    assert!(!conf_conflict.recovered);
+    assert!(conf_conflict.escalated_to_human);
+    assert_eq!(
+        conf_conflict.outcome,
+        RecoveryActionOutcome::EscalatedInsufficientEvidence
+    );
+    assert!(engine.nodes().get_active_turn("n_r5", &t1).is_ok());
+
+    // 4. Subsequent StopFailed counts as attempt #2 -> further requests hit AttemptLimitReached
+    //    and emit ZERO additional frames!
+    engine
+        .ingest_execution_telemetry(
+            "n_r5",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(t_cmd_done + 1),
+                reported_at: Some(t_stall2 + 5),
+                ..Default::default()
+            },
+            t_stall2 + 5,
+        )
+        .expect("refresh zero children");
+    let (p2, _) = state
+        .recover_stalled_turn("admin_0", "n_r5", &t1, None, None, true, t_stall2 + 6)
+        .expect("p2");
+    assert!(p2.pending_confirmation);
+    let req2 = p2.recovery_request_id.expect("req2");
+    assert!(ws_rx.try_recv().is_ok());
+
+    let (conf_fail, _) = state
+        .confirm_stalled_turn_recovery(
+            "n_r5",
+            "n_r5",
+            &khora_core::TurnRecoveryConfirmation {
+                target_turn_id: t1.clone(),
+                recovery_request_id: req2,
+                observed_progress_seq: Some(12),
+                command_exit_code: Some(0),
+                active_child_processes: Some(0),
+                result_code: RecoveryConfirmationCode::StopFailed,
+            },
+            t_stall2 + 7,
+        )
+        .expect("stop failed confirm");
+    assert!(!conf_fail.recovered);
+    assert!(conf_fail.escalated_to_human);
+
+    let (p3, _) = state
+        .recover_stalled_turn("admin_0", "n_r5", &t1, None, None, true, t_stall2 + 8)
+        .expect("p3 limit");
+    assert!(!p3.pending_confirmation);
+    assert!(p3.escalated_to_human);
+    assert_eq!(
+        p3.outcome,
+        RecoveryActionOutcome::EscalatedAttemptLimitReached
+    );
+    assert!(ws_rx.try_recv().is_err());
 }

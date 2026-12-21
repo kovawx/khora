@@ -403,6 +403,7 @@ pub type ReliabilityTurnsSnapshot = (
 /// Snapshot tuple returned when resolving an uncertain dispatch key.
 pub type ResolvedDispatchSnapshot = (
     DispatchKeyRecord,
+    Vec<TurnReceipt>,
     Vec<PersistedInFlightTurn>,
     HashMap<String, DispatchKeyRecord>,
 );
@@ -759,13 +760,25 @@ impl ReliabilityLedger {
         let turn_id = {
             let rec = state
                 .dispatch_keys
-                .get_mut(key)
+                .get(key)
                 .ok_or(ErrCode::InvalidPayload)?;
             if !matches!(
                 rec.delivery_status,
                 DispatchDeliveryStatus::Reserved | DispatchDeliveryStatus::UnknownFrozen
             ) {
                 return Err(ErrCode::InvalidPayload);
+            }
+            rec.turn_id.clone()
+        };
+        let removed_in_flight = state.in_flight_turns.remove(&turn_id);
+        let (node_id_opt, space_id_opt) = {
+            let rec = state
+                .dispatch_keys
+                .get_mut(key)
+                .ok_or(ErrCode::InternalError)?;
+            if let Some(ref inf) = removed_in_flight {
+                rec.node_id.get_or_insert_with(|| inf.node_id.clone());
+                rec.space_id.get_or_insert_with(|| inf.space_id.clone());
             }
             rec.delivery_status = match resolution {
                 SideEffectHumanResolution::ConfirmCommitted => DispatchDeliveryStatus::Completed,
@@ -774,9 +787,38 @@ impl ReliabilityLedger {
                 }
             };
             rec.updated_at = now_ts;
-            rec.turn_id.clone()
+            (rec.node_id.clone(), rec.space_id.clone())
         };
-        state.in_flight_turns.remove(&turn_id);
+        if resolution == SideEffectHumanResolution::ConfirmCommitted
+            && !state.turn_receipts.contains_key(&turn_id)
+        {
+            if state.turn_receipts.len() >= MAX_TURN_RECEIPTS
+                && let Some(oldest_id) = state
+                    .turn_receipts
+                    .values()
+                    .min_by_key(|r| r.committed_at)
+                    .map(|r| r.turn_id.clone())
+            {
+                state.turn_receipts.remove(&oldest_id);
+            }
+            let receipt_node = node_id_opt.unwrap_or_default();
+            let receipt_space = space_id_opt.unwrap_or_default();
+            state.turn_receipts.insert(
+                turn_id.clone(),
+                TurnReceipt {
+                    turn_id: turn_id.clone(),
+                    node_id: receipt_node,
+                    space_id: receipt_space,
+                    status_code: 0,
+                    output_hash: compute_stable_hash_hex(&format!(
+                        "human_confirmed_committed:{turn_id}"
+                    )),
+                    usage: UsageStats::default(),
+                    committed_at: now_ts,
+                    duplicate_replay_count: 0,
+                },
+            );
+        }
         let updated = state
             .dispatch_keys
             .get(key)
@@ -784,6 +826,7 @@ impl ReliabilityLedger {
             .ok_or(ErrCode::InternalError)?;
         Ok((
             updated,
+            state.turn_receipts.values().cloned().collect(),
             state.in_flight_turns.values().cloned().collect(),
             state.dispatch_keys.clone(),
         ))
@@ -1000,6 +1043,11 @@ impl ReliabilityLedger {
     }
 
     /// Commits a reserved `InFlight` side effect after the business effect succeeded once.
+    ///
+    /// Duplicate identical commit acknowledgements on an already-`Committed` record are treated
+    /// idempotently without incrementing `business_executions`; conflicting commit payloads or
+    /// commits against non-`InFlight` states (`UnknownFrozen`, `HumanConfirmedNotApplied`) are
+    /// rejected with `ErrCode::InvalidPayload`.
     pub fn commit_side_effect(
         &self,
         idempotency_key: &str,
@@ -1012,15 +1060,31 @@ impl ReliabilityLedger {
             .side_effects
             .get_mut(idempotency_key)
             .ok_or(ErrCode::InvalidPayload)?;
-        rec.status = SideEffectStatus::Committed;
-        rec.business_executions = rec.business_executions.saturating_add(1);
-        rec.external_ref = external_ref;
-        rec.result = Some(result);
-        rec.freeze_reason = None;
-        rec.updated_at = now_ts;
-        let cloned = rec.clone();
-        let snapshot = state.side_effects.values().cloned().collect();
-        Ok((cloned, snapshot))
+        match rec.status {
+            SideEffectStatus::Committed => {
+                if rec.external_ref == external_ref && rec.result.as_ref() == Some(&result) {
+                    let cloned = rec.clone();
+                    let snapshot = state.side_effects.values().cloned().collect();
+                    Ok((cloned, snapshot))
+                } else {
+                    Err(ErrCode::InvalidPayload)
+                }
+            }
+            SideEffectStatus::InFlight => {
+                rec.status = SideEffectStatus::Committed;
+                rec.business_executions = rec.business_executions.saturating_add(1);
+                rec.external_ref = external_ref;
+                rec.result = Some(result);
+                rec.freeze_reason = None;
+                rec.updated_at = now_ts;
+                let cloned = rec.clone();
+                let snapshot = state.side_effects.values().cloned().collect();
+                Ok((cloned, snapshot))
+            }
+            SideEffectStatus::UnknownFrozen | SideEffectStatus::HumanConfirmedNotApplied => {
+                Err(ErrCode::InvalidPayload)
+            }
+        }
     }
 
     /// Marks an `InFlight` side effect whose transport/confirmation failed with unknown outcome.
@@ -1369,7 +1433,7 @@ mod tests {
             keys.get("disp-unknown-1").map(|r| r.delivery_status),
             Some(DispatchDeliveryStatus::UnknownFrozen)
         );
-        let (res_disp, rem_inf, _) = restarted.resolve_frozen_dispatch(
+        let (res_disp, _receipts, rem_inf, _) = restarted.resolve_frozen_dispatch(
             "disp-unknown-1",
             SideEffectHumanResolution::ConfirmNotAppliedAllowRetry,
             220,
@@ -1379,6 +1443,41 @@ mod tests {
             DispatchDeliveryStatus::DeliveryFailed
         );
         assert!(rem_inf.is_empty());
+
+        // Duplicate identical commit acknowledgement must NOT increment business_executions.
+        let req_dup = SideEffectReserveRequest {
+            idempotency_key: "dup-commit-key".to_string(),
+            operation: "simulated_publish".to_string(),
+            node_id: "n_win".to_string(),
+            turn_id: None,
+            space_id: Some("sp_ops".to_string()),
+            payload: serde_json::json!({ "item": 42 }),
+            safety: RetrySafety::NonIdempotentUnknownFreeze,
+        };
+        assert!(matches!(
+            restarted.reserve_side_effect(&req_dup, 300)?.0,
+            SideEffectReserveOutcome::ProceedExecute { .. }
+        ));
+        let ack = serde_json::json!({ "published": 42 });
+        let (c1, _) = restarted.commit_side_effect(
+            "dup-commit-key",
+            Some("ext_42".to_string()),
+            ack.clone(),
+            301,
+        )?;
+        assert_eq!(c1.business_executions, 1);
+        let (c2, _) =
+            restarted.commit_side_effect("dup-commit-key", Some("ext_42".to_string()), ack, 302)?;
+        assert_eq!(c2.business_executions, 1);
+        assert_eq!(
+            restarted.commit_side_effect(
+                "dup-commit-key",
+                Some("ext_42".to_string()),
+                serde_json::json!({ "published": 999 }),
+                303,
+            ),
+            Err(ErrCode::InvalidPayload)
+        );
         Ok(())
     }
 }

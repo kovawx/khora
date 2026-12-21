@@ -2215,6 +2215,61 @@ impl SqliteMemoryStore {
         Ok(())
     }
 
+    /// Atomically appends an immutable `event_log` record and upserts one or more
+    /// `(namespace, key, data)` external documents within a single SQLite transaction so a
+    /// business event and its idempotency receipt either commit together or roll back together.
+    pub fn append_event_and_put_ext_docs(
+        &mut self,
+        record: &EventLogRecord,
+        docs: &[(&str, &str, &serde_json::Value)],
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
+        if record.event_id.trim().is_empty() || record.actor_id.trim().is_empty() {
+            return Err(ErrCode::InvalidPayload);
+        }
+        let payload_json =
+            serde_json::to_string(&record.payload).map_err(|_| ErrCode::InvalidPayload)?;
+        let mut encoded = Vec::with_capacity(docs.len());
+        for (namespace, key, data) in docs {
+            if namespace.trim().is_empty() || key.trim().is_empty() {
+                return Err(ErrCode::InvalidPayload);
+            }
+            let data_json = serde_json::to_string(data).map_err(|_| ErrCode::InvalidPayload)?;
+            encoded.push((*namespace, *key, data_json));
+        }
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|_| ErrCode::InternalError)?;
+        tx.execute(
+            "INSERT INTO event_log (event_id, space_id, actor_id, op, payload_json, ts)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                record.event_id,
+                record.space_id,
+                record.actor_id,
+                i64::from(record.op as u16),
+                payload_json,
+                record.ts,
+            ],
+        )
+        .map_err(|_| ErrCode::InternalError)?;
+        for (namespace, key, data_json) in &encoded {
+            tx.execute(
+                "INSERT INTO ext_documents (namespace, doc_key, version, data_json, updated_at)
+                 VALUES (?1, ?2, 1, ?3, ?4)
+                 ON CONFLICT(namespace, doc_key) DO UPDATE SET
+                    version = ext_documents.version + 1,
+                    data_json = excluded.data_json,
+                    updated_at = excluded.updated_at",
+                params![namespace, key, data_json, now_ts],
+            )
+            .map_err(|_| ErrCode::InternalError)?;
+        }
+        tx.commit().map_err(|_| ErrCode::InternalError)?;
+        Ok(())
+    }
+
     /// Fetches a single opaque external JSON document by `(namespace, key)`.
     pub fn get_ext_doc(&self, namespace: &str, key: &str) -> Result<Option<ExtDocument>, ErrCode> {
         let row_opt = self
@@ -3997,6 +4052,54 @@ mod tests {
             1_100,
         )?;
         assert_eq!(win_recall.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn append_event_and_put_ext_docs_rolls_back_atomically_on_trigger_abort()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut store = SqliteMemoryStore::open_in_memory()?;
+        store.put_ext_doc(
+            "khora.side_effects",
+            "ledger",
+            &serde_json::json!({ "records": [{ "business_executions": 0 }] }),
+            10,
+        )?;
+        store.conn.execute_batch(
+            r#"CREATE TRIGGER fail_receipt BEFORE UPDATE ON ext_documents
+               WHEN NEW.namespace='khora.side_effects' AND NEW.doc_key='ledger'
+               AND instr(NEW.data_json,'"business_executions":1')>0
+               BEGIN SELECT RAISE(ABORT,'isolated receipt fault'); END;"#,
+        )?;
+        let ev = EventLogRecord {
+            event_id: "ev_atomic_1".to_string(),
+            space_id: Some("sp_ops".to_string()),
+            actor_id: "n_win".to_string(),
+            op: OpCode::TurnStreamBroadcast,
+            payload: serde_json::json!({ "delta": "atomic message" }),
+            ts: 11,
+        };
+        let committed_doc = serde_json::json!({ "records": [{ "business_executions": 1 }] });
+        let err = store.append_event_and_put_ext_docs(
+            &ev,
+            &[("khora.side_effects", "ledger", &committed_doc)],
+            11,
+        );
+        assert_eq!(err, Err(ErrCode::InternalError));
+        // Event log MUST have rolled back together with ext_documents!
+        assert!(store.poll_events(Some("sp_ops"), None, 50)?.is_empty());
+
+        store.conn.execute_batch("DROP TRIGGER fail_receipt;")?;
+        store.append_event_and_put_ext_docs(
+            &ev,
+            &[("khora.side_effects", "ledger", &committed_doc)],
+            12,
+        )?;
+        assert_eq!(store.poll_events(Some("sp_ops"), None, 50)?.len(), 1);
+        let doc = store
+            .get_ext_doc("khora.side_effects", "ledger")?
+            .ok_or(ErrCode::InternalError)?;
+        assert_eq!(doc.data, committed_doc);
         Ok(())
     }
 }

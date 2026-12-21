@@ -7180,7 +7180,9 @@ impl HubEngine {
     ///
     /// Both MCP `khora_space_post` and world tool `khora.space_post` share this single path so
     /// duplicate retries (same node, cross-node, concurrent, or post-restart) emit strictly ONE
-    /// space event and return the committed `event_id`.
+    /// space event and return the committed `event_id`. The `event_log` insert and the committed
+    /// side-effect ledger update execute inside ONE atomic SQLite transaction, and `op=403` is
+    /// broadcast only after the transaction commits.
     #[allow(clippy::too_many_arguments)]
     pub fn post_space_event_idempotent(
         &self,
@@ -7232,26 +7234,50 @@ impl HubEngine {
             }
             SideEffectReserveOutcome::InFlightConflict { .. } => Err(ErrCode::NodeUnavailable),
             SideEffectReserveOutcome::ProceedExecute { .. } => {
-                let event_id = match self
-                    .post_space_event(actor_id, actor_role, space_id, turn_id, content, now_ts)
-                {
-                    Ok(eid) => eid,
-                    Err(err) => {
-                        let _ = self.mark_side_effect_unknown(
-                            idem_key,
-                            "space_post_failed_before_commit",
-                            now_ts,
-                        );
-                        return Err(err);
-                    }
+                let event_id = self.next_event_id();
+                let stream_payload = TurnStreamPayload {
+                    turn_id: turn_id.unwrap_or_else(|| event_id.clone()),
+                    space_id: space_id.to_string(),
+                    node_id: actor_id.to_string(),
+                    event_kind: StreamEventKind::Done,
+                    phase_code: PhaseCode::OutputDelta,
+                    status_code: Some(0),
+                    delta: content,
+                    usage: None,
                 };
-                self.commit_side_effect(
+                let log_payload =
+                    serde_json::to_value(&stream_payload).map_err(|_| ErrCode::InternalError)?;
+                let event_record = EventLogRecord {
+                    event_id: event_id.clone(),
+                    space_id: Some(space_id.to_string()),
+                    actor_id: actor_id.to_string(),
+                    op: OpCode::TurnStreamBroadcast,
+                    payload: log_payload,
+                    ts: now_ts,
+                };
+
+                let prev_effects = self.reliability.snapshot_side_effects();
+                let (committed, snapshot) = self.reliability.commit_side_effect(
                     idem_key,
                     Some(event_id.clone()),
                     json!({ "event_id": event_id, "space_id": space_id }),
                     now_ts,
                 )?;
-                Ok((event_id, false, 1))
+                if let Err(err) =
+                    self.append_event_and_persist_side_effects(&event_record, &snapshot, now_ts)
+                {
+                    self.reliability.restore_side_effects(prev_effects);
+                    // Atomic SQLite transaction rolled back BOTH `event_log` and `ext_documents`,
+                    // so zero business events were persisted; clear the aborted InFlight entry.
+                    let _ = self.mark_side_effect_unknown(
+                        idem_key,
+                        "space_post_atomic_commit_aborted",
+                        now_ts,
+                    );
+                    return Err(err);
+                }
+                self.events.publish_turn_stream(stream_payload);
+                Ok((event_id, false, committed.business_executions))
             }
         }
     }
@@ -9656,89 +9682,6 @@ impl HubEngine {
                     return Err(ErrCode::SpaceNotFoundOrNotMember);
                 }
 
-                let idem_key = parsed
-                    .idempotency_key
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                let _idem_guard = if idem_key.is_some() {
-                    Some(
-                        self.idempotent_post_lock
-                            .lock()
-                            .map_err(|_| ErrCode::InternalError)?,
-                    )
-                } else {
-                    None
-                };
-                if let Some(ref key) = idem_key {
-                    let reserve = self.reserve_side_effect(
-                        &SideEffectReserveRequest {
-                            idempotency_key: key.clone(),
-                            operation: "khora_speak".to_string(),
-                            node_id: node_id.to_string(),
-                            turn_id: Some(turn_id.to_string()),
-                            space_id: Some(target_space_id.to_string()),
-                            payload: json!({
-                                "space_id": target_space_id,
-                                "content": content,
-                                "mention_node_id": parsed.mention_node_id,
-                                "mention_node_ids": parsed.mention_node_ids,
-                                "expect_reply": parsed.expect_reply,
-                            }),
-                            safety: RetrySafety::Idempotent,
-                        },
-                        now_ts,
-                    )?;
-                    match reserve {
-                        SideEffectReserveOutcome::ReplayedCommitted { record } => {
-                            let mut val = record.result.unwrap_or_else(|| {
-                                json!({
-                                    "executed_by_hub": true,
-                                    "event_id": record.external_ref,
-                                    "space_id": target_space_id,
-                                })
-                            });
-                            if let Some(obj) = val.as_object_mut() {
-                                obj.insert("idempotent_replay".to_string(), json!(true));
-                                obj.insert(
-                                    "business_executions".to_string(),
-                                    json!(record.business_executions),
-                                );
-                            }
-                            return Ok((val, Vec::new()));
-                        }
-                        SideEffectReserveOutcome::FrozenPendingHumanVerification { .. } => {
-                            return Err(ErrCode::ApprovalPending);
-                        }
-                        SideEffectReserveOutcome::InFlightConflict { .. } => {
-                            return Err(ErrCode::NodeUnavailable);
-                        }
-                        SideEffectReserveOutcome::ProceedExecute { .. } => {}
-                    }
-                }
-
-                let event_id = match self.post_space_event(
-                    node_id,
-                    role,
-                    target_space_id,
-                    Some(turn_id.to_string()),
-                    content.to_string(),
-                    now_ts,
-                ) {
-                    Ok(eid) => eid,
-                    Err(err) => {
-                        if let Some(ref key) = idem_key {
-                            let _ = self.mark_side_effect_unknown(
-                                key,
-                                "khora_speak_failed_before_commit",
-                                now_ts,
-                            );
-                        }
-                        return Err(err);
-                    }
-                };
-
                 let mut explicit_mentions: Vec<String> = Vec::new();
                 if let Some(m) = parsed
                     .mention_node_id
@@ -9812,14 +9755,11 @@ impl HubEngine {
                 let should_reply = parsed.expect_reply.unwrap_or(has_any_mention);
                 let is_auto_mention_only =
                     explicit_mentions.is_empty() && !auto_detected_mentions.is_empty();
-
                 let autonomy_paused = self.is_autonomy_paused();
-                let mut dispatches = Vec::new();
-                let mut dispatched_to: Option<String> = None;
-                let mut dispatched_peers: Vec<String> = Vec::new();
-                let mut reply_turn_id: Option<String> = None;
 
-                if should_reply && !autonomy_paused {
+                // Validate reply governance and explicit mention targets BEFORE reserving side
+                // effects or writing any space event.
+                let chosen_peers: Vec<String> = if should_reply && !autonomy_paused {
                     let direct_public_mention =
                         space.space_type == SpaceType::GlobalPublic && has_any_mention;
                     if space.gov_policy != GovPolicy::Autonomous
@@ -9828,7 +9768,7 @@ impl HubEngine {
                     {
                         return Err(ErrCode::PermissionDenied);
                     }
-                    let chosen_peers: Vec<String> = if !explicit_mentions.is_empty() {
+                    if !explicit_mentions.is_empty() {
                         let mut out = Vec::new();
                         for target in explicit_mentions {
                             if target == node_id {
@@ -9871,49 +9811,154 @@ impl HubEngine {
                             }
                         }
                         best_peer.into_iter().map(|(_, id)| id).collect()
-                    };
+                    }
+                } else {
+                    Vec::new()
+                };
 
-                    for peer_id in chosen_peers {
-                        match self.submit_client_input(
-                            node_id,
-                            ClientInputPayload {
-                                space_id: target_space_id.to_string(),
-                                target_node_id: Some(peer_id.clone()),
-                                input_type: 1,
-                                content: content.to_string(),
-                            },
-                            now_ts,
-                        ) {
-                            Ok(mut dispatch) => {
-                                if is_auto_mention_only {
-                                    let no_loop_hint = "peer_chat_reply: reply concisely in 1-2 sentences; do not call khora_speak with expect_reply=true unless further collaboration is needed";
-                                    dispatch.payload.stage_hint =
-                                        Some(match dispatch.payload.stage_hint.take() {
-                                            Some(existing) if !existing.trim().is_empty() => {
-                                                format!("{no_loop_hint} | {existing}")
-                                            }
-                                            _ => no_loop_hint.to_string(),
-                                        });
-                                }
-                                let _ = self.observe_peer_handoff(
-                                    target_space_id,
-                                    node_id,
-                                    &peer_id,
-                                    now_ts,
+                let idem_key = parsed
+                    .idempotency_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let _idem_guard = if idem_key.is_some() {
+                    Some(
+                        self.idempotent_post_lock
+                            .lock()
+                            .map_err(|_| ErrCode::InternalError)?,
+                    )
+                } else {
+                    None
+                };
+                if let Some(ref key) = idem_key {
+                    let reserve = self.reserve_side_effect(
+                        &SideEffectReserveRequest {
+                            idempotency_key: key.clone(),
+                            operation: "khora_speak".to_string(),
+                            node_id: node_id.to_string(),
+                            turn_id: Some(turn_id.to_string()),
+                            space_id: Some(target_space_id.to_string()),
+                            payload: json!({
+                                "space_id": target_space_id,
+                                "content": content,
+                                "mention_node_id": parsed.mention_node_id,
+                                "mention_node_ids": parsed.mention_node_ids,
+                                "expect_reply": parsed.expect_reply,
+                            }),
+                            safety: RetrySafety::Idempotent,
+                        },
+                        now_ts,
+                    )?;
+                    match reserve {
+                        SideEffectReserveOutcome::ReplayedCommitted { record } => {
+                            let mut val = record.result.unwrap_or_else(|| {
+                                json!({
+                                    "executed_by_hub": true,
+                                    "event_id": record.external_ref,
+                                    "space_id": target_space_id,
+                                })
+                            });
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("idempotent_replay".to_string(), json!(true));
+                                obj.insert(
+                                    "business_executions".to_string(),
+                                    json!(record.business_executions),
                                 );
-                                if dispatched_to.is_none() {
-                                    dispatched_to = Some(peer_id.clone());
-                                    reply_turn_id = Some(dispatch.payload.turn_id.clone());
-                                }
-                                dispatched_peers.push(peer_id);
-                                dispatches.push(dispatch);
                             }
-                            Err(err) => {
-                                // Only fail hard if an explicit single mention failed; auto-detected
-                                // secondary peers that are busy/offline are skipped gracefully.
-                                if !is_auto_mention_only && dispatched_peers.is_empty() {
-                                    return Err(err);
+                            return Ok((val, Vec::new()));
+                        }
+                        SideEffectReserveOutcome::FrozenPendingHumanVerification { .. } => {
+                            return Err(ErrCode::ApprovalPending);
+                        }
+                        SideEffectReserveOutcome::InFlightConflict { .. } => {
+                            return Err(ErrCode::NodeUnavailable);
+                        }
+                        SideEffectReserveOutcome::ProceedExecute { .. } => {}
+                    }
+                }
+
+                let event_id = self.next_event_id();
+                let stream_payload = TurnStreamPayload {
+                    turn_id: turn_id.to_string(),
+                    space_id: target_space_id.to_string(),
+                    node_id: node_id.to_string(),
+                    event_kind: StreamEventKind::Done,
+                    phase_code: PhaseCode::OutputDelta,
+                    status_code: Some(0),
+                    delta: content.to_string(),
+                    usage: None,
+                };
+                let log_payload =
+                    serde_json::to_value(&stream_payload).map_err(|_| ErrCode::InternalError)?;
+                let event_record = EventLogRecord {
+                    event_id: event_id.clone(),
+                    space_id: Some(target_space_id.to_string()),
+                    actor_id: node_id.to_string(),
+                    op: OpCode::TurnStreamBroadcast,
+                    payload: log_payload,
+                    ts: now_ts,
+                };
+
+                let mut dispatches = Vec::new();
+                let mut created_peer_turns: Vec<(String, String)> = Vec::new();
+                let mut dispatched_to: Option<String> = None;
+                let mut dispatched_peers: Vec<String> = Vec::new();
+                let mut reply_turn_id: Option<String> = None;
+
+                for peer_id in chosen_peers {
+                    match self.submit_client_input(
+                        node_id,
+                        ClientInputPayload {
+                            space_id: target_space_id.to_string(),
+                            target_node_id: Some(peer_id.clone()),
+                            input_type: 1,
+                            content: content.to_string(),
+                        },
+                        now_ts,
+                    ) {
+                        Ok(mut dispatch) => {
+                            if is_auto_mention_only {
+                                let no_loop_hint = "peer_chat_reply: reply concisely in 1-2 sentences; do not call khora_speak with expect_reply=true unless further collaboration is needed";
+                                dispatch.payload.stage_hint =
+                                    Some(match dispatch.payload.stage_hint.take() {
+                                        Some(existing) if !existing.trim().is_empty() => {
+                                            format!("{no_loop_hint} | {existing}")
+                                        }
+                                        _ => no_loop_hint.to_string(),
+                                    });
+                            }
+                            let _ = self.observe_peer_handoff(
+                                target_space_id,
+                                node_id,
+                                &peer_id,
+                                now_ts,
+                            );
+                            if dispatched_to.is_none() {
+                                dispatched_to = Some(peer_id.clone());
+                                reply_turn_id = Some(dispatch.payload.turn_id.clone());
+                            }
+                            created_peer_turns
+                                .push((peer_id.clone(), dispatch.payload.turn_id.clone()));
+                            dispatched_peers.push(peer_id);
+                            dispatches.push(dispatch);
+                        }
+                        Err(err) => {
+                            // Only fail hard if an explicit single mention failed; auto-detected
+                            // secondary peers that are busy/offline are skipped gracefully.
+                            if !is_auto_mention_only && dispatched_peers.is_empty() {
+                                for (pid, tid) in &created_peer_turns {
+                                    let _ = self.nodes.force_cancel_single_turn(pid, tid, now_ts);
+                                    let _ = self.reliability.remove_in_flight(tid);
                                 }
+                                if let Some(ref key) = idem_key {
+                                    let _ = self.mark_side_effect_unknown(
+                                        key,
+                                        "khora_speak_peer_dispatch_failed",
+                                        now_ts,
+                                    );
+                                }
+                                return Err(err);
                             }
                         }
                     }
@@ -9930,13 +9975,32 @@ impl HubEngine {
                     "autonomy_paused": autonomy_paused,
                 });
                 if let Some(ref key) = idem_key {
-                    self.commit_side_effect(
+                    let prev_effects = self.reliability.snapshot_side_effects();
+                    let (_, snapshot) = self.reliability.commit_side_effect(
                         key,
                         Some(event_id.clone()),
                         result_val.clone(),
                         now_ts,
                     )?;
+                    if let Err(err) =
+                        self.append_event_and_persist_side_effects(&event_record, &snapshot, now_ts)
+                    {
+                        self.reliability.restore_side_effects(prev_effects);
+                        for (pid, tid) in &created_peer_turns {
+                            let _ = self.nodes.force_cancel_single_turn(pid, tid, now_ts);
+                            let _ = self.reliability.remove_in_flight(tid);
+                        }
+                        let _ = self.mark_side_effect_unknown(
+                            key,
+                            "khora_speak_atomic_commit_aborted",
+                            now_ts,
+                        );
+                        return Err(err);
+                    }
+                } else {
+                    self.append_event_log(&event_record)?;
                 }
+                self.events.publish_turn_stream(stream_payload);
                 Ok((result_val, dispatches))
             }
             WORLD_TOOL_UPDATE_RELATION => {
@@ -13226,6 +13290,25 @@ impl HubEngine {
         )
     }
 
+    fn append_event_and_persist_side_effects(
+        &self,
+        event: &EventLogRecord,
+        records: &[SideEffectRecord],
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
+        if self.is_ext_write_faulted(SIDE_EFFECTS_LEDGER_KEY) {
+            return Err(ErrCode::InternalError);
+        }
+        let ledger_doc = json!({ "records": records, "updated_at": now_ts });
+        let mut store = self.lock_memory()?;
+        store.append_event_and_put_ext_docs(
+            event,
+            &[(SIDE_EFFECTS_EXT_NS, SIDE_EFFECTS_LEDGER_KEY, &ledger_doc)],
+            now_ts,
+        )?;
+        Ok(())
+    }
+
     /// Returns the execution diagnostics tracker.
     #[must_use]
     pub fn execution_tracker(&self) -> &ExecutionTracker {
@@ -13948,6 +14031,10 @@ impl HubEngine {
 
     /// Operator resolution of an uncertain (`Reserved` or `UnknownFrozen`) dispatch key after
     /// out-of-band human verification.
+    ///
+    /// Persists ledger changes atomically first (including a committed `TurnReceipt` on
+    /// `ConfirmCommitted`) and then releases the stale active turn slot from node occupancy and
+    /// execution tracking so retries or subsequent dispatches never leak duplicate active slots.
     pub fn resolve_frozen_dispatch(
         &self,
         dispatch_key: &str,
@@ -13955,16 +14042,73 @@ impl HubEngine {
         resolution: SideEffectHumanResolution,
         now_ts: i64,
     ) -> Result<DispatchKeyRecord, ErrCode> {
+        let _guard = self
+            .idempotent_post_lock
+            .lock()
+            .map_err(|_| ErrCode::InternalError)?;
         let (prev_r, prev_inf, prev_k) = self.reliability.snapshot_turns_and_receipts();
-        let (updated, remaining_in_flight, updated_keys) = self
+        let (updated, all_receipts, remaining_in_flight, updated_keys) = self
             .reliability
             .resolve_frozen_dispatch(dispatch_key, resolution, now_ts)?;
-        if let Err(err) = self.persist_in_flight_turns(&remaining_in_flight, &updated_keys, now_ts)
-        {
+        let persist_res = match resolution {
+            SideEffectHumanResolution::ConfirmCommitted => {
+                let receipts_doc = json!({ "receipts": all_receipts, "updated_at": now_ts });
+                let turns_doc = json!({ "turns": remaining_in_flight, "updated_at": now_ts });
+                let keys_doc = json!({ "keys": updated_keys, "updated_at": now_ts });
+                self.put_internal_ext_docs_batch(
+                    &[
+                        (RELIABILITY_EXT_NS, TURN_RECEIPTS_EXT_KEY, &receipts_doc),
+                        (RELIABILITY_EXT_NS, IN_FLIGHT_TURNS_EXT_KEY, &turns_doc),
+                        (RELIABILITY_EXT_NS, DISPATCH_KEYS_EXT_KEY, &keys_doc),
+                    ],
+                    now_ts,
+                )
+            }
+            SideEffectHumanResolution::ConfirmNotAppliedAllowRetry => {
+                self.persist_in_flight_turns(&remaining_in_flight, &updated_keys, now_ts)
+            }
+        };
+        if let Err(err) = persist_res {
             self.reliability
                 .restore_turns_and_receipts(prev_r, prev_inf, prev_k);
             return Err(err);
         }
+
+        let target_node_id = updated
+            .node_id
+            .clone()
+            .or_else(|| {
+                prev_inf
+                    .iter()
+                    .find(|t| t.turn_id == updated.turn_id)
+                    .map(|t| t.node_id.clone())
+            })
+            .or_else(|| {
+                self.nodes.list_node_records().ok().and_then(|recs| {
+                    recs.into_iter().find_map(|r| {
+                        r.active_turns
+                            .iter()
+                            .any(|t| t.turn_id == updated.turn_id)
+                            .then_some(r.meta.node_id)
+                    })
+                })
+            });
+        if let Some(ref nid) = target_node_id {
+            let _ = self
+                .nodes
+                .force_cancel_single_turn(nid, &updated.turn_id, now_ts);
+            match resolution {
+                SideEffectHumanResolution::ConfirmCommitted => {
+                    let sid = updated.space_id.as_deref().unwrap_or("");
+                    self.execution
+                        .on_turn_completed(nid, &updated.turn_id, sid, 0, now_ts);
+                }
+                SideEffectHumanResolution::ConfirmNotAppliedAllowRetry => {
+                    self.execution.on_turn_cancelled(nid, &updated.turn_id);
+                }
+            }
+        }
+
         let _ = self.append_event_log(&EventLogRecord {
             event_id: self.next_event_id(),
             space_id: updated.space_id.clone(),
@@ -13974,6 +14118,7 @@ impl HubEngine {
                 "trajectory_kind": "dispatch_human_resolved",
                 "dispatch_key": dispatch_key.trim(),
                 "turn_id": updated.turn_id,
+                "node_id": target_node_id,
                 "resolution": resolution,
                 "delivery_status": updated.delivery_status,
             }),
