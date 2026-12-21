@@ -1,0 +1,18 @@
+[package]
+name = "khora-discovery"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+khora-proto.workspace = true
+mdns-sd.workspace = true
+serde.workspace = true
+
+[dev-dependencies]
+serde_json.workspace = true

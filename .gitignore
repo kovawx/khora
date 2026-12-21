@@ -1,0 +1,46 @@
+# Local private design specs (internal drafts)
+/docs/ARCHITECTURE_SPEC.md
+/docs/WIRE_PROTOCOL.md
+
+# Rust build artifacts & release bundles
+/target/
+/dist/
+**/*.rs.bk
+
+# Decoupled Web Console build artifacts & deps
+/apps/khora-console/node_modules/
+/apps/khora-console/dist/
+/apps/khora-console/.khora-dev-cache/
+
+# Local runtime databases, data dirs & secrets
+*.db
+*.db-wal
+*.db-shm
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+.env
+.env.*
+/data/
+/config/
+/backups/
+
+# OS / IDE noise
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Personal workspace state & local machine runner/maintenance scripts
+.khora/memory/NOW.md
+deploy/.khora-world.local.json
+deploy/workspaces/
+deploy/start-*.ps1
+deploy/start-*.sh
+deploy/agy-runner.mjs
+deploy/dsh-runner.mjs
+deploy/dsh-headless-credentials.patch.yml
+deploy/khora-world.mjs
+
+.agents/

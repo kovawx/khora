@@ -1,0 +1,158 @@
+{
+  "bind_addr": "127.0.0.1:18790",
+  "db_path": "khora_team.sqlite3",
+  "mdns_enable": false,
+  "maintenance": {
+    "tick_sec": 10,
+    "heartbeat_timeout_sec": 90,
+    "decay_interval_sec": 3600
+  },
+  "tokens": [
+    {
+      "token": "replace-admin-token",
+      "role": 0
+    },
+    {
+      "token": "replace-api-1-token",
+      "role": 1,
+      "node_id": "n_api_1"
+    },
+    {
+      "token": "replace-api-2-token",
+      "role": 1,
+      "node_id": "n_api_2"
+    },
+    {
+      "token": "replace-codex-1-token",
+      "role": 1,
+      "node_id": "n_codex_1"
+    },
+    {
+      "token": "replace-client-token",
+      "role": 2
+    }
+  ],
+  "nodes": [
+    {
+      "node_id": "n_api_1",
+      "meta_version": 1,
+      "lifecycle_state": 1,
+      "reason_code": 0,
+      "feature_flags": 24,
+      "contract": {
+        "cap_codes": [1001, 1002],
+        "effective_ctx_tokens": 32000,
+        "protocol_caps": 7,
+        "allowed_tools": ["demo.echo"],
+        "approval_required_tools": [],
+        "idle_sleep_sec": 900,
+        "token_budget_daily": 200000
+      },
+      "empirical": {
+        "tasks_total": 0,
+        "tasks_ok": 0,
+        "schema_retry_rate": 0.0,
+        "avg_latency_ms": 0
+      },
+      "core_payload": {
+        "essence": "",
+        "samples": []
+      },
+      "metrics": {},
+      "metric_rules": []
+    },
+    {
+      "node_id": "n_api_2",
+      "meta_version": 1,
+      "lifecycle_state": 1,
+      "reason_code": 0,
+      "feature_flags": 24,
+      "contract": {
+        "cap_codes": [1001],
+        "effective_ctx_tokens": 32000,
+        "protocol_caps": 7,
+        "allowed_tools": ["demo.echo"],
+        "approval_required_tools": [],
+        "idle_sleep_sec": 900,
+        "token_budget_daily": 200000
+      },
+      "empirical": {
+        "tasks_total": 0,
+        "tasks_ok": 0,
+        "schema_retry_rate": 0.0,
+        "avg_latency_ms": 0
+      },
+      "core_payload": {
+        "essence": "",
+        "samples": []
+      },
+      "metrics": {},
+      "metric_rules": []
+    },
+    {
+      "node_id": "n_codex_1",
+      "meta_version": 1,
+      "lifecycle_state": 1,
+      "reason_code": 0,
+      "feature_flags": 8,
+      "contract": {
+        "cap_codes": [1001, 2001],
+        "effective_ctx_tokens": 64000,
+        "protocol_caps": 7,
+        "allowed_tools": ["demo.echo"],
+        "approval_required_tools": [],
+        "idle_sleep_sec": 900,
+        "token_budget_daily": 500000
+      },
+      "empirical": {
+        "tasks_total": 0,
+        "tasks_ok": 0,
+        "schema_retry_rate": 0.0,
+        "avg_latency_ms": 0
+      },
+      "core_payload": {
+        "essence": "",
+        "samples": []
+      },
+      "metrics": {},
+      "metric_rules": []
+    }
+  ],
+  "spaces": [
+    {
+      "space_id": "sp_team",
+      "space_type": 1,
+      "gov_policy": 1,
+      "member_ids": ["n_api_1", "n_api_2", "n_codex_1"],
+      "shared_mem_scope_id": "mem_sp_team",
+      "stage_hint": null,
+      "max_turns": 0,
+      "token_budget_cap": 0,
+      "on_close_archive_mode": 0
+    }
+  ],
+  "flows": [
+    {
+      "flow_id": "fl_api_1_to_codex_1",
+      "space_id": "sp_team",
+      "from_node_id": "n_api_1",
+      "to_node_id": "n_codex_1",
+      "trigger_status_code": 0,
+      "enabled": true
+    }
+  ],
+  "tools": [
+    {
+      "tool_id": "demo.echo",
+      "schema": {
+        "type": "object",
+        "properties": {
+          "input": {
+            "type": "string"
+          }
+        },
+        "required": ["input"]
+      }
+    }
+  ]
+}

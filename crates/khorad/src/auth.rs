@@ -1,0 +1,346 @@
+//! Bearer Token 3-tier authorization (`token_role: 0=Admin, 1=Node, 2=Client`).
+//!
+//! Security hardening:
+//! - Tokens are never retained in plaintext; only per-store salted SHA-256 digests are stored.
+//! - Digest verification uses constant-time 32-byte comparison.
+//! - `Debug` output is strictly redacted so secrets cannot leak into logs.
+
+use std::collections::HashMap;
+use std::collections::hash_map::RandomState;
+use std::fmt;
+use std::hash::{BuildHasher, Hasher};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::http::HeaderMap;
+use axum::http::header::AUTHORIZATION;
+use khora_proto::{ErrCode, TokenRole};
+use sha2::{Digest, Sha256};
+
+static SALT_COUNTER: AtomicU64 = AtomicU64::new(1);
+static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+/// Generates a strong `khn_<32 hex chars>` node Bearer token using salted SHA-256
+/// over a monotonic counter, nanosecond timestamp, process ID, and multiple `RandomState` hashes.
+#[must_use]
+pub fn generate_node_token() -> String {
+    let mut hasher = Sha256::new();
+    let seq = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+
+    hasher.update(b"khora_node_token_v1");
+    hasher.update(seq.to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(pid.to_le_bytes());
+
+    for idx in 0_u64..4 {
+        let rs = RandomState::new();
+        let mut h = rs.build_hasher();
+        h.write_u64(seq ^ idx.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+        hasher.update(h.finish().to_le_bytes());
+    }
+
+    let digest: [u8; 32] = hasher.finalize().into();
+    let mut out = String::with_capacity(4 + 32);
+    out.push_str("khn_");
+    for byte in &digest[..16] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{byte:02x}");
+    }
+    out
+}
+
+/// Fixed-width salted SHA-256 token digest with redacted `Debug` output.
+#[derive(Clone, Copy, Eq)]
+struct TokenDigest([u8; 32]);
+
+impl PartialEq for TokenDigest {
+    fn eq(&self, other: &Self) -> bool {
+        constant_time_eq_32(&self.0, &other.0)
+    }
+}
+
+impl std::hash::Hash for TokenDigest {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.hash(state);
+    }
+}
+
+impl fmt::Debug for TokenDigest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("[REDACTED]")
+    }
+}
+
+/// Authenticated principal bound to a Bearer token.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Principal {
+    pub id: String,
+    pub role: TokenRole,
+}
+
+/// Thread-safe in-memory Bearer token registry storing salted SHA-256 digests only.
+#[derive(Clone)]
+pub struct TokenStore {
+    salt: [u8; 32],
+    tokens: Arc<RwLock<HashMap<TokenDigest, Principal>>>,
+}
+
+impl Default for TokenStore {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl fmt::Debug for TokenStore {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let count = self.tokens.read().map(|guard| guard.len()).unwrap_or(0);
+        f.debug_struct("TokenStore")
+            .field("token_count", &count)
+            .finish_non_exhaustive()
+    }
+}
+
+impl TokenStore {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            salt: generate_store_salt(),
+            tokens: Arc::new(RwLock::new(HashMap::new())),
+        }
+    }
+
+    /// Registers a Bearer token for a principal with the specified `TokenRole`.
+    /// Only the salted SHA-256 digest is persisted in memory.
+    pub fn insert_token(
+        &self,
+        token: impl AsRef<str>,
+        id: impl Into<String>,
+        role: TokenRole,
+    ) -> Result<(), ErrCode> {
+        let raw = token.as_ref().trim();
+        if raw.is_empty() {
+            return Err(ErrCode::InvalidPayload);
+        }
+        let digest = compute_digest(&self.salt, raw);
+        let mut guard = self.tokens.write().map_err(|_| ErrCode::InternalError)?;
+        guard.insert(
+            digest,
+            Principal {
+                id: id.into(),
+                role,
+            },
+        );
+        Ok(())
+    }
+
+    /// Resolves a raw Bearer token string to its `Principal` using constant-time digest matching.
+    pub fn resolve(&self, raw_token: &str) -> Result<Principal, ErrCode> {
+        let candidate = compute_digest(&self.salt, raw_token);
+        let guard = self.tokens.read().map_err(|_| ErrCode::InternalError)?;
+        match guard.get_key_value(&candidate) {
+            Some((stored, principal)) if constant_time_eq_32(&stored.0, &candidate.0) => {
+                Ok(principal.clone())
+            }
+            _ => Err(ErrCode::AuthInvalid),
+        }
+    }
+
+    /// Validates a raw token string against the token registry and role gates.
+    pub fn authorize_raw_token(
+        &self,
+        raw_token: &str,
+        allowed_roles: &[TokenRole],
+    ) -> Result<Principal, ErrCode> {
+        let token = raw_token.trim();
+        if token.is_empty() {
+            return Err(ErrCode::AuthInvalid);
+        }
+        let principal = self.resolve(token)?;
+        if !allowed_roles.contains(&principal.role) {
+            return Err(ErrCode::PermissionDenied);
+        }
+        Ok(principal)
+    }
+
+    /// Extracts `Authorization: Bearer <token>`, validates the token, and checks role gates.
+    pub fn authorize(
+        &self,
+        headers: &HeaderMap,
+        allowed_roles: &[TokenRole],
+    ) -> Result<Principal, ErrCode> {
+        let raw_header = headers
+            .get(AUTHORIZATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or(ErrCode::AuthInvalid)?;
+
+        let token = raw_header
+            .strip_prefix("Bearer ")
+            .or_else(|| raw_header.strip_prefix("bearer "))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(ErrCode::AuthInvalid)?;
+
+        self.authorize_raw_token(token, allowed_roles)
+    }
+}
+
+fn generate_store_salt() -> [u8; 32] {
+    let mut hasher = Sha256::new();
+    let seq = SALT_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+
+    hasher.update(seq.to_le_bytes());
+    hasher.update(nanos.to_le_bytes());
+    hasher.update(pid.to_le_bytes());
+
+    for idx in 0_u64..4 {
+        let rs = RandomState::new();
+        let mut h = rs.build_hasher();
+        h.write_u64(seq ^ idx);
+        hasher.update(h.finish().to_le_bytes());
+    }
+
+    hasher.finalize().into()
+}
+
+fn compute_digest(salt: &[u8; 32], raw_token: &str) -> TokenDigest {
+    let mut hasher = Sha256::new();
+    hasher.update(salt);
+    hasher.update([0x00]);
+    hasher.update(raw_token.as_bytes());
+    TokenDigest(hasher.finalize().into())
+}
+
+fn constant_time_eq_32(lhs: &[u8; 32], rhs: &[u8; 32]) -> bool {
+    let mut diff = 0_u8;
+    for (a, b) in lhs.iter().zip(rhs.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::http::HeaderValue;
+
+    use super::*;
+
+    #[test]
+    fn bearer_three_tier_roles_enforce_1001_and_2001() -> Result<(), Box<dyn std::error::Error>> {
+        let store = TokenStore::new();
+        store.insert_token("adm_tok", "admin_0", TokenRole::Admin)?;
+        store.insert_token("nod_tok", "node_1", TokenRole::Node)?;
+        store.insert_token("cli_tok", "client_2", TokenRole::Client)?;
+
+        let empty = HeaderMap::new();
+        assert_eq!(
+            store.authorize(&empty, &[TokenRole::Node, TokenRole::Admin]),
+            Err(ErrCode::AuthInvalid)
+        );
+
+        let mut bad = HeaderMap::new();
+        bad.insert(AUTHORIZATION, HeaderValue::from_static("Bearer nope"));
+        assert_eq!(
+            store.authorize(&bad, &[TokenRole::Client]),
+            Err(ErrCode::AuthInvalid)
+        );
+
+        let mut client_hdr = HeaderMap::new();
+        client_hdr.insert(AUTHORIZATION, HeaderValue::from_static("Bearer cli_tok"));
+        assert_eq!(
+            store.authorize(&client_hdr, &[TokenRole::Node, TokenRole::Admin]),
+            Err(ErrCode::PermissionDenied)
+        );
+        assert_eq!(
+            store
+                .authorize(&client_hdr, &[TokenRole::Client, TokenRole::Admin])?
+                .role,
+            TokenRole::Client
+        );
+
+        let mut admin_hdr = HeaderMap::new();
+        admin_hdr.insert(AUTHORIZATION, HeaderValue::from_static("Bearer adm_tok"));
+        assert_eq!(
+            store
+                .authorize(&admin_hdr, &[TokenRole::Node, TokenRole::Admin])?
+                .role,
+            TokenRole::Admin
+        );
+        assert_eq!(
+            store
+                .authorize(&admin_hdr, &[TokenRole::Client, TokenRole::Admin])?
+                .role,
+            TokenRole::Admin
+        );
+
+        assert_eq!(
+            store.authorize_raw_token("   ", &[TokenRole::Client]),
+            Err(ErrCode::AuthInvalid)
+        );
+        assert_eq!(
+            store.authorize_raw_token("nod_tok", &[TokenRole::Client]),
+            Err(ErrCode::PermissionDenied)
+        );
+        assert_eq!(
+            store
+                .authorize_raw_token("cli_tok", &[TokenRole::Client, TokenRole::Admin])?
+                .id,
+            "client_2"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn token_store_redacts_debug_and_uses_per_instance_salted_digests()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let secret = "super_secret_token_987654321";
+        let store_a = TokenStore::new();
+        let store_b = TokenStore::new();
+        assert_ne!(store_a.salt, store_b.salt);
+
+        store_a.insert_token(secret, "admin_0", TokenRole::Admin)?;
+        assert_eq!(store_a.resolve(secret)?.id, "admin_0");
+        assert_eq!(
+            store_a.insert_token("   ", "bad", TokenRole::Client),
+            Err(ErrCode::InvalidPayload)
+        );
+
+        let debug_repr = format!("{store_a:?}");
+        assert!(!debug_repr.contains(secret));
+        assert!(debug_repr.contains("token_count: 1"));
+
+        let d1 = compute_digest(&store_a.salt, secret);
+        let d2 = compute_digest(&store_b.salt, secret);
+        assert_ne!(d1.0, d2.0);
+        assert_eq!(format!("{d1:?}"), "[REDACTED]");
+        assert!(constant_time_eq_32(&d1.0, &d1.0));
+        assert!(!constant_time_eq_32(&d1.0, &d2.0));
+        Ok(())
+    }
+
+    #[test]
+    fn generate_node_token_produces_unique_khn_prefixed_hex_tokens() {
+        let t1 = generate_node_token();
+        let t2 = generate_node_token();
+        assert_ne!(t1, t2);
+        for tok in [&t1, &t2] {
+            assert!(tok.starts_with("khn_"));
+            assert_eq!(tok.len(), 36);
+            assert!(
+                tok[4..]
+                    .bytes()
+                    .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+            );
+        }
+    }
+}

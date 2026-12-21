@@ -1,0 +1,45 @@
+services:
+  khora-hub:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.khorad
+    image: khora-hub:latest
+    container_name: khora-hub
+    restart: unless-stopped
+    ports:
+      - "18790:18790"
+    volumes:
+      - ./data:/data
+      - ./config/hub.json:/etc/khora/hub.json:ro
+    environment:
+      - KHORA_CONFIG_PATH=/etc/khora/hub.json
+      - RUST_LOG=khorad=info,khora_core=info
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  khora-console:
+    build:
+      context: .
+      dockerfile: deploy/Dockerfile.console
+    image: khora-console:latest
+    container_name: khora-console
+    restart: unless-stopped
+    depends_on:
+      khora-hub:
+        condition: service_healthy
+    ports:
+      - "18780:80"
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:80/ >/dev/null 2>&1 || exit 1"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 5s
+    logging:
+      driver: "json-file"
+      options:
+        max-size: "10m"
+        max-file: "3"

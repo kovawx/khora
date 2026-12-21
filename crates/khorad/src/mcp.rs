@@ -1,0 +1,1409 @@
+//! Standards-compliant MCP Streamable HTTP JSON-RPC 2.0 endpoint (`POST /v1/mcp`).
+//!
+//! Pure-numeric invariants:
+//! - Bearer authentication enforces `TokenRole::Node` (bound strictly to its own `node_id`) or `TokenRole::Admin`.
+//! - All 6 Khora MCP tools use strictly numeric enum codes (`u8`/`u16`) and zero display prose.
+//! - Tool errors return `{ "err_code": <u16> }` inside standard MCP `CallToolResult`.
+
+use std::sync::Arc;
+
+use axum::Json;
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
+use khora_core::{
+    WORLD_TOOL_ARTIFACT_GET, WORLD_TOOL_ARTIFACT_LIST, WORLD_TOOL_ARTIFACT_PUT,
+    WORLD_TOOL_CONVENE_MEETING, WORLD_TOOL_DISMISS_MEETING, WORLD_TOOL_EVOLVE_SELF,
+    WORLD_TOOL_EXPRESS_ACTION, WORLD_TOOL_GOAL_ADD_SUBTASK, WORLD_TOOL_GOAL_CREATE,
+    WORLD_TOOL_GOAL_STATUS, WORLD_TOOL_HANDOFF, WORLD_TOOL_INNER_THOUGHT, WORLD_TOOL_MOVE_SPACE,
+    WORLD_TOOL_NOTIFY_HUMAN, WORLD_TOOL_SCHEDULE_CANCEL, WORLD_TOOL_SCHEDULE_LIST,
+    WORLD_TOOL_SCHEDULE_TASK, WORLD_TOOL_SCHEDULE_UPDATE, WORLD_TOOL_SKILL_PUBLISH,
+    WORLD_TOOL_SKILL_SEARCH, WORLD_TOOL_SPEAK, WORLD_TOOL_STEP_ASIDE, WORLD_TOOL_SUBTASK_CLAIM,
+    WORLD_TOOL_SUBTASK_COMPLETE, WORLD_TOOL_SUBTASK_PROGRESS, WORLD_TOOL_SUBTASK_VERIFY,
+    WORLD_TOOL_UPDATE_RELATION, WORLD_TOOL_WORLD_INTERACT, WORLD_TOOL_WORLD_OBSERVE,
+};
+use khora_proto::{
+    ErrCode, ErrorBody, LifecycleState, MemScope, MemSearchReqPayload, MemTier,
+    MemTierUpdateReqPayload, MemWriteReqPayload, ReasonCode, TokenRole, WorldStimulusRequest,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use crate::ApiError;
+use crate::auth::Principal;
+use crate::state::HubState;
+
+pub const MCP_PROTOCOL_VERSION: &str = "2025-03-26";
+pub const MCP_SERVER_NAME: &str = "khorad";
+pub const MCP_SERVER_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+const DEFAULT_POLL_LIMIT: u16 = 50;
+const MAX_POLL_LIMIT: u16 = 500;
+
+const JSONRPC_PARSE_ERROR: i64 = -32700;
+const JSONRPC_INVALID_REQUEST: i64 = -32600;
+const JSONRPC_METHOD_NOT_FOUND: i64 = -32601;
+
+#[derive(Debug, Deserialize)]
+struct JsonRpcRequest {
+    jsonrpc: String,
+    #[serde(default)]
+    id: Option<Value>,
+    method: String,
+    #[serde(default)]
+    params: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcSuccess {
+    jsonrpc: &'static str,
+    id: Value,
+    result: Value,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcErrorObj {
+    code: i64,
+    message: String,
+    data: ErrorBody,
+}
+
+#[derive(Debug, Serialize)]
+struct JsonRpcFailure {
+    jsonrpc: &'static str,
+    id: Value,
+    error: JsonRpcErrorObj,
+}
+
+#[derive(Debug, Deserialize)]
+struct ToolCallParams {
+    name: String,
+    #[serde(default)]
+    arguments: Value,
+}
+
+#[derive(Debug, Deserialize)]
+struct NodeStateArgs {
+    next_state: u8,
+    reason_code: u16,
+    #[serde(default)]
+    space_id: Option<String>,
+    #[serde(default)]
+    turn_id: Option<String>,
+    #[serde(default)]
+    node_id: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SpacePollArgs {
+    space_id: String,
+    #[serde(default)]
+    after_event_id: Option<String>,
+    #[serde(default)]
+    limit: Option<u16>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SpacePostArgs {
+    space_id: String,
+    #[serde(default)]
+    turn_id: Option<String>,
+    content: String,
+}
+
+#[derive(Debug)]
+struct McpToolError {
+    err_code: ErrCode,
+    detail: Option<String>,
+}
+
+impl McpToolError {
+    fn code(err_code: ErrCode) -> Self {
+        Self {
+            err_code,
+            detail: None,
+        }
+    }
+
+    fn invalid(detail: impl Into<String>) -> Self {
+        Self {
+            err_code: ErrCode::InvalidPayload,
+            detail: Some(detail.into()),
+        }
+    }
+}
+
+impl From<ErrCode> for McpToolError {
+    fn from(err_code: ErrCode) -> Self {
+        Self::code(err_code)
+    }
+}
+
+fn parse_mem_scope_value(val: &Value) -> Result<MemScope, String> {
+    if let Some(u) = val.as_u64() {
+        let raw = u8::try_from(u).map_err(|_| {
+            format!("invalid scope {u}; expected 0 (private), 1 (space), or 2 (global)")
+        })?;
+        return MemScope::try_from(raw).map_err(|_| {
+            format!("invalid scope {raw}; expected 0 (private), 1 (space), or 2 (global)")
+        });
+    }
+    if let Some(f) = val.as_f64()
+        && f.is_finite()
+        && f.fract() == 0.0
+        && (0.0..=2.0).contains(&f)
+    {
+        return MemScope::try_from(f as u8).map_err(|_| {
+            format!("invalid scope {f}; expected 0 (private), 1 (space), or 2 (global)")
+        });
+    }
+    if let Some(s) = val.as_str() {
+        return match s.trim().to_ascii_lowercase().as_str() {
+            "0" | "private" | "self" | "personal" | "node" => Ok(MemScope::Private),
+            "1" | "space" | "space_shared" | "spaceshared" | "shared" | "room" => {
+                Ok(MemScope::SpaceShared)
+            }
+            "2" | "global" | "global_shared" | "globalshared" | "world" | "public" => {
+                Ok(MemScope::GlobalShared)
+            }
+            other => Err(format!(
+                "invalid scope '{other}'; expected 0/private, 1/space, or 2/global"
+            )),
+        };
+    }
+    Err(
+        "invalid scope type; expected integer (0=private, 1=space, 2=global) or scope name"
+            .to_string(),
+    )
+}
+
+fn parse_optional_nonempty_str(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<String>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(trimmed.to_string()))
+            }
+        }
+        Some(_) => Err(format!("field '{key}' must be a string")),
+    }
+}
+
+fn parse_optional_positive_u32(obj: &serde_json::Map<String, Value>, key: &str) -> Result<Option<u32>, String> {
+    match obj.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Number(n)) => {
+            let val = if let Some(u) = n.as_u64() {
+                u32::try_from(u).ok()
+            } else if let Some(f) = n.as_f64() {
+                if f.is_finite() && f >= 1.0 && f <= f64::from(u32::MAX) && f.fract() == 0.0 {
+                    Some(f as u32)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            match val {
+                Some(v) if v >= 1 => Ok(Some(v)),
+                _ => Err(format!("field '{key}' must be a positive integer")),
+            }
+        }
+        Some(Value::String(s)) => {
+            let parsed = s
+                .trim()
+                .parse::<u32>()
+                .map_err(|_| format!("field '{key}' must be a positive integer"))?;
+            if parsed >= 1 {
+                Ok(Some(parsed))
+            } else {
+                Err(format!("field '{key}' must be a positive integer"))
+            }
+        }
+        Some(_) => Err(format!("field '{key}' must be a positive integer")),
+    }
+}
+
+fn parse_mem_search_req(arguments: &Value) -> Result<MemSearchReqPayload, String> {
+    let obj = arguments
+        .as_object()
+        .ok_or_else(|| "arguments must be a JSON object".to_string())?;
+
+    let query = match obj
+        .get("query")
+        .or_else(|| obj.get("q"))
+        .or_else(|| obj.get("keyword"))
+    {
+        None | Some(Value::Null) => String::new(),
+        Some(Value::String(s)) => s.clone(),
+        Some(_) => return Err("field 'query' must be a string".to_string()),
+    };
+
+    let space_id = parse_optional_nonempty_str(obj, "space_id")?;
+    let max_tokens = parse_optional_positive_u32(obj, "max_tokens")?;
+    let include_cold = match obj.get("include_cold") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("field 'include_cold' must be a boolean".to_string()),
+    };
+
+    let mut scopes: Vec<MemScope> = Vec::new();
+    match obj.get("scopes").or_else(|| obj.get("scope")) {
+        None | Some(Value::Null) => {}
+        Some(Value::Array(items)) => {
+            for item in items {
+                let sc = parse_mem_scope_value(item)?;
+                if !scopes.contains(&sc) {
+                    scopes.push(sc);
+                }
+            }
+        }
+        Some(Value::String(s)) if matches!(s.trim().to_ascii_lowercase().as_str(), "all" | "*") => {
+            scopes.push(MemScope::Private);
+            if space_id.is_some() {
+                scopes.push(MemScope::SpaceShared);
+            }
+            scopes.push(MemScope::GlobalShared);
+        }
+        Some(single) => {
+            scopes.push(parse_mem_scope_value(single)?);
+        }
+    }
+
+    // If caller passed multiple scopes including SpaceShared (e.g. [0, 1, 2]) without space_id,
+    // gracefully omit SpaceShared instead of failing with 4001; single-scope [1] still enforces 4001.
+    if space_id.is_none() && scopes.len() > 1 && scopes.contains(&MemScope::SpaceShared) {
+        scopes.retain(|s| *s != MemScope::SpaceShared);
+    }
+
+    Ok(MemSearchReqPayload {
+        query,
+        scopes,
+        space_id,
+        max_tokens,
+        include_cold,
+    })
+}
+
+fn parse_mem_write_req(arguments: &Value) -> Result<MemWriteReqPayload, String> {
+    let obj = arguments
+        .as_object()
+        .ok_or_else(|| "arguments must be a JSON object".to_string())?;
+
+    let scope_val = obj
+        .get("mem_scope")
+        .or_else(|| obj.get("scope"))
+        .ok_or_else(|| "missing required field 'mem_scope' (0=private, 1=space, 2=global)".to_string())?;
+    let mem_scope = parse_mem_scope_value(scope_val)?;
+    let space_id = parse_optional_nonempty_str(obj, "space_id")?;
+
+    let summary = match obj.get("summary").or_else(|| obj.get("content")) {
+        Some(Value::String(s)) if !s.trim().is_empty() => s.clone(),
+        _ => return Err("missing required non-empty string field 'summary'".to_string()),
+    };
+
+    let entity_ids = match obj
+        .get("entity_ids")
+        .or_else(|| obj.get("entities"))
+        .or_else(|| obj.get("tags"))
+    {
+        None | Some(Value::Null) => Vec::new(),
+        Some(Value::Array(items)) => {
+            let mut out = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::String(s) if !s.trim().is_empty() => out.push(s.trim().to_string()),
+                    Value::String(_) => {}
+                    _ => return Err("field 'entity_ids' must be an array of strings".to_string()),
+                }
+            }
+            out
+        }
+        Some(_) => return Err("field 'entity_ids' must be an array of strings".to_string()),
+    };
+
+    let importance = match obj.get("importance") {
+        None | Some(Value::Null) => 0.6_f32,
+        Some(Value::Number(n)) => n
+            .as_f64()
+            .filter(|v| v.is_finite())
+            .map(|v| (v as f32).clamp(0.0, 1.0))
+            .ok_or_else(|| "field 'importance' must be a number between 0.0 and 1.0".to_string())?,
+        Some(_) => {
+            return Err("field 'importance' must be a number between 0.0 and 1.0".to_string());
+        }
+    };
+
+    Ok(MemWriteReqPayload {
+        mem_scope,
+        space_id,
+        summary,
+        entity_ids,
+        source_event_ids: Vec::new(),
+        importance,
+    })
+}
+
+#[derive(Debug, Deserialize)]
+struct MemTierArgs {
+    card_id: String,
+    mem_tier: u8,
+    #[serde(default)]
+    pinned: Option<bool>,
+}
+
+/// Axum handler for `POST /v1/mcp`.
+pub async fn handle_mcp_post(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response, ApiError> {
+    let principal = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Node, TokenRole::Admin])
+        .map_err(ApiError)?;
+
+    let req: JsonRpcRequest = match serde_json::from_slice(&body) {
+        Ok(parsed) => parsed,
+        Err(_) => {
+            return Ok(rpc_error_response(
+                Value::Null,
+                JSONRPC_PARSE_ERROR,
+                ErrCode::InvalidPayload,
+            ));
+        }
+    };
+
+    if req.jsonrpc != "2.0" {
+        return Ok(rpc_error_response(
+            req.id.unwrap_or(Value::Null),
+            JSONRPC_INVALID_REQUEST,
+            ErrCode::InvalidPayload,
+        ));
+    }
+
+    let id = req.id;
+    match req.method.as_str() {
+        "initialize" => {
+            let result = json!({
+                "protocolVersion": MCP_PROTOCOL_VERSION,
+                "capabilities": {
+                    "tools": {}
+                },
+                "serverInfo": {
+                    "name": MCP_SERVER_NAME,
+                    "version": MCP_SERVER_VERSION
+                }
+            });
+            Ok(rpc_ok_response(id.unwrap_or(Value::Null), result))
+        }
+        "notifications/initialized" => {
+            if let Some(req_id) = id {
+                Ok(rpc_ok_response(req_id, json!({})))
+            } else {
+                Ok(StatusCode::ACCEPTED.into_response())
+            }
+        }
+        "ping" => Ok(rpc_ok_response(id.unwrap_or(Value::Null), json!({}))),
+        "tools/list" => Ok(rpc_ok_response(
+            id.unwrap_or(Value::Null),
+            json!({ "tools": tool_definitions() }),
+        )),
+        "tools/call" => {
+            let req_id = id.unwrap_or(Value::Null);
+            let call: ToolCallParams = match serde_json::from_value(req.params) {
+                Ok(parsed) => parsed,
+                Err(err) => {
+                    tracing::warn!(
+                        principal_id = %principal.id,
+                        error = %err,
+                        "mcp_tools_call_params_parse_failed"
+                    );
+                    return Ok(rpc_ok_response(
+                        req_id,
+                        build_tool_error(
+                            ErrCode::InvalidPayload,
+                            Some(&format!("invalid tools/call params: {err}")),
+                        ),
+                    ));
+                }
+            };
+            let tool_result: Result<Value, McpToolError> = if call.name == "khora_request_approval"
+            {
+                handle_mcp_request_approval(&state, &principal, call.arguments)
+                    .await
+                    .map_err(McpToolError::from)
+            } else {
+                dispatch_tool(&state, &principal, &call.name, call.arguments)
+            };
+            let call_res = match tool_result {
+                Ok(payload) => build_tool_success(payload),
+                Err(err) => {
+                    tracing::warn!(
+                        principal_id = %principal.id,
+                        tool = %call.name,
+                        err_code = err.err_code as u16,
+                        detail = err.detail.as_deref().unwrap_or(""),
+                        "mcp_tool_call_failed"
+                    );
+                    build_tool_error(err.err_code, err.detail.as_deref())
+                }
+            };
+            Ok(rpc_ok_response(req_id, call_res))
+        }
+        _ => Ok(rpc_error_response(
+            id.unwrap_or(Value::Null),
+            JSONRPC_METHOD_NOT_FOUND,
+            ErrCode::InvalidPayload,
+        )),
+    }
+}
+
+async fn handle_mcp_request_approval(
+    state: &Arc<HubState>,
+    principal: &crate::auth::Principal,
+    arguments: Value,
+) -> Result<Value, ErrCode> {
+    let target_node_id = if principal.role == TokenRole::Admin {
+        arguments
+            .get("node_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or(ErrCode::InvalidPayload)?
+            .to_string()
+    } else {
+        principal.id.clone()
+    };
+    let tool_id = arguments
+        .get("tool_id")
+        .or_else(|| arguments.get("tool_name"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .unwrap_or_else(|| {
+            if arguments.get("file_changes").is_some() {
+                "cli.file_change".to_string()
+            } else if arguments.get("command").is_some() {
+                "cli.command_exec".to_string()
+            } else {
+                "cli.tool_approval".to_string()
+            }
+        });
+    let space_id = arguments
+        .get("space_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let turn_id = arguments
+        .get("turn_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let timeout_sec = arguments.get("timeout_sec").and_then(Value::as_u64);
+
+    state
+        .request_and_wait_external_approval(
+            &target_node_id,
+            space_id,
+            turn_id,
+            &tool_id,
+            arguments,
+            timeout_sec,
+        )
+        .await
+}
+
+fn dispatch_tool(
+    state: &Arc<HubState>,
+    principal: &Principal,
+    name: &str,
+    arguments: Value,
+) -> Result<Value, McpToolError> {
+    let now_ts = state.now_ts();
+    match name {
+        "khora_node_state" => {
+            let args: NodeStateArgs = serde_json::from_value(arguments)
+                .map_err(|e| McpToolError::invalid(format!("invalid khora_node_state args: {e}")))?;
+            let target_node_id = match (&principal.role, args.node_id) {
+                (TokenRole::Node, Some(requested)) if requested != principal.id => {
+                    return Err(ErrCode::PermissionDenied.into());
+                }
+                (TokenRole::Admin, Some(requested)) if !requested.trim().is_empty() => requested,
+                _ => principal.id.clone(),
+            };
+            let next_state = LifecycleState::try_from(args.next_state)?;
+            let reason_code = ReasonCode::try_from(args.reason_code)?;
+
+            let outcome = state.engine().transition_node_state_current(
+                &target_node_id,
+                next_state,
+                reason_code,
+                args.space_id,
+                args.turn_id,
+                now_ts,
+            )?;
+            state.forward_handoffs(&outcome.handoff_dispatches);
+            Ok(json!({ "ok": true, "ts": now_ts }))
+        }
+        "khora_space_poll" => {
+            let args: SpacePollArgs = serde_json::from_value(arguments)
+                .map_err(|e| McpToolError::invalid(format!("invalid khora_space_poll args: {e}")))?;
+            let limit = usize::from(
+                args.limit
+                    .unwrap_or(DEFAULT_POLL_LIMIT)
+                    .clamp(1, MAX_POLL_LIMIT),
+            );
+            let events = state.engine().poll_space_events(
+                &principal.id,
+                principal.role,
+                &args.space_id,
+                args.after_event_id.as_deref(),
+                limit,
+            )?;
+            let events_val = serde_json::to_value(events).map_err(|_| ErrCode::InternalError)?;
+            Ok(json!({ "events": events_val }))
+        }
+        "khora_space_post" => {
+            let args: SpacePostArgs = serde_json::from_value(arguments)
+                .map_err(|e| McpToolError::invalid(format!("invalid khora_space_post args: {e}")))?;
+            let event_id = state.engine().post_space_event(
+                &principal.id,
+                principal.role,
+                &args.space_id,
+                args.turn_id,
+                args.content,
+                now_ts,
+            )?;
+            Ok(json!({ "event_id": event_id, "ts": now_ts }))
+        }
+        "khora_mem_search" => {
+            let req = parse_mem_search_req(&arguments).map_err(McpToolError::invalid)?;
+            let res = state
+                .engine()
+                .handle_mem_search(&principal.id, principal.role, req, now_ts)?;
+            serde_json::to_value(res).map_err(|_| ErrCode::InternalError.into())
+        }
+        "khora_mem_write" => {
+            let req = parse_mem_write_req(&arguments).map_err(McpToolError::invalid)?;
+            let mem_scope = req.mem_scope;
+            let summary_for_event = req.summary.clone();
+            let entities_for_event = req.entity_ids.clone();
+            let space_for_event = req.space_id.clone();
+            let res = state
+                .engine()
+                .handle_mem_write(&principal.id, principal.role, req, now_ts)?;
+            if matches!(mem_scope, MemScope::SpaceShared | MemScope::GlobalShared) {
+                state.notify_peers_of_world_event(
+                    &principal.id,
+                    khora_proto::StimulusKind::CustomEnv,
+                    space_for_event.as_deref(),
+                    json!({
+                        "event": "shared_knowledge_added",
+                        "card_id": res.card_id,
+                        "author_node_id": principal.id,
+                        "summary": summary_for_event,
+                        "entity_ids": entities_for_event,
+                    }),
+                    180,
+                );
+            }
+            serde_json::to_value(res).map_err(|_| ErrCode::InternalError.into())
+        }
+        "khora_mem_tier" => {
+            let args: MemTierArgs = serde_json::from_value(arguments)
+                .map_err(|e| McpToolError::invalid(format!("invalid khora_mem_tier args: {e}")))?;
+            let mem_tier = MemTier::try_from(args.mem_tier)?;
+            state.engine().handle_mem_tier_update(
+                &principal.id,
+                principal.role,
+                MemTierUpdateReqPayload {
+                    card_id: args.card_id,
+                    mem_tier: Some(mem_tier),
+                    pinned: args.pinned,
+                    delete: false,
+                },
+            )?;
+            Ok(json!({ "ok": true }))
+        }
+        "khora_world_stimulus" => {
+            let req: WorldStimulusRequest = serde_json::from_value(arguments).map_err(|e| {
+                McpToolError::invalid(format!("invalid khora_world_stimulus args: {e}"))
+            })?;
+            let res = state.ingest_world_stimulus(req)?;
+            serde_json::to_value(res).map_err(|_| ErrCode::InternalError.into())
+        }
+        other => {
+            let world_tool_id = match other {
+                "khora_world_observe" => WORLD_TOOL_WORLD_OBSERVE,
+                "khora_move_space" => WORLD_TOOL_MOVE_SPACE,
+                "khora_convene_meeting" => WORLD_TOOL_CONVENE_MEETING,
+                "khora_dismiss_meeting" => WORLD_TOOL_DISMISS_MEETING,
+                "khora_handoff" => WORLD_TOOL_HANDOFF,
+                "khora_speak" => WORLD_TOOL_SPEAK,
+                "khora_update_relation" => WORLD_TOOL_UPDATE_RELATION,
+                "khora_goal_create" => WORLD_TOOL_GOAL_CREATE,
+                "khora_goal_add_subtask" => WORLD_TOOL_GOAL_ADD_SUBTASK,
+                "khora_goal_status" => WORLD_TOOL_GOAL_STATUS,
+                "khora_subtask_complete" => WORLD_TOOL_SUBTASK_COMPLETE,
+                "khora_subtask_verify" => WORLD_TOOL_SUBTASK_VERIFY,
+                "khora_schedule_task" => WORLD_TOOL_SCHEDULE_TASK,
+                "khora_schedule_list" => WORLD_TOOL_SCHEDULE_LIST,
+                "khora_schedule_update" => WORLD_TOOL_SCHEDULE_UPDATE,
+                "khora_schedule_cancel" => WORLD_TOOL_SCHEDULE_CANCEL,
+                "khora_inner_thought" => WORLD_TOOL_INNER_THOUGHT,
+                "khora_step_aside" => WORLD_TOOL_STEP_ASIDE,
+                "khora_express_action" => WORLD_TOOL_EXPRESS_ACTION,
+                "khora_evolve_self" => WORLD_TOOL_EVOLVE_SELF,
+                "khora_world_interact" => WORLD_TOOL_WORLD_INTERACT,
+                "khora_skill_publish" => WORLD_TOOL_SKILL_PUBLISH,
+                "khora_skill_search" => WORLD_TOOL_SKILL_SEARCH,
+                "khora_subtask_claim" => WORLD_TOOL_SUBTASK_CLAIM,
+                "khora_subtask_progress" => WORLD_TOOL_SUBTASK_PROGRESS,
+                "khora_artifact_put" => WORLD_TOOL_ARTIFACT_PUT,
+                "khora_artifact_get" => WORLD_TOOL_ARTIFACT_GET,
+                "khora_artifact_list" => WORLD_TOOL_ARTIFACT_LIST,
+                "khora_notify_human" => WORLD_TOOL_NOTIFY_HUMAN,
+                _ => return Err(McpToolError::invalid(format!("unknown MCP tool '{other}'"))),
+            };
+            let (mut result, dispatches) = state.engine().execute_world_tool(
+                &principal.id,
+                principal.role,
+                None,
+                world_tool_id,
+                &arguments,
+                now_ts,
+            )?;
+            if world_tool_id == WORLD_TOOL_EVOLVE_SELF
+                && let Some(obj) = result.as_object_mut()
+                && let Some(sync_val) = obj.remove("meta_sync")
+                && let Ok(sync) = serde_json::from_value::<khora_proto::MetaSyncPayload>(sync_val)
+            {
+                state.push_meta_sync(&principal.id, &sync);
+            }
+            if world_tool_id == WORLD_TOOL_EXPRESS_ACTION
+                && let Some(zone_id) = result.get("effective_zone_id").and_then(Value::as_str)
+                && !zone_id.trim().is_empty()
+            {
+                state.notify_same_zone_peers(
+                    &principal.id,
+                    zone_id,
+                    json!({
+                        "event": "peer_action_nearby",
+                        "actor_node_id": principal.id,
+                        "action": result.get("action").cloned().unwrap_or(Value::Null),
+                        "zone_id": zone_id,
+                        "caption": result.get("caption").cloned().unwrap_or(Value::Null),
+                    }),
+                    180,
+                );
+            }
+            if world_tool_id == WORLD_TOOL_WORLD_INTERACT {
+                let obj_zone = result.get("zone_id").and_then(Value::as_str);
+                state.notify_world_object_changed(
+                    &principal.id,
+                    obj_zone,
+                    json!({
+                        "event": "world_object_changed",
+                        "actor_node_id": principal.id,
+                        "object_id": result.get("object_id").cloned().unwrap_or(Value::Null),
+                        "object_label": result.get("object_label").cloned().unwrap_or(Value::Null),
+                        "interaction": result.get("interaction").cloned().unwrap_or(Value::Null),
+                        "state": result.get("state").cloned().unwrap_or(Value::Null),
+                        "note": result.get("note").cloned().unwrap_or(Value::Null),
+                    }),
+                    180,
+                );
+            }
+            if (world_tool_id == WORLD_TOOL_SUBTASK_COMPLETE
+                || world_tool_id == WORLD_TOOL_SUBTASK_VERIFY)
+                && let Some(gid) = result
+                    .get("subtask")
+                    .and_then(|s| s.get("goal_id"))
+                    .and_then(Value::as_str)
+            {
+                let _ = state.emit_goal_terminal_webhook(gid, now_ts);
+            }
+            state.forward_handoffs(&dispatches);
+            Ok(result)
+        }
+    }
+}
+
+fn rpc_ok_response(id: Value, result: Value) -> Response {
+    (
+        StatusCode::OK,
+        Json(JsonRpcSuccess {
+            jsonrpc: "2.0",
+            id,
+            result,
+        }),
+    )
+        .into_response()
+}
+
+fn rpc_error_response(id: Value, code: i64, err_code: ErrCode) -> Response {
+    (
+        StatusCode::OK,
+        Json(JsonRpcFailure {
+            jsonrpc: "2.0",
+            id,
+            error: JsonRpcErrorObj {
+                code,
+                message: err_code.to_string(),
+                data: ErrorBody { err_code },
+            },
+        }),
+    )
+        .into_response()
+}
+
+fn build_tool_success(payload: Value) -> Value {
+    let text = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_string());
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": text
+            }
+        ],
+        "structuredContent": payload,
+        "isError": false
+    })
+}
+
+fn build_tool_error(err_code: ErrCode, detail: Option<&str>) -> Value {
+    let body = match detail.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(msg) => json!({ "err_code": err_code, "detail": msg }),
+        None => json!({ "err_code": err_code }),
+    };
+    let text = serde_json::to_string(&body)
+        .unwrap_or_else(|_| format!("{{\"err_code\":{}}}", err_code as u16));
+    json!({
+        "content": [
+            {
+                "type": "text",
+                "text": text
+            }
+        ],
+        "structuredContent": body,
+        "isError": true
+    })
+}
+
+fn tool_definitions() -> Value {
+    json!([
+        {
+            "name": "khora_node_state",
+            "description": "op=104",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "next_state": { "type": "integer", "minimum": 0, "maximum": 6 },
+                    "reason_code": { "type": "integer", "minimum": 0, "maximum": 65535 },
+                    "space_id": { "type": "string" },
+                    "turn_id": { "type": "string" }
+                },
+                "required": ["next_state", "reason_code"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_space_poll",
+            "description": "event_log.poll",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "space_id": { "type": "string" },
+                    "after_event_id": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 500 }
+                },
+                "required": ["space_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_space_post",
+            "description": "op=403",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "space_id": { "type": "string" },
+                    "turn_id": { "type": "string" },
+                    "content": { "type": "string" }
+                },
+                "required": ["space_id", "content"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_mem_search",
+            "description": "Search accessible Khora memory cards (op=301). scopes: 0=private, 1=space_shared (requires space_id), 2=global_shared. Omit scopes to search private+global (plus space_shared when space_id is set).",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Search keywords or natural-language query" },
+                    "scopes": {
+                        "type": "array",
+                        "description": "Optional scopes: 0=private, 1=space_shared, 2=global_shared (defaults to private+global, plus space_shared if space_id is given)",
+                        "items": { "type": "integer", "minimum": 0, "maximum": 2 }
+                    },
+                    "space_id": { "type": "string", "description": "Required when searching scope 1 (space_shared)" },
+                    "max_tokens": { "type": "integer", "minimum": 1, "description": "Optional token budget cap for recalled cards" },
+                    "include_cold": { "type": "boolean", "description": "Whether to include ColdArchive (tier 2) cards; default false" }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_mem_write",
+            "description": "Write a persistent Khora memory card (op=303). mem_scope: 0=private, 1=space_shared (requires space_id), 2=global_shared.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "mem_scope": { "type": "integer", "minimum": 0, "maximum": 2, "description": "0=private, 1=space_shared, 2=global_shared" },
+                    "space_id": { "type": "string", "description": "Required when mem_scope=1 (space_shared)" },
+                    "summary": { "type": "string", "description": "Concise memory summary" },
+                    "entity_ids": {
+                        "type": "array",
+                        "items": { "type": "string" },
+                        "description": "Optional related entity tags"
+                    },
+                    "importance": { "type": "number", "minimum": 0.0, "maximum": 1.0, "description": "Importance score 0.0..1.0 (default 0.6)" }
+                },
+                "required": ["mem_scope", "summary"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_mem_tier",
+            "description": "Update a memory card tier or pin flag (op=305). mem_tier: 0=hot, 1=warm, 2=cold_archive.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "card_id": { "type": "string" },
+                    "mem_tier": { "type": "integer", "minimum": 0, "maximum": 2, "description": "0=hot, 1=warm, 2=cold_archive" },
+                    "pinned": { "type": "boolean" }
+                },
+                "required": ["card_id", "mem_tier"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_world_observe",
+            "description": "khora.world_observe",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "space_id": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_move_space",
+            "description": "khora.move_space",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_space_id": { "type": "string" },
+                    "leave_space_id": { "type": "string" },
+                    "stay_in_current": { "type": "boolean" }
+                },
+                "required": ["target_space_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_convene_meeting",
+            "description": "khora.convene_meeting",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "space_id": { "type": "string" },
+                    "topic": { "type": "string" },
+                    "participant_ids": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "agenda": { "type": "string" },
+                    "standards": { "type": "string" }
+                },
+                "required": ["topic", "participant_ids"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_dismiss_meeting",
+            "description": "khora.dismiss_meeting",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "space_id": { "type": "string" },
+                    "participant_ids": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "dismiss_all": { "type": "boolean" },
+                    "summary": { "type": "string" }
+                },
+                "required": ["space_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_handoff",
+            "description": "khora.handoff",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_node_id": { "type": "string" },
+                    "space_id": { "type": "string" },
+                    "content": { "type": "string" }
+                },
+                "required": ["target_node_id", "content"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_speak",
+            "description": "khora.speak",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "space_id": { "type": "string" },
+                    "content": { "type": "string" },
+                    "mention_node_id": { "type": "string" },
+                    "mention_node_ids": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "expect_reply": { "type": "boolean" }
+                },
+                "required": ["content"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_update_relation",
+            "description": "khora.update_relation",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_node_id": { "type": "string" },
+                    "impression": { "type": "string" },
+                    "affinity": { "type": "number", "minimum": -1.0, "maximum": 1.0 },
+                    "affinity_delta": { "type": "number", "minimum": -0.5, "maximum": 0.5 }
+                },
+                "required": ["target_node_id", "impression"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_goal_create",
+            "description": "khora.goal_create",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal_id": { "type": "string" },
+                    "space_id": { "type": "string" },
+                    "objective": { "type": "string" },
+                    "acceptance_criteria": { "type": "string" },
+                    "max_retries": { "type": "integer", "minimum": 0, "maximum": 5 }
+                },
+                "required": ["objective"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_goal_add_subtask",
+            "description": "khora.goal_add_subtask",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal_id": { "type": "string" },
+                    "subtask_id": { "type": "string" },
+                    "owner_node_id": { "type": "string" },
+                    "verifier_node_id": { "type": "string" },
+                    "depends_on": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "required_caps": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "resource_locks": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "reasoning_effort": { "type": "integer", "minimum": 0, "maximum": 5 },
+                    "content": { "type": "string" },
+                    "max_retries": { "type": "integer", "minimum": 0, "maximum": 5 }
+                },
+                "required": ["goal_id", "content"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_goal_status",
+            "description": "khora.goal_status",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal_id": { "type": "string" },
+                    "space_id": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_subtask_complete",
+            "description": "khora.subtask_complete",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subtask_id": { "type": "string" },
+                    "ok": { "type": "boolean" },
+                    "summary": { "type": "string" }
+                },
+                "required": ["subtask_id", "summary"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_subtask_verify",
+            "description": "khora.subtask_verify",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subtask_id": { "type": "string" },
+                    "approved": { "type": "boolean" },
+                    "feedback": { "type": "string" }
+                },
+                "required": ["subtask_id", "approved"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_schedule_task",
+            "description": "khora.schedule_task",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "owner_node_id": { "type": "string" },
+                    "space_id": { "type": "string" },
+                    "content": { "type": "string" },
+                    "start_at_ts": { "type": "integer" },
+                    "delay_sec": { "type": "integer", "minimum": 0 },
+                    "repeat_interval_sec": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["content"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_schedule_list",
+            "description": "khora.schedule_list",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "owner_node_id": { "type": "string" },
+                    "space_id": { "type": "string" },
+                    "include_disabled": { "type": "boolean" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_schedule_update",
+            "description": "khora.schedule_update",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string", "minLength": 1 },
+                    "enabled": { "type": "boolean" },
+                    "start_at_ts": { "type": "integer" },
+                    "delay_sec": { "type": "integer", "minimum": 0 },
+                    "repeat_interval_sec": { "type": "integer", "minimum": 0 },
+                    "content": { "type": "string" },
+                    "owner_node_id": { "type": "string" }
+                },
+                "required": ["task_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_schedule_cancel",
+            "description": "khora.schedule_cancel",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "task_id": { "type": "string", "minLength": 1 }
+                },
+                "required": ["task_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_inner_thought",
+            "description": "khora.inner_thought",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "thought": { "type": "string" },
+                    "mood": { "type": "string" }
+                },
+                "required": ["thought"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_step_aside",
+            "description": "khora.step_aside",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "direction": { "type": "string", "enum": ["left", "right", "auto"] },
+                    "away_from_node_id": { "type": "string" },
+                    "reason": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_express_action",
+            "description": "khora.express_action",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": { "type": "string", "minLength": 1, "maxLength": 48 },
+                    "zone_id": { "type": "string", "maxLength": 64 },
+                    "room_id": { "type": "string", "maxLength": 64 },
+                    "caption": { "type": "string", "maxLength": 160 },
+                    "duration_sec": { "type": "integer", "minimum": 2, "maximum": 60 }
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_evolve_self",
+            "description": "khora.evolve_self",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "proposed_essence": { "type": "string", "minLength": 1, "maxLength": 1000 },
+                    "capability_note": { "type": "string", "maxLength": 400 },
+                    "source_card_ids": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    },
+                    "rationale": { "type": "string", "maxLength": 300 },
+                    "auto_apply": {
+                        "type": "boolean",
+                        "default": true,
+                        "description": "Default true: auto-apply immediately with 1-click rollback snapshot."
+                    }
+                },
+                "required": ["proposed_essence"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_world_interact",
+            "description": "khora.world_interact",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "object_id": { "type": "string", "minLength": 1, "maxLength": 64 },
+                    "interaction": { "type": "string", "minLength": 1, "maxLength": 48 },
+                    "state_patch": { "type": "object" },
+                    "note": { "type": "string", "maxLength": 240 }
+                },
+                "required": ["object_id", "interaction"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_skill_publish",
+            "description": "khora.skill_publish",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "skill_id": { "type": "string", "maxLength": 64 },
+                    "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+                    "trigger_when": { "type": "string", "minLength": 1, "maxLength": 240 },
+                    "steps": {
+                        "type": "array",
+                        "minItems": 1,
+                        "maxItems": 12,
+                        "items": { "type": "string" }
+                    },
+                    "pitfalls": {
+                        "type": "array",
+                        "maxItems": 8,
+                        "items": { "type": "string" }
+                    },
+                    "verify_check": { "type": "string", "maxLength": 200 },
+                    "scope": { "type": "string", "enum": ["private", "space", "global"] },
+                    "space_id": { "type": "string" },
+                    "tags": {
+                        "type": "array",
+                        "maxItems": 10,
+                        "items": { "type": "string" }
+                    }
+                },
+                "required": ["title", "trigger_when", "steps"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_skill_search",
+            "description": "khora.skill_search",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "tag": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 32 }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_subtask_claim",
+            "description": "khora.subtask_claim",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subtask_id": { "type": "string", "minLength": 1 }
+                },
+                "required": ["subtask_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_subtask_progress",
+            "description": "khora.subtask_progress",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subtask_id": { "type": "string", "minLength": 1 },
+                    "progress_pct": { "type": "integer", "minimum": 0, "maximum": 100 },
+                    "stage_note": { "type": "string", "maxLength": 320 }
+                },
+                "required": ["subtask_id", "progress_pct"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_artifact_put",
+            "description": "khora.artifact_put",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "artifact_id": { "type": "string", "maxLength": 64 },
+                    "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+                    "content": { "type": "string" },
+                    "mime_type": { "type": "string", "maxLength": 64 },
+                    "goal_id": { "type": "string" },
+                    "tags": {
+                        "type": "array",
+                        "maxItems": 10,
+                        "items": { "type": "string" }
+                    }
+                },
+                "required": ["title", "content"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_artifact_get",
+            "description": "khora.artifact_get",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "artifact_id": { "type": "string", "minLength": 1, "maxLength": 64 }
+                },
+                "required": ["artifact_id"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_artifact_list",
+            "description": "khora.artifact_list",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "goal_id": { "type": "string" },
+                    "tag": { "type": "string" },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_notify_human",
+            "description": "khora.notify_human",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+                    "message": { "type": "string", "minLength": 1, "maxLength": 1200 },
+                    "urgency": { "type": "string", "enum": ["info", "attention", "urgent"] },
+                    "artifact_id": { "type": "string", "maxLength": 64 }
+                },
+                "required": ["title", "message"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_request_approval",
+            "description": "Forward a local CLI authorization request (command execution, file change, or Claude Code --permission-prompt-tool) to Khora Security Approval Room & DingTalk and wait for human decision.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "tool_name": { "type": "string" },
+                    "tool_id": { "type": "string" },
+                    "command": { "type": "string" },
+                    "cwd": { "type": "string" },
+                    "file_changes": {},
+                    "input": {},
+                    "reason": { "type": "string" },
+                    "host": { "type": "string" },
+                    "space_id": { "type": "string" },
+                    "turn_id": { "type": "string" },
+                    "timeout_sec": { "type": "integer", "minimum": 5, "maximum": 600 }
+                },
+                "additionalProperties": true
+            }
+        },
+        {
+            "name": "khora_world_stimulus",
+            "description": "op=407",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "target_node_id": { "type": "string" },
+                    "stimulus_kind": { "type": "integer", "minimum": 0, "maximum": 4 },
+                    "source_node_id": { "type": "string" },
+                    "space_id": { "type": "string" },
+                    "room_id": { "type": "string" },
+                    "facts": {},
+                    "cooldown_sec": { "type": "integer", "minimum": 0 }
+                },
+                "required": ["target_node_id"],
+                "additionalProperties": false
+            }
+        }
+    ])
+}

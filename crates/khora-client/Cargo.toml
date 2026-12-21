@@ -1,0 +1,27 @@
+[package]
+name = "khora-client"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+futures-util.workspace = true
+http.workspace = true
+khora-discovery.workspace = true
+khora-proto.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, features = ["net", "rt", "sync", "time"] }
+tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+khora-core.workspace = true
+khorad = { path = "../khorad" }
+tokio = { workspace = true, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }

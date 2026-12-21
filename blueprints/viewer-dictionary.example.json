@@ -1,0 +1,10 @@
+{
+  "1": "motion_offline",
+  "1:201": "motion_quota_depleted",
+  "2": "motion_idle",
+  "3": "motion_active",
+  "4": "motion_blocked",
+  "4:401": "motion_wait_approval",
+  "5:101": "motion_sleep",
+  "6": "motion_offboarded"
+}

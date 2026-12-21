@@ -1,0 +1,36 @@
+{
+  "hub_ws_url": "ws://127.0.0.1:18790/v1/ws/node",
+  "mdns_discover": false,
+  "nodes": [
+    {
+      "node_id": "n_api_1",
+      "token": "replace-api-1-token",
+      "provider": "deepseek",
+      "api_key_env": "DEEPSEEK_API_KEY",
+      "model": "deepseek-chat",
+      "daily_token_quota": 200000
+    },
+    {
+      "node_id": "n_api_2",
+      "token": "replace-api-2-token",
+      "provider": "anthropic",
+      "api_key_env": "ANTHROPIC_API_KEY",
+      "model": "claude-sonnet-4-20250514",
+      "daily_token_quota": 200000
+    },
+    {
+      "node_id": "n_api_3",
+      "token": "replace-api-3-token",
+      "provider": "gemini",
+      "api_key_env": "GEMINI_API_KEY",
+      "model": "gemini-2.5-flash",
+      "daily_token_quota": 200000
+    },
+    {
+      "node_id": "n_local_1",
+      "token": "replace-local-1-token",
+      "provider": "ollama",
+      "model": "qwen2.5:14b"
+    }
+  ]
+}

@@ -1,0 +1,640 @@
+//! Batched sleep consolidation (`FeatureFlags::SLEEP_CONSOLIDATION`):
+//! pluggable `SleepConsolidator` trait plus a 0-Token deterministic `RuleConsolidator` default.
+
+use std::collections::{BTreeMap, HashSet};
+use std::env;
+use std::fmt;
+use std::time::Duration;
+
+use khora_proto::{ErrCode, EventLogRecord, MemScope, MemTier, MemoryCard, OpCode};
+use serde::Deserialize;
+use serde_json::{Value, json};
+
+use crate::embeddings::post_json_sync;
+
+const DEFAULT_MAX_SUMMARY_CHARS: usize = 240;
+const DEFAULT_MAX_EVENTS_PER_CARD: usize = 8;
+const DEFAULT_CONSOLIDATED_IMPORTANCE: f32 = 0.65;
+const MAX_SNIPPET_CHARS: usize = 64;
+const MAX_ENTITIES_PER_CARD: usize = 8;
+const MAX_CARDS_PER_LLM_BATCH: usize = 8;
+/// Default HTTP timeout for optional background sleep consolidation requests (15 seconds).
+pub const DEFAULT_CONSOLIDATOR_TIMEOUT_MS: u64 = 15_000;
+
+/// Pluggable sleep-time event consolidation engine.
+///
+/// Implementations distill a batch of raw `EventLogRecord`s for `node_id` into compact
+/// traceable `Private` `MemoryCard`s when the node enters `LifecycleState::Sleeping (5)`.
+pub trait SleepConsolidator: Send + Sync {
+    fn consolidate(
+        &self,
+        node_id: &str,
+        events: &[EventLogRecord],
+        now_ts: i64,
+    ) -> Result<Vec<MemoryCard>, ErrCode>;
+}
+
+/// Deterministic 0-Token rule-based sleep consolidator (zero LLM calls).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RuleConsolidator {
+    pub max_summary_chars: usize,
+    pub max_events_per_card: usize,
+    pub default_importance: f32,
+}
+
+impl Default for RuleConsolidator {
+    fn default() -> Self {
+        Self {
+            max_summary_chars: DEFAULT_MAX_SUMMARY_CHARS,
+            max_events_per_card: DEFAULT_MAX_EVENTS_PER_CARD,
+            default_importance: DEFAULT_CONSOLIDATED_IMPORTANCE,
+        }
+    }
+}
+
+impl SleepConsolidator for RuleConsolidator {
+    fn consolidate(
+        &self,
+        node_id: &str,
+        events: &[EventLogRecord],
+        now_ts: i64,
+    ) -> Result<Vec<MemoryCard>, ErrCode> {
+        if node_id.trim().is_empty() {
+            return Err(ErrCode::InvalidPayload);
+        }
+
+        // Group relevant TurnDone (204) / ClientInput (201) events deterministically by space_id.
+        let mut grouped: BTreeMap<Option<String>, Vec<(&EventLogRecord, String)>> = BTreeMap::new();
+        for ev in events {
+            if let Some(snippet) = extract_event_snippet(ev) {
+                grouped
+                    .entry(ev.space_id.clone())
+                    .or_default()
+                    .push((ev, snippet));
+            }
+        }
+
+        let batch_size = self.max_events_per_card.max(1);
+        let summary_cap = self.max_summary_chars.max(16);
+        let importance = self.default_importance.clamp(0.0, 1.0);
+        let mut cards = Vec::new();
+
+        for (space_id, items) in grouped {
+            for chunk in items.chunks(batch_size) {
+                let mut source_event_ids = Vec::with_capacity(chunk.len());
+                let mut snippets = Vec::with_capacity(chunk.len());
+                let mut entity_ids: Vec<String> = Vec::new();
+
+                if let Some(ref sp) = space_id
+                    && !sp.trim().is_empty()
+                {
+                    push_unique_bounded(&mut entity_ids, sp, MAX_ENTITIES_PER_CARD);
+                }
+
+                for (ev, snippet) in chunk {
+                    if !source_event_ids.contains(&ev.event_id) {
+                        source_event_ids.push(ev.event_id.clone());
+                    }
+                    snippets.push(snippet.as_str());
+
+                    if let Some(turn_id) = ev.payload.get("turn_id").and_then(|v| v.as_str()) {
+                        push_unique_bounded(&mut entity_ids, turn_id, MAX_ENTITIES_PER_CARD);
+                    }
+                    if ev.actor_id != node_id
+                        && !matches!(
+                            ev.actor_id.as_str(),
+                            "world_stimulus" | "admin_0" | "operator" | "system" | "console"
+                        )
+                        && !ev.actor_id.starts_with("admin_")
+                    {
+                        push_unique_bounded(&mut entity_ids, &ev.actor_id, MAX_ENTITIES_PER_CARD);
+                    }
+                }
+
+                let joined = snippets.join("; ");
+                let summary = truncate_chars(&joined, summary_cap);
+                if summary.trim().is_empty() {
+                    continue;
+                }
+
+                cards.push(MemoryCard {
+                    card_id: String::new(),
+                    mem_scope: MemScope::Private,
+                    owner_id: node_id.to_string(),
+                    mem_tier: MemTier::Hot,
+                    pinned: false,
+                    summary,
+                    entity_ids,
+                    source_event_ids,
+                    importance,
+                    heat_score: importance,
+                    recall_count: 0,
+                    created_at: now_ts,
+                    last_recalled_at: now_ts,
+                });
+            }
+        }
+
+        Ok(cards)
+    }
+}
+
+/// Configuration for optional [`OpenAiCompatConsolidator`] loaded from `KHORA_CONSOLIDATOR_*`.
+#[derive(Clone, PartialEq, Eq)]
+pub struct ConsolidatorConfig {
+    pub base_url: String,
+    pub api_key: Option<String>,
+    pub model: String,
+    pub timeout_ms: u64,
+    pub max_summary_chars: usize,
+    pub fallback_to_rule: bool,
+}
+
+impl fmt::Debug for ConsolidatorConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ConsolidatorConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("model", &self.model)
+            .field("timeout_ms", &self.timeout_ms)
+            .field("max_summary_chars", &self.max_summary_chars)
+            .field("fallback_to_rule", &self.fallback_to_rule)
+            .finish()
+    }
+}
+
+impl ConsolidatorConfig {
+    /// Creates an explicit sleep consolidator endpoint configuration.
+    #[must_use]
+    pub fn new(
+        base_url: impl Into<String>,
+        model: impl Into<String>,
+        api_key: Option<String>,
+    ) -> Self {
+        Self {
+            base_url: base_url.into(),
+            api_key,
+            model: model.into(),
+            timeout_ms: DEFAULT_CONSOLIDATOR_TIMEOUT_MS,
+            max_summary_chars: DEFAULT_MAX_SUMMARY_CHARS,
+            fallback_to_rule: true,
+        }
+    }
+
+    /// Reads `KHORA_CONSOLIDATOR_BASE_URL`, `KHORA_CONSOLIDATOR_MODEL`,
+    /// `KHORA_CONSOLIDATOR_API_KEY`, and `KHORA_CONSOLIDATOR_TIMEOUT_MS`.
+    ///
+    /// Returns `Ok(None)` when `KHORA_CONSOLIDATOR_BASE_URL` is unset or empty (0-Token default).
+    pub fn from_env() -> Result<Option<Self>, ErrCode> {
+        let Some(base_url) = env::var("KHORA_CONSOLIDATOR_BASE_URL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+        else {
+            return Ok(None);
+        };
+
+        let model = env::var("KHORA_CONSOLIDATOR_MODEL")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty())
+            .ok_or(ErrCode::InvalidPayload)?;
+
+        let api_key = env::var("KHORA_CONSOLIDATOR_API_KEY")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+
+        let timeout_ms = match env::var("KHORA_CONSOLIDATOR_TIMEOUT_MS") {
+            Ok(raw) if !raw.trim().is_empty() => raw
+                .trim()
+                .parse::<u64>()
+                .ok()
+                .filter(|&v| v > 0)
+                .ok_or(ErrCode::InvalidPayload)?,
+            _ => DEFAULT_CONSOLIDATOR_TIMEOUT_MS,
+        };
+
+        Ok(Some(Self {
+            base_url,
+            api_key,
+            model,
+            timeout_ms,
+            max_summary_chars: DEFAULT_MAX_SUMMARY_CHARS,
+            fallback_to_rule: true,
+        }))
+    }
+}
+
+/// Normalizes a base URL into an OpenAI-compatible `/v1/chat/completions` URL.
+#[must_use]
+pub fn normalize_consolidator_url(base_url: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    if trimmed.ends_with("/chat/completions") {
+        trimmed.to_string()
+    } else if trimmed.ends_with("/v1") || trimmed.ends_with("/openai") {
+        format!("{trimmed}/chat/completions")
+    } else {
+        format!("{trimmed}/v1/chat/completions")
+    }
+}
+
+/// Optional cheap-model batched sleep consolidator (`OpenAI-compatible /v1/chat/completions`).
+///
+/// Invoked ONLY when `KHORA_CONSOLIDATOR_*` is configured AND a node with Bit 4
+/// (`FeatureFlags::SLEEP_CONSOLIDATION`) enters `LifecycleState::Sleeping (5)`.
+/// Falls back cleanly to 0-Token [`RuleConsolidator`] on transient transport failures when enabled.
+#[derive(Clone)]
+pub struct OpenAiCompatConsolidator {
+    endpoint: String,
+    api_key: Option<String>,
+    model: String,
+    timeout: Duration,
+    max_summary_chars: usize,
+    fallback_to_rule: bool,
+    fallback: RuleConsolidator,
+}
+
+impl fmt::Debug for OpenAiCompatConsolidator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("OpenAiCompatConsolidator")
+            .field("endpoint", &self.endpoint)
+            .field("api_key", &self.api_key.as_ref().map(|_| "[REDACTED]"))
+            .field("model", &self.model)
+            .field("timeout", &self.timeout)
+            .field("max_summary_chars", &self.max_summary_chars)
+            .field("fallback_to_rule", &self.fallback_to_rule)
+            .finish()
+    }
+}
+
+impl OpenAiCompatConsolidator {
+    /// Creates an [`OpenAiCompatConsolidator`] from [`ConsolidatorConfig`].
+    pub fn new(cfg: ConsolidatorConfig) -> Result<Self, ErrCode> {
+        let base = cfg.base_url.trim();
+        let model = cfg.model.trim();
+        if base.is_empty() || model.is_empty() {
+            return Err(ErrCode::InvalidPayload);
+        }
+        let max_summary_chars = cfg.max_summary_chars.max(16);
+        Ok(Self {
+            endpoint: normalize_consolidator_url(base),
+            api_key: cfg.api_key.filter(|k| !k.trim().is_empty()),
+            model: model.to_string(),
+            timeout: Duration::from_millis(cfg.timeout_ms.max(100)),
+            max_summary_chars,
+            fallback_to_rule: cfg.fallback_to_rule,
+            fallback: RuleConsolidator {
+                max_summary_chars,
+                ..RuleConsolidator::default()
+            },
+        })
+    }
+
+    /// Loads an optional consolidator from `KHORA_CONSOLIDATOR_*` environment variables.
+    pub fn from_env() -> Result<Option<Self>, ErrCode> {
+        match ConsolidatorConfig::from_env()? {
+            Some(cfg) => Ok(Some(Self::new(cfg)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// Returns the normalized `/v1/chat/completions` endpoint URL.
+    #[must_use]
+    pub fn endpoint(&self) -> &str {
+        &self.endpoint
+    }
+
+    fn distill_remote(
+        &self,
+        node_id: &str,
+        relevant: &[(&EventLogRecord, String)],
+        now_ts: i64,
+    ) -> Result<Vec<MemoryCard>, ErrCode> {
+        let valid_event_ids: HashSet<&str> = relevant
+            .iter()
+            .map(|(ev, _)| ev.event_id.as_str())
+            .collect();
+        let fallback_event_ids: Vec<String> =
+            relevant.iter().map(|(ev, _)| ev.event_id.clone()).collect();
+
+        let compact_events: Vec<Value> = relevant
+            .iter()
+            .map(|(ev, snippet)| {
+                json!({
+                    "event_id": ev.event_id,
+                    "space_id": ev.space_id,
+                    "actor_id": ev.actor_id,
+                    "op": ev.op as u16,
+                    "snippet": snippet,
+                })
+            })
+            .collect();
+
+        let user_json = serde_json::to_string(&json!({
+            "node_id": node_id,
+            "max_cards": MAX_CARDS_PER_LLM_BATCH,
+            "max_summary_chars": self.max_summary_chars,
+            "events": compact_events,
+        }))
+        .map_err(|_| ErrCode::InternalError)?;
+
+        let req_body = json!({
+            "model": self.model,
+            "temperature": 0.1,
+            "response_format": { "type": "json_object" },
+            "messages": [
+                {
+                    "role": "system",
+                    "content": "json_only:{\"cards\":[{\"summary\":\"string\",\"entity_ids\":[\"string\"],\"source_event_ids\":[\"string\"],\"importance\":0.7}]}"
+                },
+                {
+                    "role": "user",
+                    "content": user_json
+                }
+            ]
+        });
+
+        let resp_val = post_json_sync(
+            &self.endpoint,
+            self.api_key.as_deref(),
+            &req_body,
+            self.timeout,
+        )?;
+        let raw_content = resp_val
+            .get("choices")
+            .and_then(Value::as_array)
+            .and_then(|arr| arr.first())
+            .and_then(|c| c.get("message"))
+            .and_then(|m| m.get("content"))
+            .and_then(Value::as_str)
+            .ok_or(ErrCode::InvalidPayload)?;
+
+        let cleaned = strip_json_fence(raw_content);
+
+        #[derive(Deserialize)]
+        struct RawCard {
+            summary: String,
+            #[serde(default)]
+            entity_ids: Vec<String>,
+            #[serde(default)]
+            source_event_ids: Vec<String>,
+            #[serde(default)]
+            importance: Option<f32>,
+        }
+        #[derive(Deserialize)]
+        struct RawResponse {
+            cards: Vec<RawCard>,
+        }
+
+        let parsed: RawResponse =
+            serde_json::from_str(cleaned).map_err(|_| ErrCode::InvalidPayload)?;
+
+        let mut cards = Vec::new();
+        for item in parsed.cards.into_iter().take(MAX_CARDS_PER_LLM_BATCH) {
+            let summary =
+                truncate_chars(&normalize_whitespace(&item.summary), self.max_summary_chars);
+            if summary.is_empty() {
+                continue;
+            }
+            let mut entity_ids = Vec::new();
+            for ent in &item.entity_ids {
+                push_unique_bounded(&mut entity_ids, ent, MAX_ENTITIES_PER_CARD);
+            }
+            let mut source_event_ids: Vec<String> = item
+                .source_event_ids
+                .into_iter()
+                .filter(|id| valid_event_ids.contains(id.as_str()))
+                .collect();
+            if source_event_ids.is_empty() {
+                source_event_ids = fallback_event_ids.clone();
+            }
+            let importance = item
+                .importance
+                .filter(|v| v.is_finite())
+                .unwrap_or(DEFAULT_CONSOLIDATED_IMPORTANCE)
+                .clamp(0.0, 1.0);
+
+            cards.push(MemoryCard {
+                card_id: String::new(),
+                mem_scope: MemScope::Private,
+                owner_id: node_id.to_string(),
+                mem_tier: MemTier::Hot,
+                pinned: false,
+                summary,
+                entity_ids,
+                source_event_ids,
+                importance,
+                heat_score: importance,
+                recall_count: 0,
+                created_at: now_ts,
+                last_recalled_at: now_ts,
+            });
+        }
+
+        Ok(cards)
+    }
+}
+
+impl SleepConsolidator for OpenAiCompatConsolidator {
+    fn consolidate(
+        &self,
+        node_id: &str,
+        events: &[EventLogRecord],
+        now_ts: i64,
+    ) -> Result<Vec<MemoryCard>, ErrCode> {
+        if node_id.trim().is_empty() {
+            return Err(ErrCode::InvalidPayload);
+        }
+
+        let relevant: Vec<(&EventLogRecord, String)> = events
+            .iter()
+            .filter_map(|ev| extract_event_snippet(ev).map(|s| (ev, s)))
+            .collect();
+        if relevant.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        match self.distill_remote(node_id, &relevant, now_ts) {
+            Ok(cards) => Ok(cards),
+            Err(_) if self.fallback_to_rule => self.fallback.consolidate(node_id, events, now_ts),
+            Err(err) => Err(err),
+        }
+    }
+}
+
+fn strip_json_fence(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if let Some(rest) = trimmed.strip_prefix("```") {
+        let after_lang = rest
+            .strip_prefix("json")
+            .or_else(|| rest.strip_prefix("JSON"))
+            .unwrap_or(rest)
+            .trim_start();
+        if let Some(inner) = after_lang.strip_suffix("```") {
+            return inner.trim();
+        }
+    }
+    trimmed
+}
+
+fn is_sensory_or_noise_text(ev: &EventLogRecord, text: &str) -> bool {
+    if ev.actor_id == "world_stimulus"
+        || ev.actor_id.starts_with("world_stimulus")
+        || ev.actor_id == "world_pulse"
+        || ev.actor_id.starts_with("world_pulse")
+    {
+        return true;
+    }
+    if ev.payload.get("input_type").and_then(|v| v.as_u64()) == Some(2) {
+        return true;
+    }
+    let trimmed = text.trim();
+    if trimmed.chars().count() < 12 {
+        return true;
+    }
+    if trimmed.starts_with("{\"event_id\":")
+        || trimmed.contains("\"pulse\":true")
+        || trimmed.contains("\"world_rule\":\"sensory_stimulus\"")
+        || trimmed.contains("\"world_rule\": \"sensory_stimulus\"")
+        || trimmed.starts_with("[sensory")
+        || trimmed.starts_with("[world_stimulus")
+    {
+        return true;
+    }
+    false
+}
+
+fn extract_event_snippet(ev: &EventLogRecord) -> Option<String> {
+    match ev.op {
+        OpCode::TurnDone => {
+            let text = ev
+                .payload
+                .get("output")
+                .and_then(|v| v.as_str())
+                .map(normalize_whitespace)
+                .filter(|s| !s.is_empty())
+                .or_else(|| {
+                    ev.payload
+                        .get("turn_id")
+                        .and_then(|v| v.as_str())
+                        .map(normalize_whitespace)
+                        .filter(|s| !s.is_empty())
+                })?;
+            if is_sensory_or_noise_text(ev, &text) {
+                return None;
+            }
+            Some(format!("204:{}", truncate_chars(&text, MAX_SNIPPET_CHARS)))
+        }
+        OpCode::ClientInput => {
+            let text = ev
+                .payload
+                .get("content")
+                .and_then(|v| v.as_str())
+                .map(normalize_whitespace)
+                .filter(|s| !s.is_empty())?;
+            if is_sensory_or_noise_text(ev, &text) {
+                return None;
+            }
+            Some(format!("201:{}", truncate_chars(&text, MAX_SNIPPET_CHARS)))
+        }
+        _ => None,
+    }
+}
+
+fn normalize_whitespace(raw: &str) -> String {
+    raw.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn truncate_chars(text: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for (idx, ch) in text.chars().enumerate() {
+        if idx >= max_chars {
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn push_unique_bounded(target: &mut Vec<String>, item: &str, max_len: usize) {
+    let trimmed = item.trim();
+    if trimmed.is_empty() || target.len() >= max_len {
+        return;
+    }
+    if !target.iter().any(|existing| existing == trimmed) {
+        target.push(trimmed.to_string());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    #[test]
+    fn rule_consolidator_distills_turn_done_and_client_input_with_caps() -> Result<(), ErrCode> {
+        let consolidator = RuleConsolidator {
+            max_summary_chars: 90,
+            max_events_per_card: 2,
+            default_importance: 0.7,
+        };
+
+        let events = vec![
+            EventLogRecord {
+                event_id: "e_1".to_string(),
+                space_id: Some("sp_01".to_string()),
+                actor_id: "node_a".to_string(),
+                op: OpCode::NodeStateChange,
+                payload: json!({"next_state": 3}),
+                ts: 100,
+            },
+            EventLogRecord {
+                event_id: "e_2".to_string(),
+                space_id: Some("sp_01".to_string()),
+                actor_id: "client_b".to_string(),
+                op: OpCode::ClientInput,
+                payload: json!({"space_id": "sp_01", "target_node_id": "node_a", "input_type": 0, "content": "audit db_pool timeout"}),
+                ts: 101,
+            },
+            EventLogRecord {
+                event_id: "e_3".to_string(),
+                space_id: Some("sp_01".to_string()),
+                actor_id: "node_a".to_string(),
+                op: OpCode::TurnDone,
+                payload: json!({"turn_id": "t_1", "status_code": 0, "output": "raised max_connections to 32"}),
+                ts: 102,
+            },
+            EventLogRecord {
+                event_id: "e_4".to_string(),
+                space_id: Some("sp_01".to_string()),
+                actor_id: "node_a".to_string(),
+                op: OpCode::TurnDone,
+                payload: json!({"turn_id": "t_2", "status_code": 0, "output": "verified pool latency under 5ms"}),
+                ts: 103,
+            },
+        ];
+
+        let cards = consolidator.consolidate("node_a", &events, 200)?;
+        assert_eq!(cards.len(), 2);
+
+        assert_eq!(cards[0].mem_scope, MemScope::Private);
+        assert_eq!(cards[0].owner_id, "node_a");
+        assert_eq!(cards[0].mem_tier, MemTier::Hot);
+        assert_eq!(cards[0].source_event_ids, vec!["e_2", "e_3"]);
+        assert!(cards[0].summary.chars().count() <= 90);
+        assert!(cards[0].summary.contains("201:audit db_pool timeout"));
+        assert!(cards[0].entity_ids.contains(&"sp_01".to_string()));
+        assert!(cards[0].entity_ids.contains(&"t_1".to_string()));
+        assert!(cards[0].entity_ids.contains(&"client_b".to_string()));
+
+        assert_eq!(cards[1].source_event_ids, vec!["e_4"]);
+        assert!(cards[1].summary.contains("204:verified pool latency"));
+
+        // Non-relevant events only -> 0 cards.
+        let ignored = consolidator.consolidate("node_a", &events[..1], 201)?;
+        assert!(ignored.is_empty());
+        Ok(())
+    }
+}

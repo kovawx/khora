@@ -1,0 +1,45 @@
+# syntax=docker/dockerfile:1
+# Multi-stage production build for Khora headless Rust engine (`khorad`).
+# Uses BuildKit cache mounts so incremental Rust rebuilds take ~30-60s instead of re-fetching crates.io.
+
+FROM rust:slim-bookworm AS builder
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    pkg-config \
+    libssl-dev \
+    ca-certificates \
+    && rm -rf /var/lib/apt/lists/*
+
+WORKDIR /src
+
+# Copy workspace manifests & crates (lean build context uploaded without target/ or apps/)
+COPY Cargo.toml Cargo.lock ./
+COPY crates ./crates
+
+# Build only the khorad daemon binary in release mode with persistent cargo registry + target caches
+RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked \
+    --mount=type=cache,target=/usr/local/cargo/git,sharing=locked \
+    --mount=type=cache,target=/src/target,sharing=locked \
+    cargo build --release --locked -p khorad --bin khorad \
+    && cp /src/target/release/khorad /usr/local/bin/khorad
+
+FROM debian:bookworm-slim AS runtime
+
+RUN apt-get update && apt-get install -y --no-install-recommends \
+    ca-certificates \
+    curl \
+    && rm -rf /var/lib/apt/lists/*
+
+COPY --from=builder /usr/local/bin/khorad /usr/local/bin/khorad
+
+RUN mkdir -p /data /etc/khora
+
+ENV KHORA_CONFIG_PATH=/etc/khora/hub.json
+ENV RUST_LOG=khorad=info,khora_core=info
+
+EXPOSE 18790
+
+HEALTHCHECK --interval=15s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fsS http://127.0.0.1:18790/v1/spec >/dev/null || exit 1
+
+ENTRYPOINT ["/usr/local/bin/khorad"]

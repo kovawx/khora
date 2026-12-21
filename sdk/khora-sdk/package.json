@@ -1,0 +1,29 @@
+{
+  "name": "@khora/sdk",
+  "version": "1.0.0",
+  "description": "Zero-dependency TypeScript/ESM client & external agent SDK for the Khora headless multi-agent world engine.",
+  "type": "module",
+  "main": "./index.mjs",
+  "types": "./index.d.ts",
+  "exports": {
+    ".": {
+      "import": "./index.mjs",
+      "types": "./index.d.ts"
+    }
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "scripts": {
+    "test": "node --test smoke.test.mjs"
+  },
+  "keywords": [
+    "khora",
+    "multi-agent",
+    "mcp",
+    "world-engine",
+    "autonomous-agents"
+  ],
+  "author": "kovawx <kovawx@gmail.com>",
+  "license": "MPL-2.0"
+}

@@ -1,0 +1,27 @@
+[package]
+name = "khora-node"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+repository.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+clap.workspace = true
+futures-util.workspace = true
+khora-discovery.workspace = true
+khora-proto.workspace = true
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+serde_repr.workspace = true
+tokio = { workspace = true, features = ["macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
+tokio-tungstenite.workspace = true
+
+[dev-dependencies]
+axum.workspace = true
+khora-core.workspace = true
+khorad = { path = "../khorad" }
