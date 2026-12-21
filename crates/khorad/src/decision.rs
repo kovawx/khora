@@ -1069,13 +1069,9 @@ pub async fn evaluate_approval_risk(
     // revive an expired authorization grant, cross restricted space boundaries, or expand
     // existing authorization scope.
     if auto_allow {
-        let boundary = state.engine().evaluate_model_approval_boundary(
-            node_id,
-            space_id,
-            tool_id,
-            args,
-            now_ts,
-        );
+        let boundary = state
+            .engine()
+            .evaluate_model_approval_boundary(node_id, space_id, tool_id, args, now_ts);
         let space_restricted = space_id.is_some_and(|sp| {
             !state
                 .engine()

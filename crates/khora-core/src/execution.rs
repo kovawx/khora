@@ -484,14 +484,19 @@ pub struct ExecutionStallAlert {
 #[derive(Debug, Clone, Default)]
 struct TurnTelemetryState {
     reported_activity: Option<ExecutionActivityKind>,
+    reported_activity_ts: Option<i64>,
     active_child_processes: Option<u32>,
+    active_child_processes_ts: Option<i64>,
     last_command_exit_code: Option<i32>,
+    last_command_exit_code_ts: Option<i64>,
     last_command_finished_at: Option<i64>,
+    last_command_finished_at_ts: Option<i64>,
     command_label: Option<String>,
+    command_label_ts: Option<i64>,
     progress_seq: u64,
     last_progress_ts: i64,
-    /// Timestamp of the last execution/process telemetry sample for this turn.
-    /// NEVER refreshed by plain `HeartbeatPayload`!
+    /// Timestamp of the last explicit child-process observation (`active_child_processes`).
+    /// NEVER refreshed by plain `HeartbeatPayload` or partial exit-code-only telemetry!
     last_process_telemetry_ts: Option<i64>,
     last_wake_ts: Option<i64>,
     recovery_attempts: u32,
@@ -500,7 +505,13 @@ struct TurnTelemetryState {
     alerted: bool,
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct LiveConnectionRecoveryCaps {
+    protocol_caps: Option<u64>,
+    recovery_protocol_version: Option<u8>,
+}
+
+#[derive(Debug, Clone, Default)]
 struct ExecutionTrackerState {
     policy: StallPolicyConfig,
     /// Per `(node_id, turn_id)` live telemetry & progress tracking.
@@ -509,8 +520,10 @@ struct ExecutionTrackerState {
     node_wake_ts: HashMap<String, i64>,
     node_heartbeat_ts: HashMap<String, i64>,
     node_process_telemetry_ts: HashMap<String, i64>,
-    /// Per `node_id` advertised recovery protocol version (`>= 1` supports targeted turn recovery).
-    node_recovery_protocol_version: HashMap<String, u8>,
+    /// Per `node_id` live WS connection recovery capability declaration (distinct from pre-seeded
+    /// `NodeContract` metadata so legacy connections cannot be misclassified and capable
+    /// connections advertising `protocol_caps=1` or `recovery_protocol_version>=1` are recognized).
+    node_live_recovery_caps: HashMap<String, LiveConnectionRecoveryCaps>,
     /// Per `node_id` timestamps of confirmed auto-recoveries (for sliding-window rate limit).
     node_recovery_history: HashMap<String, Vec<i64>>,
     /// Alerted `turn_id` keys ensuring single alert per declared stall window.
@@ -522,6 +535,10 @@ struct ExecutionTrackerState {
     audit_seq: u64,
     request_seq: u64,
 }
+
+/// Opaque transactional snapshot of [`ExecutionTracker`] for rollback on storage write failures.
+#[derive(Debug, Clone)]
+pub struct ExecutionTrackerSnapshot(ExecutionTrackerState);
 
 /// Thread-safe execution diagnostics & stuck-turn recovery tracker owned by `HubEngine`.
 #[derive(Debug, Default)]
@@ -556,45 +573,147 @@ impl ExecutionTracker {
         Ok(())
     }
 
-    /// Records the targeted recovery protocol version advertised by a node on `op=101 NodeRegister`.
-    pub fn set_node_recovery_protocol_version(&self, node_id: &str, version: u8) {
+    /// Captures a complete transactional snapshot of tracker state for rollback on write failures.
+    #[must_use]
+    pub fn snapshot_state(&self) -> ExecutionTrackerSnapshot {
+        ExecutionTrackerSnapshot(self.inner.read().map(|g| g.clone()).unwrap_or_default())
+    }
+
+    /// Restores a previously captured [`ExecutionTrackerSnapshot`] after a failed durable write.
+    pub fn restore_state(&self, snapshot: ExecutionTrackerSnapshot) {
         if let Ok(mut state) = self.write_state() {
-            if version == 0 {
-                state.node_recovery_protocol_version.remove(node_id);
+            *state = snapshot.0;
+        }
+    }
+
+    /// Records the targeted-recovery capabilities declared by a node on its active `op=101`
+    /// connection (`protocol_caps` bitmask and/or `recovery_protocol_version`).
+    ///
+    /// When either field is `Some(_)`, the live connection declaration takes precedence over
+    /// pre-seeded `NodeContract` metadata so old nodes explicitly declaring `0` are not
+    /// misclassified and capable nodes declaring `protocol_caps=1` are recognized.
+    pub fn set_node_connection_recovery_caps(
+        &self,
+        node_id: &str,
+        protocol_caps: Option<u64>,
+        recovery_protocol_version: Option<u8>,
+    ) {
+        if let Ok(mut state) = self.write_state() {
+            if protocol_caps.is_none() && recovery_protocol_version.is_none() {
+                state.node_live_recovery_caps.remove(node_id);
             } else {
-                state
-                    .node_recovery_protocol_version
-                    .insert(node_id.to_string(), version);
+                state.node_live_recovery_caps.insert(
+                    node_id.to_string(),
+                    LiveConnectionRecoveryCaps {
+                        protocol_caps,
+                        recovery_protocol_version,
+                    },
+                );
             }
         }
     }
 
-    /// Returns `true` if `rec` advertises targeted turn recovery support either via
-    /// `NodeContract.protocol_caps & PROTOCOL_CAP_TARGETED_TURN_RECOVERY` or via
-    /// `recovery_protocol_version >= 1` during `op=101` registration.
+    /// Records the targeted recovery protocol version advertised by a node on `op=101 NodeRegister`.
+    pub fn set_node_recovery_protocol_version(&self, node_id: &str, version: u8) {
+        self.set_node_connection_recovery_caps(
+            node_id,
+            None,
+            if version == 0 { None } else { Some(version) },
+        );
+    }
+
+    /// Returns `true` if `rec` advertises targeted turn recovery support either via the live
+    /// `op=101` connection declaration (`protocol_caps & PROTOCOL_CAP_TARGETED_TURN_RECOVERY` or
+    /// `recovery_protocol_version >= 1`), or (when the connection omitted both fields) via
+    /// pre-seeded `NodeContract.protocol_caps`.
     #[must_use]
     pub fn node_supports_targeted_recovery(&self, rec: &NodeRecord) -> bool {
-        if (rec.meta.contract.protocol_caps & PROTOCOL_CAP_TARGETED_TURN_RECOVERY) != 0 {
-            return true;
-        }
         self.inner
             .read()
             .ok()
-            .and_then(|g| {
-                g.node_recovery_protocol_version
-                    .get(&rec.meta.node_id)
-                    .copied()
-            })
-            .is_some_and(|v| v >= 1)
+            .is_some_and(|g| supports_targeted_recovery_inner(&g, rec))
     }
 
     /// Hydrates persisted recovery audit records from storage on startup.
     pub fn hydrate_audit_log(&self, records: Vec<TurnRecoveryAuditRecord>) {
+        self.hydrate_persisted_state(records, Vec::new(), Vec::new());
+    }
+
+    /// Hydrates durable recovery audit records, pending recovery requests, and terminal/recovered
+    /// turn outcomes from SQLite on Hub startup.
+    pub fn hydrate_persisted_state(
+        &self,
+        records: Vec<TurnRecoveryAuditRecord>,
+        pending_recoveries: Vec<PendingTurnRecovery>,
+        outcomes: Vec<TurnOutcomeRecord>,
+    ) {
         if let Ok(mut state) = self.write_state() {
-            state.audit_seq = records.len() as u64;
+            let mut max_audit_seq = records.len() as u64;
+            let mut max_req_seq = 0_u64;
+            for rec in &records {
+                if let Some(seq) = parse_trailing_seq(&rec.audit_id) {
+                    max_audit_seq = max_audit_seq.max(seq);
+                }
+                if let Some(ref rid) = rec.recovery_request_id
+                    && let Some(seq) = parse_trailing_seq(rid)
+                {
+                    max_req_seq = max_req_seq.max(seq);
+                }
+            }
+            state.audit_seq = state.audit_seq.max(max_audit_seq);
             state.audit_log = records;
             state.audit_log.truncate(MAX_RECOVERY_AUDIT_ENTRIES);
+
+            for pending in pending_recoveries {
+                if let Some(seq) = parse_trailing_seq(&pending.recovery_request_id) {
+                    max_req_seq = max_req_seq.max(seq);
+                }
+                let entry = state
+                    .turns
+                    .entry((pending.node_id.clone(), pending.turn_id.clone()))
+                    .or_default();
+                entry.progress_seq = entry.progress_seq.max(pending.expected_progress_seq);
+                if entry.last_command_exit_code.is_none() {
+                    entry.last_command_exit_code = pending.command_exit_code;
+                }
+                if entry.command_label.is_none() {
+                    entry.command_label = pending.command_label.clone();
+                }
+                entry.pending_recovery = Some(pending);
+            }
+            state.request_seq = state.request_seq.max(max_req_seq);
+
+            for out in outcomes {
+                state.outcomes.insert(out.turn_id.clone(), out);
+            }
         }
+    }
+
+    /// Exports current audit log, active pending recoveries, and preserved turn outcomes for
+    /// atomic durable persistence.
+    #[must_use]
+    pub fn export_persisted_state(
+        &self,
+    ) -> (
+        Vec<TurnRecoveryAuditRecord>,
+        Vec<PendingTurnRecovery>,
+        Vec<TurnOutcomeRecord>,
+    ) {
+        self.inner
+            .read()
+            .map(|g| {
+                let mut pending: Vec<PendingTurnRecovery> = g
+                    .turns
+                    .values()
+                    .filter_map(|t| t.pending_recovery.clone())
+                    .collect();
+                pending.sort_by(|a, b| a.recovery_request_id.cmp(&b.recovery_request_id));
+                let mut outcomes: Vec<TurnOutcomeRecord> = g.outcomes.values().cloned().collect();
+                outcomes.sort_by_key(|o| std::cmp::Reverse(o.recorded_at));
+                outcomes.truncate(MAX_RECOVERY_AUDIT_ENTRIES);
+                (g.audit_log.clone(), pending, outcomes)
+            })
+            .unwrap_or_default()
     }
 
     /// Records the start of a newly dispatched turn.
@@ -692,11 +811,14 @@ impl ExecutionTracker {
 
     /// Ingests structured [`ExecutionTelemetry`] reported by a node.
     /// Returns `true` when genuine new forward progress occurred (restarting the silence window).
+    ///
+    /// Enforces per-turn, per-field sampling order (`reported_at` monotonicity) so out-of-order
+    /// late samples NEVER overwrite newer process/activity state, and tracks child-process
+    /// observation freshness independently so partial exit-code-only telemetry NEVER renews stale
+    /// zero-child-process evidence.
     pub fn ingest_telemetry(&self, node_id: &str, tel: &ExecutionTelemetry, now_ts: i64) -> bool {
         let sample_ts = tel.reported_at.unwrap_or(now_ts);
-        let has_process_evidence = tel.active_child_processes.is_some()
-            || tel.last_command_exit_code.is_some()
-            || tel.last_command_finished_at.is_some();
+        let has_child_process_snapshot = tel.active_child_processes.is_some();
         let mut advanced_progress = false;
 
         if let Ok(mut state) = self.write_state() {
@@ -705,7 +827,7 @@ impl ExecutionTracker {
                 .entry(node_id.to_string())
                 .and_modify(|ts| *ts = (*ts).max(sample_ts))
                 .or_insert(sample_ts);
-            if has_process_evidence {
+            if has_child_process_snapshot {
                 state
                     .node_process_telemetry_ts
                     .entry(node_id.to_string())
@@ -729,29 +851,47 @@ impl ExecutionTracker {
                     let prev_seq = entry.progress_seq;
                     let prev_cmd_fin = entry.last_command_finished_at;
 
-                    if has_process_evidence {
-                        entry.last_process_telemetry_ts = Some(
-                            entry
-                                .last_process_telemetry_ts
-                                .map_or(sample_ts, |p| p.max(sample_ts)),
-                        );
+                    // Per-field monotonic timestamp merge: out-of-order older samples are ignored.
+                    if let Some(children) = tel.active_child_processes
+                        && entry
+                            .active_child_processes_ts
+                            .is_none_or(|prev| sample_ts >= prev)
+                    {
+                        entry.active_child_processes = Some(children);
+                        entry.active_child_processes_ts = Some(sample_ts);
+                        entry.last_process_telemetry_ts = Some(sample_ts);
                     }
-                    if let Some(act) = tel.activity {
+                    if let Some(act) = tel.activity
+                        && entry
+                            .reported_activity_ts
+                            .is_none_or(|prev| sample_ts >= prev)
+                    {
                         entry.reported_activity = Some(act);
+                        entry.reported_activity_ts = Some(sample_ts);
                     }
-                    if tel.active_child_processes.is_some() {
-                        entry.active_child_processes = tel.active_child_processes;
+                    if let Some(exit_code) = tel.last_command_exit_code
+                        && entry
+                            .last_command_exit_code_ts
+                            .is_none_or(|prev| sample_ts >= prev)
+                    {
+                        entry.last_command_exit_code = Some(exit_code);
+                        entry.last_command_exit_code_ts = Some(sample_ts);
                     }
-                    if tel.last_command_exit_code.is_some() {
-                        entry.last_command_exit_code = tel.last_command_exit_code;
+                    if let Some(cmd_fin) = tel.last_command_finished_at
+                        && entry
+                            .last_command_finished_at_ts
+                            .is_none_or(|prev| sample_ts >= prev)
+                    {
+                        entry.last_command_finished_at = Some(cmd_fin);
+                        entry.last_command_finished_at_ts = Some(sample_ts);
                     }
-                    if tel.last_command_finished_at.is_some() {
-                        entry.last_command_finished_at = tel.last_command_finished_at;
-                    }
-                    if let Some(ref lbl) = tel.command_label {
+                    if let Some(ref lbl) = tel.command_label
+                        && entry.command_label_ts.is_none_or(|prev| sample_ts >= prev)
+                    {
                         let cleaned: String = lbl.trim().chars().take(120).collect();
                         if !cleaned.is_empty() {
                             entry.command_label = Some(cleaned);
+                            entry.command_label_ts = Some(sample_ts);
                         }
                     }
                     if let Some(w_ts) = tel.last_wake_ts {
@@ -919,12 +1059,7 @@ impl ExecutionTracker {
             .copied()
             .unwrap_or(last_heartbeat_ts);
 
-        let supports_targeted_recovery =
-            (rec.meta.contract.protocol_caps & PROTOCOL_CAP_TARGETED_TURN_RECOVERY) != 0
-                || state
-                    .node_recovery_protocol_version
-                    .get(&rec.meta.node_id)
-                    .is_some_and(|&v| v >= 1);
+        let supports_targeted_recovery = supports_targeted_recovery_inner(&state, rec);
 
         let mut recent_outcomes: Vec<TurnOutcomeRecord> = state
             .outcomes
@@ -1057,7 +1192,115 @@ impl ExecutionTracker {
             })
             .unwrap_or(0);
 
-        let fresh_progress = expected_progress_seq.is_some_and(|exp| current_seq > exp);
+        let timeout_i64 =
+            i64::try_from(state.policy.recovery_confirm_timeout_sec).unwrap_or(i64::MAX);
+        let existing_pending = state
+            .turns
+            .get(&key)
+            .and_then(|t| t.pending_recovery.clone());
+        let fresh_progress = expected_progress_seq.is_some_and(|exp| current_seq > exp)
+            || existing_pending
+                .as_ref()
+                .is_some_and(|p| current_seq > p.expected_progress_seq);
+
+        // Enforce single in-flight pending recovery request per turn: duplicate requests during the
+        // confirmation window return the existing pending state without overwriting the request ID
+        // or re-sending a second `op=107 recover_turn` frame.
+        if let Some(existing) = existing_pending {
+            if !fresh_progress && now_ts.saturating_sub(existing.requested_at) < timeout_i64 {
+                let audit = state
+                    .audit_log
+                    .iter()
+                    .find(|a| {
+                        a.recovery_request_id.as_deref()
+                            == Some(existing.recovery_request_id.as_str())
+                    })
+                    .cloned()
+                    .unwrap_or_else(|| TurnRecoveryAuditRecord {
+                        audit_id: format!("rec_{}_{}", existing.requested_at, state.audit_seq),
+                        ts: existing.requested_at,
+                        actor_id: existing.actor_id.clone(),
+                        node_id: rec.meta.node_id.clone(),
+                        turn_id: turn.turn_id.clone(),
+                        recovery_request_id: Some(existing.recovery_request_id.clone()),
+                        activity: view.activity,
+                        outcome: RecoveryActionOutcome::RequestedPendingConfirmation,
+                        command_exit_code: existing.command_exit_code.or(view.command_exit_code),
+                        turn_outcome: TurnOutcome::RecoveryPendingConfirmation,
+                        recovery_attempt_number: prev_attempts,
+                        escalated_to_human: false,
+                        decision_basis: view.decision_basis,
+                        note: None,
+                    });
+                let audit_snapshot = state.audit_log.clone();
+                return Ok((
+                    None,
+                    TurnRecoveryResult {
+                        recovered: false,
+                        pending_confirmation: true,
+                        recovery_request_id: Some(existing.recovery_request_id),
+                        outcome: RecoveryActionOutcome::RequestedPendingConfirmation,
+                        node_id: rec.meta.node_id.clone(),
+                        turn_id: turn.turn_id.clone(),
+                        command_exit_code: existing.command_exit_code.or(view.command_exit_code),
+                        turn_outcome: TurnOutcome::RecoveryPendingConfirmation,
+                        escalated_to_human: false,
+                        audit,
+                    },
+                    audit_snapshot,
+                ));
+            }
+            if !fresh_progress && now_ts.saturating_sub(existing.requested_at) >= timeout_i64 {
+                let attempt_num = if let Some(t) = state.turns.get_mut(&key) {
+                    t.pending_recovery = None;
+                    t.recovery_attempts = t.recovery_attempts.saturating_add(1);
+                    t.escalated_to_human = true;
+                    t.recovery_attempts
+                } else {
+                    prev_attempts.saturating_add(1)
+                };
+                state.audit_seq = state.audit_seq.saturating_add(1);
+                let audit = TurnRecoveryAuditRecord {
+                    audit_id: format!("rec_{}_{}", now_ts, state.audit_seq),
+                    ts: now_ts,
+                    actor_id: actor_id.to_string(),
+                    node_id: rec.meta.node_id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    recovery_request_id: Some(existing.recovery_request_id.clone()),
+                    activity: view.activity,
+                    outcome: RecoveryActionOutcome::EscalatedConfirmTimeout,
+                    command_exit_code: existing.command_exit_code.or(view.command_exit_code),
+                    turn_outcome: TurnOutcome::EscalatedToHuman,
+                    recovery_attempt_number: attempt_num,
+                    escalated_to_human: true,
+                    decision_basis: view.decision_basis,
+                    note: None,
+                };
+                state.audit_log.insert(0, audit.clone());
+                state.audit_log.truncate(MAX_RECOVERY_AUDIT_ENTRIES);
+                let audit_snapshot = state.audit_log.clone();
+                return Ok((
+                    None,
+                    TurnRecoveryResult {
+                        recovered: false,
+                        pending_confirmation: false,
+                        recovery_request_id: Some(existing.recovery_request_id),
+                        outcome: RecoveryActionOutcome::EscalatedConfirmTimeout,
+                        node_id: rec.meta.node_id.clone(),
+                        turn_id: turn.turn_id.clone(),
+                        command_exit_code: existing.command_exit_code.or(view.command_exit_code),
+                        turn_outcome: TurnOutcome::EscalatedToHuman,
+                        escalated_to_human: true,
+                        audit,
+                    },
+                    audit_snapshot,
+                ));
+            }
+            if let Some(t) = state.turns.get_mut(&key) {
+                t.pending_recovery = None;
+            }
+        }
+
         let mut pending_out = None;
         let (outcome, turn_outcome, escalated, req_id_opt, audit_note) = if fresh_progress {
             (
@@ -1308,13 +1551,33 @@ impl ExecutionTracker {
             return Err(ErrCode::InvalidPayload);
         }
 
-        // Update observed telemetry from node confirmation if supplied.
+        // Preserve original command_exit_code independently: a recovery confirmation MUST NEVER
+        // overwrite an already-recorded command exit code with a conflicting value.
+        let original_cmd_exit = state
+            .turns
+            .get(&key)
+            .and_then(|t| t.last_command_exit_code)
+            .or(pending.command_exit_code);
+        let exit_conflict_note = match (original_cmd_exit, conf.command_exit_code) {
+            (Some(orig), Some(reported)) if orig != reported => Some(format!(
+                "confirm_command_exit_code_conflict: preserved_original={orig}, reported={reported}"
+            )),
+            _ => None,
+        };
+
+        // Update observed telemetry from node confirmation without clobbering original exit code.
         if let Some(t) = state.turns.get_mut(&key) {
-            if conf.command_exit_code.is_some() {
+            if t.last_command_exit_code.is_none() && conf.command_exit_code.is_some() {
                 t.last_command_exit_code = conf.command_exit_code;
+                t.last_command_exit_code_ts = Some(now_ts);
             }
             if conf.active_child_processes.is_some() {
                 t.active_child_processes = conf.active_child_processes;
+                t.active_child_processes_ts = Some(
+                    t.active_child_processes_ts
+                        .map_or(now_ts, |p| p.max(now_ts)),
+                );
+                t.last_process_telemetry_ts = t.active_child_processes_ts;
             }
             t.pending_recovery = None;
         }
@@ -1323,9 +1586,8 @@ impl ExecutionTracker {
         let current_seq = state.turns.get(&key).map_or(0, |t| t.progress_seq);
         let prev_attempts = state.turns.get(&key).map_or(0, |t| t.recovery_attempts);
         let window_i64 = i64::try_from(state.policy.node_recovery_window_sec).unwrap_or(i64::MAX);
-        let final_cmd_exit = conf
-            .command_exit_code
-            .or(pending.command_exit_code)
+        let final_cmd_exit = original_cmd_exit
+            .or(conf.command_exit_code)
             .or(view.command_exit_code);
         let hub_or_node_saw_new_progress = current_seq > pending.expected_progress_seq
             || conf
@@ -1451,7 +1713,7 @@ impl ExecutionTracker {
             recovery_attempt_number: attempt_num,
             escalated_to_human: escalated,
             decision_basis: view.decision_basis,
-            note: None,
+            note: exit_conflict_note,
         };
         state.audit_log.insert(0, audit.clone());
         state.audit_log.truncate(MAX_RECOVERY_AUDIT_ENTRIES);
@@ -1507,10 +1769,11 @@ impl ExecutionTracker {
                 let view = classify_turn_inner(&state, rec, turn, has_ap, now_ts);
                 let attempt_num = if let Some(t) = state.turns.get_mut(&key) {
                     t.pending_recovery = None;
+                    t.recovery_attempts = t.recovery_attempts.saturating_add(1);
                     t.escalated_to_human = true;
                     t.recovery_attempts
                 } else {
-                    0
+                    1
                 };
                 state.audit_seq = state.audit_seq.saturating_add(1);
                 let audit = TurnRecoveryAuditRecord {
@@ -1522,7 +1785,7 @@ impl ExecutionTracker {
                     recovery_request_id: Some(pending.recovery_request_id.clone()),
                     activity: view.activity,
                     outcome: RecoveryActionOutcome::EscalatedConfirmTimeout,
-                    command_exit_code: view.command_exit_code,
+                    command_exit_code: view.command_exit_code.or(pending.command_exit_code),
                     turn_outcome: TurnOutcome::EscalatedToHuman,
                     recovery_attempt_number: attempt_num,
                     escalated_to_human: true,
@@ -1538,7 +1801,7 @@ impl ExecutionTracker {
                     outcome: RecoveryActionOutcome::EscalatedConfirmTimeout,
                     node_id: rec.meta.node_id.clone(),
                     turn_id: turn.turn_id.clone(),
-                    command_exit_code: view.command_exit_code,
+                    command_exit_code: view.command_exit_code.or(pending.command_exit_code),
                     turn_outcome: TurnOutcome::EscalatedToHuman,
                     escalated_to_human: true,
                     audit,
@@ -1548,6 +1811,23 @@ impl ExecutionTracker {
         let snapshot = state.audit_log.clone();
         Ok((expired, snapshot))
     }
+}
+
+fn supports_targeted_recovery_inner(state: &ExecutionTrackerState, rec: &NodeRecord) -> bool {
+    if let Some(live) = state.node_live_recovery_caps.get(&rec.meta.node_id)
+        && (live.protocol_caps.is_some() || live.recovery_protocol_version.is_some())
+    {
+        let by_caps = live
+            .protocol_caps
+            .is_some_and(|c| (c & PROTOCOL_CAP_TARGETED_TURN_RECOVERY) != 0);
+        let by_ver = live.recovery_protocol_version.is_some_and(|v| v >= 1);
+        return by_caps || by_ver;
+    }
+    (rec.meta.contract.protocol_caps & PROTOCOL_CAP_TARGETED_TURN_RECOVERY) != 0
+}
+
+fn parse_trailing_seq(id: &str) -> Option<u64> {
+    id.rsplit('_').next()?.parse::<u64>().ok()
 }
 
 fn classify_turn_inner(

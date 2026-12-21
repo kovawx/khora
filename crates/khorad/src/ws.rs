@@ -195,12 +195,15 @@ fn process_node_frame(
                 .get("in_flight_turn_ids")
                 .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
                 .unwrap_or_default();
-            let recovery_protocol_version = env
+            let conn_protocol_caps = env
+                .p
+                .get("protocol_caps")
+                .and_then(serde_json::Value::as_u64);
+            let conn_recovery_protocol_version = env
                 .p
                 .get("recovery_protocol_version")
                 .and_then(serde_json::Value::as_u64)
-                .and_then(|v| u8::try_from(v).ok())
-                .unwrap_or(0);
+                .and_then(|v| u8::try_from(v).ok());
             let req: RegisterPayload = match serde_json::from_value(env.p) {
                 Ok(v) => v,
                 Err(err) => {
@@ -213,9 +216,11 @@ fn process_node_frame(
             let node_id = req.node_id.clone();
             match state.engine().handle_node_register(req, now_ts) {
                 Ok(welcome) => {
-                    state
-                        .engine()
-                        .set_node_recovery_protocol_version(&node_id, recovery_protocol_version);
+                    state.engine().set_node_connection_recovery_caps(
+                        &node_id,
+                        conn_protocol_caps,
+                        conn_recovery_protocol_version,
+                    );
                     let epoch = state
                         .engine()
                         .next_node_session_epoch(&node_id)

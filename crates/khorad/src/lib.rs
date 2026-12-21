@@ -3697,7 +3697,10 @@ async fn get_node_execution(
 ) -> Result<Json<khora_core::NodeExecutionView>, DaemonError> {
     let principal = state
         .tokens()
-        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client, TokenRole::Node])
+        .authorize(
+            &headers,
+            &[TokenRole::Admin, TokenRole::Client, TokenRole::Node],
+        )
         .map_err(|code| DaemonError::new(code, "node_execution_auth"))?;
     if principal.role == TokenRole::Node && principal.id != node_id {
         return Err(DaemonError::new(
@@ -3974,7 +3977,10 @@ async fn get_effect_record(
 ) -> Result<Json<Value>, DaemonError> {
     state
         .tokens()
-        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client, TokenRole::Node])
+        .authorize(
+            &headers,
+            &[TokenRole::Admin, TokenRole::Client, TokenRole::Node],
+        )
         .map_err(|code| DaemonError::new(code, "effect_get_auth"))?;
     let record = state
         .engine()

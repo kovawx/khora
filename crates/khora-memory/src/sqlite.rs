@@ -2180,6 +2180,41 @@ impl SqliteMemoryStore {
         })
     }
 
+    /// Atomically upserts multiple `(namespace, key, data)` external documents in a single
+    /// SQLite transaction so multi-key state updates never partially commit.
+    pub fn put_ext_docs_batch(
+        &mut self,
+        docs: &[(&str, &str, &serde_json::Value)],
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
+        let mut encoded = Vec::with_capacity(docs.len());
+        for (namespace, key, data) in docs {
+            if namespace.trim().is_empty() || key.trim().is_empty() {
+                return Err(ErrCode::InvalidPayload);
+            }
+            let data_json = serde_json::to_string(data).map_err(|_| ErrCode::InvalidPayload)?;
+            encoded.push((*namespace, *key, data_json));
+        }
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|_| ErrCode::InternalError)?;
+        for (namespace, key, data_json) in &encoded {
+            tx.execute(
+                "INSERT INTO ext_documents (namespace, doc_key, version, data_json, updated_at)
+                 VALUES (?1, ?2, 1, ?3, ?4)
+                 ON CONFLICT(namespace, doc_key) DO UPDATE SET
+                    version = ext_documents.version + 1,
+                    data_json = excluded.data_json,
+                    updated_at = excluded.updated_at",
+                params![namespace, key, data_json, now_ts],
+            )
+            .map_err(|_| ErrCode::InternalError)?;
+        }
+        tx.commit().map_err(|_| ErrCode::InternalError)?;
+        Ok(())
+    }
+
     /// Fetches a single opaque external JSON document by `(namespace, key)`.
     pub fn get_ext_doc(&self, namespace: &str, key: &str) -> Result<Option<ExtDocument>, ErrCode> {
         let row_opt = self

@@ -240,6 +240,96 @@ impl_numeric_enum_u8!(SideEffectHumanResolution {
     ConfirmNotAppliedAllowRetry = 2,
 });
 
+/// Pure-numeric delivery lifecycle state for an idempotent client-input dispatch key.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum DispatchDeliveryStatus {
+    /// Reserved in Hub/SQLite before outbound transport send; if observed across a restart
+    /// without reconciliation, delivery is unknown and MUST NOT blindly replay or falsely ack.
+    Reserved = 0,
+    /// Confirmed handed off to the node's live outbound transport.
+    #[default]
+    Dispatched = 1,
+    /// Deterministically failed before entering outbound transport (e.g., closed/disconnected
+    /// channel); safe to retry once the node reconnects with the exact same logical request.
+    DeliveryFailed = 2,
+    /// Turn completed and committed a durable [`TurnReceipt`].
+    Completed = 3,
+}
+
+impl_numeric_enum_u8!(DispatchDeliveryStatus {
+    Reserved = 0,
+    Dispatched = 1,
+    DeliveryFailed = 2,
+    Completed = 3,
+});
+
+/// Persistent idempotency record binding a dispatch key to its authorization scope, canonical
+/// request digest, assigned turn, and delivery lifecycle state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DispatchKeyRecord {
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub space_id: Option<String>,
+    /// Canonical SHA-256 digest of `(from_id, space_id, input_type, content)`.
+    /// Deliberately excludes `target_node_id` so legitimate cross-node failover retries of the
+    /// exact same logical request still deduplicate while content/scope mismatches are rejected.
+    #[serde(default)]
+    pub request_digest: String,
+    #[serde(default)]
+    pub delivery_status: DispatchDeliveryStatus,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// Computes the canonical authorization-scope + logical payload digest for a client input request.
+#[must_use]
+pub fn compute_client_input_digest(
+    from_id: &str,
+    space_id: &str,
+    input_type: u8,
+    content: &str,
+) -> String {
+    let canonical = serde_json::json!({
+        "from_id": from_id.trim(),
+        "space_id": space_id.trim(),
+        "input_type": input_type,
+        "content": content,
+    });
+    let serialized = serde_json::to_string(&canonical).unwrap_or_default();
+    compute_stable_hash_hex(&serialized)
+}
+
+/// Parses persisted `dispatch_keys` supporting both structured [`DispatchKeyRecord`] maps and
+/// legacy `key -> turn_id` string maps.
+#[must_use]
+pub fn parse_persisted_dispatch_keys(val: &Value) -> HashMap<String, DispatchKeyRecord> {
+    let Some(obj) = val.as_object() else {
+        return HashMap::new();
+    };
+    let mut out = HashMap::with_capacity(obj.len());
+    for (k, v) in obj {
+        if let Ok(rec) = serde_json::from_value::<DispatchKeyRecord>(v.clone()) {
+            out.insert(k.clone(), rec);
+        } else if let Some(tid) = v.as_str() {
+            out.insert(
+                k.clone(),
+                DispatchKeyRecord {
+                    turn_id: tid.to_string(),
+                    node_id: None,
+                    space_id: None,
+                    request_digest: String::new(),
+                    delivery_status: DispatchDeliveryStatus::Dispatched,
+                    updated_at: 0,
+                },
+            );
+        }
+    }
+    out
+}
+
 /// Result of an idempotent client-input dispatch (`POST /v1/input` or WS `op=201`).
 #[derive(Debug, Clone)]
 pub struct IdempotentDispatchOutcome<T> {
@@ -280,8 +370,8 @@ struct ReliabilityState {
     turn_receipts: HashMap<String, TurnReceipt>,
     /// Persisted active in-flight turns keyed by `turn_id`.
     in_flight_turns: HashMap<String, PersistedInFlightTurn>,
-    /// Idempotent dispatch key -> `turn_id` mapping.
-    dispatch_keys: HashMap<String, String>,
+    /// Idempotent dispatch key -> structured [`DispatchKeyRecord`] mapping.
+    dispatch_keys: HashMap<String, DispatchKeyRecord>,
     /// Cross-node side-effect ledger keyed by `idempotency_key`.
     side_effects: HashMap<String, SideEffectRecord>,
 }
@@ -324,7 +414,7 @@ impl ReliabilityLedger {
         &self,
         receipts: Vec<TurnReceipt>,
         in_flight: Vec<PersistedInFlightTurn>,
-        dispatch_keys: HashMap<String, String>,
+        dispatch_keys: HashMap<String, DispatchKeyRecord>,
         side_effects: Vec<SideEffectRecord>,
     ) {
         if let Ok(mut state) = self.write_state() {
@@ -362,8 +452,8 @@ impl ReliabilityLedger {
                 max_seq = max_seq.max(n);
             }
         }
-        for tid in state.dispatch_keys.values() {
-            if let Some(n) = parse_turn_seq_from_id(tid) {
+        for rec in state.dispatch_keys.values() {
+            if let Some(n) = parse_turn_seq_from_id(&rec.turn_id) {
                 max_seq = max_seq.max(n);
             }
         }
@@ -394,7 +484,7 @@ impl ReliabilityLedger {
     ) -> (
         Vec<TurnReceipt>,
         Vec<PersistedInFlightTurn>,
-        HashMap<String, String>,
+        HashMap<String, DispatchKeyRecord>,
     ) {
         self.inner
             .read()
@@ -412,7 +502,7 @@ impl ReliabilityLedger {
         &self,
         receipts: Vec<TurnReceipt>,
         in_flight: Vec<PersistedInFlightTurn>,
-        dispatch_keys: HashMap<String, String>,
+        dispatch_keys: HashMap<String, DispatchKeyRecord>,
     ) {
         if let Ok(mut state) = self.write_state() {
             state.turn_receipts = receipts
@@ -445,13 +535,30 @@ impl ReliabilityLedger {
             .unwrap_or(0)
     }
 
+    /// Looks up the full [`DispatchKeyRecord`] for `dispatch_key`.
+    #[must_use]
+    pub fn lookup_dispatch_record(&self, dispatch_key: &str) -> Option<DispatchKeyRecord> {
+        let state = self.read_state().ok()?;
+        let mut rec = state.dispatch_keys.get(dispatch_key)?.clone();
+        if rec.node_id.is_none() || rec.space_id.is_none() {
+            if let Some(inf) = state.in_flight_turns.get(&rec.turn_id) {
+                rec.node_id.get_or_insert_with(|| inf.node_id.clone());
+                rec.space_id.get_or_insert_with(|| inf.space_id.clone());
+            } else if let Some(tr) = state.turn_receipts.get(&rec.turn_id) {
+                rec.node_id.get_or_insert_with(|| tr.node_id.clone());
+                rec.space_id.get_or_insert_with(|| tr.space_id.clone());
+            }
+        }
+        Some(rec)
+    }
+
     /// Looks up whether `dispatch_key` already mapped to an existing `turn_id`.
     #[must_use]
     pub fn lookup_dispatch_key(&self, dispatch_key: &str) -> Option<String> {
         self.inner
             .read()
             .ok()
-            .and_then(|g| g.dispatch_keys.get(dispatch_key).cloned())
+            .and_then(|g| g.dispatch_keys.get(dispatch_key).map(|r| r.turn_id.clone()))
     }
 
     /// Looks up `(turn_id, node_id, space_id)` for an already-recorded `dispatch_key`.
@@ -460,22 +567,25 @@ impl ReliabilityLedger {
         &self,
         dispatch_key: &str,
     ) -> Option<(String, Option<String>, Option<String>)> {
-        let state = self.read_state().ok()?;
-        let tid = state.dispatch_keys.get(dispatch_key)?.clone();
-        if let Some(inf) = state.in_flight_turns.get(&tid) {
-            return Some((tid, Some(inf.node_id.clone()), Some(inf.space_id.clone())));
-        }
-        if let Some(rec) = state.turn_receipts.get(&tid) {
-            return Some((tid, Some(rec.node_id.clone()), Some(rec.space_id.clone())));
-        }
-        Some((tid, None, None))
+        let rec = self.lookup_dispatch_record(dispatch_key)?;
+        Some((rec.turn_id, rec.node_id, rec.space_id))
     }
 
-    /// Records a newly dispatched turn in the in-flight table (and optional idempotency key).
-    pub fn record_in_flight(
+    /// Records a newly dispatched turn in the in-flight table (and optional idempotency key with
+    /// canonical request digest and explicit delivery lifecycle state).
+    pub fn record_in_flight_with_dispatch(
         &self,
         turn: PersistedInFlightTurn,
-    ) -> Result<(Vec<PersistedInFlightTurn>, HashMap<String, String>), ErrCode> {
+        request_digest: Option<String>,
+        delivery_status: DispatchDeliveryStatus,
+        now_ts: i64,
+    ) -> Result<
+        (
+            Vec<PersistedInFlightTurn>,
+            HashMap<String, DispatchKeyRecord>,
+        ),
+        ErrCode,
+    > {
         let mut state = self.write_state()?;
         if let Some(ref key) = turn.dispatch_idempotency_key {
             let trimmed = key.trim();
@@ -486,9 +596,17 @@ impl ReliabilityLedger {
                 {
                     state.dispatch_keys.remove(&first_k);
                 }
-                state
-                    .dispatch_keys
-                    .insert(trimmed.to_string(), turn.turn_id.clone());
+                state.dispatch_keys.insert(
+                    trimmed.to_string(),
+                    DispatchKeyRecord {
+                        turn_id: turn.turn_id.clone(),
+                        node_id: Some(turn.node_id.clone()),
+                        space_id: Some(turn.space_id.clone()),
+                        request_digest: request_digest.unwrap_or_default(),
+                        delivery_status,
+                        updated_at: now_ts,
+                    },
+                );
             }
         }
         state.in_flight_turns.insert(turn.turn_id.clone(), turn);
@@ -496,6 +614,90 @@ impl ReliabilityLedger {
             state.in_flight_turns.values().cloned().collect(),
             state.dispatch_keys.clone(),
         ))
+    }
+
+    /// Records a newly dispatched turn in the in-flight table (defaulting to `Dispatched`).
+    pub fn record_in_flight(
+        &self,
+        turn: PersistedInFlightTurn,
+    ) -> Result<
+        (
+            Vec<PersistedInFlightTurn>,
+            HashMap<String, DispatchKeyRecord>,
+        ),
+        ErrCode,
+    > {
+        let created_at = turn.created_at;
+        self.record_in_flight_with_dispatch(
+            turn,
+            None,
+            DispatchDeliveryStatus::Dispatched,
+            created_at,
+        )
+    }
+
+    /// Transitions a dispatch key's delivery lifecycle status (e.g., `Reserved -> Dispatched`).
+    pub fn set_dispatch_delivery_status(
+        &self,
+        dispatch_key: &str,
+        status: DispatchDeliveryStatus,
+        now_ts: i64,
+    ) -> Result<HashMap<String, DispatchKeyRecord>, ErrCode> {
+        let mut state = self.write_state()?;
+        if let Some(rec) = state.dispatch_keys.get_mut(dispatch_key.trim()) {
+            rec.delivery_status = status;
+            rec.updated_at = now_ts;
+        }
+        Ok(state.dispatch_keys.clone())
+    }
+
+    /// Marks a reserved dispatch key as deterministically `DeliveryFailed` (never entered
+    /// outbound transport) and removes its undelivered turn from `in_flight_turns` while
+    /// preserving `request_digest` so retries with matching payloads re-dispatch cleanly and
+    /// mismatched payloads are still rejected.
+    pub fn mark_dispatch_delivery_failed(
+        &self,
+        dispatch_key: &str,
+        turn_id: &str,
+        now_ts: i64,
+    ) -> Result<
+        (
+            Vec<PersistedInFlightTurn>,
+            HashMap<String, DispatchKeyRecord>,
+        ),
+        ErrCode,
+    > {
+        let mut state = self.write_state()?;
+        state.in_flight_turns.remove(turn_id);
+        if let Some(rec) = state.dispatch_keys.get_mut(dispatch_key.trim())
+            && rec.turn_id == turn_id
+        {
+            rec.delivery_status = DispatchDeliveryStatus::DeliveryFailed;
+            rec.updated_at = now_ts;
+        }
+        Ok((
+            state.in_flight_turns.values().cloned().collect(),
+            state.dispatch_keys.clone(),
+        ))
+    }
+
+    /// Promotes any `Reserved` dispatch key associated with `turn_id` to `Dispatched` when
+    /// reconciliation confirms the node actually received and is running `turn_id`.
+    pub fn promote_reserved_dispatch_for_turn(
+        &self,
+        turn_id: &str,
+        now_ts: i64,
+    ) -> Result<Option<HashMap<String, DispatchKeyRecord>>, ErrCode> {
+        let mut state = self.write_state()?;
+        let mut changed = false;
+        for rec in state.dispatch_keys.values_mut() {
+            if rec.turn_id == turn_id && rec.delivery_status == DispatchDeliveryStatus::Reserved {
+                rec.delivery_status = DispatchDeliveryStatus::Dispatched;
+                rec.updated_at = now_ts;
+                changed = true;
+            }
+        }
+        Ok(changed.then(|| state.dispatch_keys.clone()))
     }
 
     /// Removes a turn from the in-flight table (on cancel/recovery/completion).
@@ -557,13 +759,27 @@ impl ReliabilityLedger {
             .and_then(|g| g.turn_receipts.get(turn_id).cloned())
     }
 
-    /// Persists a committed [`TurnReceipt`] and removes `turn_id` from `in_flight_turns`.
+    /// Persists a committed [`TurnReceipt`] and removes `turn_id` from `in_flight_turns`,
+    /// also advancing any matching dispatch key to `Completed`.
     pub fn commit_turn_receipt(
         &self,
         receipt: TurnReceipt,
-    ) -> Result<(Vec<TurnReceipt>, Vec<PersistedInFlightTurn>), ErrCode> {
+    ) -> Result<
+        (
+            Vec<TurnReceipt>,
+            Vec<PersistedInFlightTurn>,
+            HashMap<String, DispatchKeyRecord>,
+        ),
+        ErrCode,
+    > {
         let mut state = self.write_state()?;
         state.in_flight_turns.remove(&receipt.turn_id);
+        for rec in state.dispatch_keys.values_mut() {
+            if rec.turn_id == receipt.turn_id {
+                rec.delivery_status = DispatchDeliveryStatus::Completed;
+                rec.updated_at = receipt.committed_at;
+            }
+        }
         if state.turn_receipts.len() >= MAX_TURN_RECEIPTS
             && !state.turn_receipts.contains_key(&receipt.turn_id)
             && let Some(oldest_id) = state
@@ -578,6 +794,7 @@ impl ReliabilityLedger {
         Ok((
             state.turn_receipts.values().cloned().collect(),
             state.in_flight_turns.values().cloned().collect(),
+            state.dispatch_keys.clone(),
         ))
     }
 
@@ -595,7 +812,9 @@ impl ReliabilityLedger {
         }
         let payload_canon =
             serde_json::to_string(&req.payload).map_err(|_| ErrCode::InvalidPayload)?;
-        let payload_hash = compute_stable_hash_hex(&format!("{op}\n{payload_canon}"));
+        let scope_space = req.space_id.as_deref().map(str::trim).unwrap_or("");
+        let payload_hash =
+            compute_stable_hash_hex(&format!("{op}\n{scope_space}\n{payload_canon}"));
 
         let mut state = self.write_state()?;
         if let Some(existing) = state.side_effects.get_mut(key) {

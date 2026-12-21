@@ -15,51 +15,52 @@ pub mod tools;
 pub use event_bus::{DEFAULT_EVENT_BUS_CAPACITY, EventBus, HubEvent};
 pub use execution::{
     ExecutionActivityKind, ExecutionDecisionBasis, ExecutionRuleCode, ExecutionStallAlert,
-    ExecutionTelemetry, ExecutionTracker, NodeExecutionView, PROTOCOL_CAP_TARGETED_TURN_RECOVERY,
-    PendingTurnRecovery, RECOVERY_AUDIT_EXT_KEY, RELIABILITY_EXT_NS, RecoveryActionOutcome,
-    RecoveryConfirmationCode, StallPolicyConfig, TurnExecutionView, TurnOutcome,
-    TurnOutcomeRecord, TurnRecoveryAuditRecord, TurnRecoveryConfirmation, TurnRecoveryResult,
-    classify_command_label,
+    ExecutionTelemetry, ExecutionTracker, ExecutionTrackerSnapshot, NodeExecutionView,
+    PROTOCOL_CAP_TARGETED_TURN_RECOVERY, PendingTurnRecovery, RECOVERY_AUDIT_EXT_KEY,
+    RELIABILITY_EXT_NS, RecoveryActionOutcome, RecoveryConfirmationCode, StallPolicyConfig,
+    TurnExecutionView, TurnOutcome, TurnOutcomeRecord, TurnRecoveryAuditRecord,
+    TurnRecoveryConfirmation, TurnRecoveryResult, classify_command_label,
 };
 pub use flow_router::FlowRouter;
+pub use hub::{
+    ApprovalResolutionOutcome, DEFAULT_HEARTBEAT_INTERVAL_SEC, DEFAULT_HISTORY_TOKEN_BUDGET,
+    DEFAULT_MAX_HISTORY_TURNS, DEFAULT_RECALL_TOKEN_BUDGET, DISTILLED_KNOWLEDGE_TAG,
+    DailyCostGuardrailAlert, DispatchInstruction, GoalSweepOutcome, HeartbeatSweepOutcome,
+    HubEngine, OffboardOutcome, PatchSubtaskRequest, SKILL_CARD_TAG, ScheduleSweepOutcome,
+    StalledTurnAlert, StopLossOutcome, ToolExecOutcome, ToolExecWithDispatches,
+    WORLD_ARTIFACTS_EXT_NS, WORLD_GUARDRAILS_EXT_NS, WORLD_MANIFEST_EXT_NS, WORLD_OBJECTS_EXT_NS,
+    WORLD_PLACEMENT_EXT_NS, WORLD_RULE_ACTOR_ID, WORLD_SKILLS_EXT_NS, WORLD_STIMULUS_ACTOR_ID,
+    WORLD_SUBTASK_PROGRESS_EXT_NS, WORLD_TOOL_ARTIFACT_GET, WORLD_TOOL_ARTIFACT_LIST,
+    WORLD_TOOL_ARTIFACT_PUT, WORLD_TOOL_CONVENE_MEETING, WORLD_TOOL_DISMISS_MEETING,
+    WORLD_TOOL_EVOLVE_SELF, WORLD_TOOL_EXPRESS_ACTION, WORLD_TOOL_GOAL_ADD_SUBTASK,
+    WORLD_TOOL_GOAL_CREATE, WORLD_TOOL_GOAL_STATUS, WORLD_TOOL_HANDOFF, WORLD_TOOL_INNER_THOUGHT,
+    WORLD_TOOL_MEM_SEARCH, WORLD_TOOL_MEM_WRITE, WORLD_TOOL_MOVE_SPACE, WORLD_TOOL_NOTIFY_HUMAN,
+    WORLD_TOOL_SCHEDULE_CANCEL, WORLD_TOOL_SCHEDULE_LIST, WORLD_TOOL_SCHEDULE_TASK,
+    WORLD_TOOL_SCHEDULE_UPDATE, WORLD_TOOL_SKILL_PUBLISH, WORLD_TOOL_SKILL_SEARCH,
+    WORLD_TOOL_SPACE_POST, WORLD_TOOL_SPEAK, WORLD_TOOL_STEP_ASIDE, WORLD_TOOL_SUBTASK_CLAIM,
+    WORLD_TOOL_SUBTASK_COMPLETE, WORLD_TOOL_SUBTASK_PROGRESS, WORLD_TOOL_SUBTASK_VERIFY,
+    WORLD_TOOL_UPDATE_RELATION, WORLD_TOOL_WORLD_INTERACT, WORLD_TOOL_WORLD_OBSERVE,
+    WORLD_WEBHOOKS_EXT_NS,
+};
+pub use khora_memory::{DecayConfig, RuleConsolidator, SleepConsolidator};
+pub use node_registry::{
+    HeartbeatOutcome, NodeRecord, NodeRegistry, PendingTurn, RegisterOutcome, SuspendedTurn,
+    TransitionOutcome,
+};
 pub use reliability::{
-    DISPATCH_KEYS_EXT_KEY, IN_FLIGHT_TURNS_EXT_KEY, IdempotentDispatchOutcome, NodeReconcileReport,
-    NodeReconcileRequest, PersistedInFlightTurn, ReliabilityLedger, RetrySafety,
-    SIDE_EFFECTS_EXT_NS, SIDE_EFFECTS_LEDGER_KEY, SideEffectDispositionCode,
-    SideEffectHumanResolution, SideEffectRecord, SideEffectReserveOutcome,
-    SideEffectReserveRequest, SideEffectStatus, TURN_RECEIPTS_EXT_KEY, TURN_SEQ_EXT_KEY,
-    TurnReceipt, parse_turn_seq_from_id,
+    DISPATCH_KEYS_EXT_KEY, DispatchDeliveryStatus, DispatchKeyRecord, IN_FLIGHT_TURNS_EXT_KEY,
+    IdempotentDispatchOutcome, NodeReconcileReport, NodeReconcileRequest, PersistedInFlightTurn,
+    ReliabilityLedger, RetrySafety, SIDE_EFFECTS_EXT_NS, SIDE_EFFECTS_LEDGER_KEY,
+    SideEffectDispositionCode, SideEffectHumanResolution, SideEffectRecord,
+    SideEffectReserveOutcome, SideEffectReserveRequest, SideEffectStatus, TURN_RECEIPTS_EXT_KEY,
+    TURN_SEQ_EXT_KEY, TurnReceipt, compute_client_input_digest, parse_persisted_dispatch_keys,
+    parse_turn_seq_from_id,
 };
 pub use security_boundary::{
     AuditActorRoleCode, ModelBoundaryVerdict, SECURITY_AUDIT_EXT_KEY, SECURITY_AUDIT_EXT_NS,
     SECURITY_BOUNDARY_EXT_NS, SecurityAuditEntry, SecurityBoundaryManager, SecurityBoundaryPolicy,
     SecurityDecisionCode, SecurityExecResultCode, ToolAuthorizationLevel, check_explicit_deny,
     redact_inline_secrets, sanitize_audit_value,
-};
-pub use hub::{
-    ApprovalResolutionOutcome, DEFAULT_HEARTBEAT_INTERVAL_SEC, DEFAULT_HISTORY_TOKEN_BUDGET,
-    DEFAULT_MAX_HISTORY_TURNS, DEFAULT_RECALL_TOKEN_BUDGET, DISTILLED_KNOWLEDGE_TAG,
-    DailyCostGuardrailAlert, DispatchInstruction, GoalSweepOutcome, HeartbeatSweepOutcome,
-    HubEngine, OffboardOutcome, PatchSubtaskRequest, SKILL_CARD_TAG, ScheduleSweepOutcome,
-    StalledTurnAlert, StopLossOutcome, ToolExecOutcome,
-    ToolExecWithDispatches, WORLD_ARTIFACTS_EXT_NS, WORLD_GUARDRAILS_EXT_NS, WORLD_MANIFEST_EXT_NS,
-    WORLD_OBJECTS_EXT_NS, WORLD_PLACEMENT_EXT_NS, WORLD_RULE_ACTOR_ID, WORLD_SKILLS_EXT_NS,
-    WORLD_STIMULUS_ACTOR_ID, WORLD_SUBTASK_PROGRESS_EXT_NS, WORLD_TOOL_ARTIFACT_GET,
-    WORLD_TOOL_ARTIFACT_LIST, WORLD_TOOL_ARTIFACT_PUT, WORLD_TOOL_CONVENE_MEETING,
-    WORLD_TOOL_DISMISS_MEETING, WORLD_TOOL_EVOLVE_SELF, WORLD_TOOL_EXPRESS_ACTION,
-    WORLD_TOOL_GOAL_ADD_SUBTASK, WORLD_TOOL_GOAL_CREATE, WORLD_TOOL_GOAL_STATUS,
-    WORLD_TOOL_HANDOFF, WORLD_TOOL_INNER_THOUGHT, WORLD_TOOL_MEM_SEARCH, WORLD_TOOL_MEM_WRITE,
-    WORLD_TOOL_MOVE_SPACE, WORLD_TOOL_NOTIFY_HUMAN, WORLD_TOOL_SCHEDULE_CANCEL,
-    WORLD_TOOL_SCHEDULE_LIST, WORLD_TOOL_SCHEDULE_TASK, WORLD_TOOL_SCHEDULE_UPDATE,
-    WORLD_TOOL_SKILL_PUBLISH, WORLD_TOOL_SKILL_SEARCH, WORLD_TOOL_SPACE_POST, WORLD_TOOL_SPEAK,
-    WORLD_TOOL_STEP_ASIDE, WORLD_TOOL_SUBTASK_CLAIM, WORLD_TOOL_SUBTASK_COMPLETE,
-    WORLD_TOOL_SUBTASK_PROGRESS, WORLD_TOOL_SUBTASK_VERIFY, WORLD_TOOL_UPDATE_RELATION,
-    WORLD_TOOL_WORLD_INTERACT, WORLD_TOOL_WORLD_OBSERVE, WORLD_WEBHOOKS_EXT_NS,
-};
-pub use khora_memory::{DecayConfig, RuleConsolidator, SleepConsolidator};
-pub use node_registry::{
-    HeartbeatOutcome, NodeRecord, NodeRegistry, PendingTurn, RegisterOutcome, SuspendedTurn,
-    TransitionOutcome,
 };
 pub use space_manager::{SpaceDispatchContext, SpaceManager, SpaceUsage};
 pub use supervisor::{

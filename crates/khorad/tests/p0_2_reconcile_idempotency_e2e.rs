@@ -1028,3 +1028,148 @@ async fn p0_2_storage_write_failure_fault_injection_propagates_error_and_rolls_b
 
     server.abort();
 }
+
+#[tokio::test]
+async fn p0_2_r3_send_failure_retry_payload_conflict_and_cross_node_dedup() {
+    let tmp = TempDirGuard::new("khora_p02_r3_dispatch");
+    let db_path = tmp.path().join("hub_p02_r3.db");
+    let (host, engine, state, server) = spawn_live_hub(&db_path).await;
+    let app = format!("http://{host}");
+    let url = format!("{app}/v1/input");
+    let client = reqwest::Client::new();
+
+    let (_ws_win, _) = connect_and_register(&host, "n_win", "win_p02", Vec::new()).await;
+    let (_ws_mac, _) = connect_and_register(&host, "n_mac", "mac_p02", Vec::new()).await;
+
+    // 1. Deterministic pre-transport send failure (closed channel) -> HTTP 503 -> reconnect ->
+    //    same key & same payload actually delivers op=202 ONCE!
+    let (dead_tx, dead_rx) = tokio::sync::mpsc::channel(1);
+    drop(dead_rx);
+    state.bind_node_conn("n_win", 999_999, dead_tx).unwrap();
+
+    let body = json!({
+        "space_id": "sp_ops",
+        "target_node_id": "n_win",
+        "input_type": 0,
+        "content": "deliver once after transient send failure"
+    });
+    let first = client
+        .post(&url)
+        .bearer_auth("adm_p02")
+        .header("Idempotency-Key", "r3-send-fail-key")
+        .json(&body)
+        .send()
+        .await
+        .expect("first send");
+    assert_eq!(first.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // Reconnect n_win and retry with identical key + body -> MUST deliver op=202!
+    let (mut retry_ws, _) = connect_and_register(&host, "n_win", "win_p02", Vec::new()).await;
+    let second = client
+        .post(&url)
+        .bearer_auth("adm_p02")
+        .header("Idempotency-Key", "r3-send-fail-key")
+        .json(&body)
+        .send()
+        .await
+        .expect("second send");
+    assert_eq!(second.status(), StatusCode::OK);
+    let ack2: Value = second.json().await.expect("ack2");
+    let delivered_tid = ack2["turn_id"].as_str().expect("tid2").to_string();
+
+    let mut received_202 = false;
+    let _ = tokio::time::timeout(Duration::from_secs(2), async {
+        while let Some(Ok(Message::Text(t))) = retry_ws.next().await {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["op"] == 202 && v["p"]["turn_id"] == json!(delivered_tid) {
+                received_202 = true;
+                break;
+            }
+        }
+    })
+    .await;
+    assert!(
+        received_202,
+        "retry after deterministic send failure MUST deliver op=202 once"
+    );
+
+    // 2. Legitimate cross-node target failover with SAME key & SAME logical payload deduplicates!
+    let mut failover_body = body.clone();
+    failover_body["target_node_id"] = json!("n_mac");
+    let failover = client
+        .post(&url)
+        .bearer_auth("adm_p02")
+        .header("Idempotency-Key", "r3-send-fail-key")
+        .json(&failover_body)
+        .send()
+        .await
+        .expect("failover send");
+    assert_eq!(failover.status(), StatusCode::OK);
+    let ack_failover: Value = failover.json().await.expect("ack_failover");
+    assert_eq!(ack_failover["turn_id"], json!(delivered_tid));
+
+    // 3. Same key with DIFFERENT business content MUST fail explicitly (HTTP 400), NOT ack old turn!
+    let mut diff_content = body.clone();
+    diff_content["content"] = json!("completely different logical task");
+    let conflict = client
+        .post(&url)
+        .bearer_auth("adm_p02")
+        .header("Idempotency-Key", "r3-send-fail-key")
+        .json(&diff_content)
+        .send()
+        .await
+        .expect("conflict send");
+    assert_eq!(conflict.status(), StatusCode::BAD_REQUEST);
+
+    // 4. Same key with DIFFERENT space_id MUST fail explicitly (HTTP 400)!
+    let mut diff_space = body.clone();
+    diff_space["space_id"] = json!("sp_other");
+    let space_conflict = client
+        .post(&url)
+        .bearer_auth("adm_p02")
+        .header("Idempotency-Key", "r3-send-fail-key")
+        .json(&diff_space)
+        .send()
+        .await
+        .expect("space conflict");
+    assert_eq!(space_conflict.status(), StatusCode::BAD_REQUEST);
+
+    // 5. Unknown delivery state (Reserved persisted, never marked Dispatched) MUST NOT blindly
+    //    replay and MUST NOT falsely return HTTP 200!
+    let unknown_body = json!({
+        "space_id": "sp_ops",
+        "target_node_id": "n_mac",
+        "input_type": 0,
+        "content": "ambiguous delivery after crash"
+    });
+    let reserved = engine
+        .reserve_client_input_dispatch(
+            "admin_0",
+            ClientInputPayload {
+                space_id: "sp_ops".to_string(),
+                target_node_id: Some("n_mac".to_string()),
+                input_type: 0,
+                content: "ambiguous delivery after crash".to_string(),
+            },
+            "r3-unknown-reserved-key",
+            state.now_ts(),
+        )
+        .expect("reserve");
+    assert!(reserved.dispatch.is_some());
+    let ambiguous_retry = client
+        .post(&url)
+        .bearer_auth("adm_p02")
+        .header("Idempotency-Key", "r3-unknown-reserved-key")
+        .json(&unknown_body)
+        .send()
+        .await
+        .expect("ambiguous retry");
+    assert_eq!(
+        ambiguous_retry.status(),
+        StatusCode::SERVICE_UNAVAILABLE,
+        "ambiguous Reserved delivery must refuse blind replay and refuse false 200"
+    );
+
+    drop(retry_ws);
+    server.abort();
+}

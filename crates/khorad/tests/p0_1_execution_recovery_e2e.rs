@@ -1253,3 +1253,696 @@ async fn p0_1_isolated_live_worker_parallel_sibling_turns_legacy_reject_and_hash
     drop(ws_capable);
     server.abort();
 }
+
+struct ChildProcessGuard(Option<std::process::Child>);
+
+impl ChildProcessGuard {
+    fn spawn_long_running(workdir: &std::path::Path) -> Self {
+        let child = if cfg!(windows) {
+            std::process::Command::new("ping")
+                .args(["-n", "120", "127.0.0.1"])
+                .current_dir(workdir)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn windows isolated sleeper")
+        } else {
+            std::process::Command::new("sleep")
+                .arg("120")
+                .current_dir(workdir)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn unix isolated sleeper")
+        };
+        Self(Some(child))
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.as_ref().expect("child present").id()
+    }
+
+    fn is_alive(&mut self) -> bool {
+        self.0
+            .as_mut()
+            .and_then(|c| c.try_wait().ok())
+            .is_some_and(|st| st.is_none())
+    }
+
+    fn kill_and_wait(&mut self) -> std::process::ExitStatus {
+        let c = self.0.as_mut().expect("child present");
+        let _ = c.kill();
+        c.wait().expect("wait killed child")
+    }
+}
+
+impl Drop for ChildProcessGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+#[tokio::test]
+async fn p0_1_real_os_process_targeted_kill_preserves_sibling_and_hashes() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::Message;
+
+    let tmp = TempDirGuard::new("khora_p01_real_kill");
+    let db_path = tmp.path().join("hub_real_kill.db");
+    let work_dir = tmp.path().join("workspace");
+    std::fs::create_dir_all(&work_dir).expect("mkdir workspace");
+    std::fs::write(work_dir.join("module.rs"), "pub fn stable() -> u32 { 7 }\n").expect("w1");
+    std::fs::write(work_dir.join("notes.txt"), "do_not_touch=true\n").expect("w2");
+    let hashes_before = hash_directory_tree(&work_dir);
+
+    let engine = Arc::new(HubEngine::with_db_path(&db_path).expect("open sqlite"));
+    let base_ts = 1_797_940_000_i64;
+    engine
+        .set_stall_policy(StallPolicyConfig {
+            post_command_stall_sec: 120,
+            generic_stall_alert_sec: 600,
+            telemetry_stale_sec: 90,
+            wake_grace_sec: 120,
+            max_recovery_attempts_per_turn: 2,
+            max_recovery_attempts_per_node: 5,
+            node_recovery_window_sec: 3_600,
+            recovery_confirm_timeout_sec: 60,
+        })
+        .expect("policy");
+    engine
+        .create_space(Space {
+            space_id: "sp_kill".to_string(),
+            space_type: SpaceType::DynamicGroup,
+            gov_policy: GovPolicy::Autonomous,
+            member_ids: vec!["n_real_worker".to_string()],
+            shared_mem_scope_id: "mem_kill".to_string(),
+            stage_hint: None,
+            max_turns: 20,
+            token_budget_cap: 100_000,
+            on_close_archive_mode: 0,
+        })
+        .expect("space");
+    // Pre-seed NodeContract with protocol_caps = 0 so WS op=101 protocol_caps=1 alone is exercised!
+    engine
+        .nodes()
+        .upsert_profile(NodeMeta {
+            node_id: "n_real_worker".to_string(),
+            meta_version: 1,
+            lifecycle_state: LifecycleState::Offline,
+            reason_code: ReasonCode::Normal,
+            feature_flags: FeatureFlags::empty(),
+            contract: NodeContract {
+                cap_codes: vec![1],
+                effective_ctx_tokens: 32_000,
+                protocol_caps: 0,
+                allowed_tools: vec!["fs.read".to_string()],
+                approval_required_tools: Vec::new(),
+                idle_sleep_sec: 300,
+                token_budget_daily: 500_000,
+            },
+            empirical: EmpiricalStats::default(),
+            core_payload: CorePayload::default(),
+            metrics: BTreeMap::new(),
+            metric_rules: Vec::new(),
+            runtime_control: None,
+            capability_note: None,
+        })
+        .expect("upsert worker");
+
+    let tokens = Arc::new(TokenStore::new());
+    tokens
+        .insert_token("adm_kill", "admin_0", TokenRole::Admin)
+        .expect("adm");
+    tokens
+        .insert_token("wrk_kill", "n_real_worker", TokenRole::Node)
+        .expect("wrk");
+    let state = Arc::new(HubState::new(Arc::clone(&engine), tokens));
+    let app = build_router(Arc::clone(&state));
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let server = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+
+    // Connect isolated worker declaring ONLY protocol_caps=1 (no recovery_protocol_version)
+    let ws_url = format!("ws://{addr}/v1/ws/node?token=wrk_kill");
+    let (mut ws, _) = tokio_tungstenite::connect_async(&ws_url)
+        .await
+        .expect("ws connect");
+    let mut reg_p = serde_json::to_value(RegisterPayload {
+        node_id: "n_real_worker".to_string(),
+        node_kind: NodeKind::ExternalAdapter,
+        cached_meta_version: 0,
+        local_tools: vec!["fs.read".to_string()],
+        quota_ratio: 1.0,
+        load_ratio: 0.2,
+        security_policy: None,
+    })
+    .expect("reg");
+    reg_p["protocol_caps"] = json!(PROTOCOL_CAP_TARGETED_TURN_RECOVERY);
+    ws.send(Message::Text(
+        serde_json::to_string(&Envelope {
+            v: PROTOCOL_VERSION,
+            op: OpCode::NodeRegister,
+            seq: 1,
+            ref_seq: None,
+            ts: base_ts,
+            p: reg_p,
+        })
+        .unwrap()
+        .into(),
+    ))
+    .await
+    .expect("send reg");
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("welcome");
+
+    // Dispatch TWO parallel turns, each backed by its own REAL OS child process!
+    let d_target = engine
+        .submit_client_input(
+            "admin_0",
+            ClientInputPayload {
+                space_id: "sp_kill".to_string(),
+                target_node_id: Some("n_real_worker".to_string()),
+                input_type: 0,
+                content: "target turn with real os child".to_string(),
+            },
+            base_ts + 1,
+        )
+        .expect("d_target");
+    let d_sibling = engine
+        .submit_client_input(
+            "admin_0",
+            ClientInputPayload {
+                space_id: "sp_kill".to_string(),
+                target_node_id: Some("n_real_worker".to_string()),
+                input_type: 0,
+                content: "sibling turn with real os child".to_string(),
+            },
+            base_ts + 2,
+        )
+        .expect("d_sibling");
+    let t_target = d_target.payload.turn_id.clone();
+    let t_sibling = d_sibling.payload.turn_id.clone();
+
+    let mut target_proc = ChildProcessGuard::spawn_long_running(&work_dir);
+    let mut sibling_proc = ChildProcessGuard::spawn_long_running(&work_dir);
+    assert_ne!(target_proc.pid(), sibling_proc.pid());
+    assert!(target_proc.is_alive(), "target OS process must be alive");
+    assert!(sibling_proc.is_alive(), "sibling OS process must be alive");
+
+    // Target turn completed its build command with exit_code=0, now stuck with 0 test children
+    // while its turn adapter subprocess (target_proc) is wedged; sibling turn has active build child.
+    let t_hung = base_ts + 500;
+    engine
+        .ingest_execution_telemetry(
+            "n_real_worker",
+            &ExecutionTelemetry {
+                turn_id: Some(t_target.clone()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(base_ts + 20),
+                progress_seq: Some(5),
+                reported_at: Some(t_hung),
+                ..Default::default()
+            },
+            t_hung,
+        )
+        .expect("target tel");
+    engine
+        .ingest_execution_telemetry(
+            "n_real_worker",
+            &ExecutionTelemetry {
+                turn_id: Some(t_sibling.clone()),
+                activity: Some(ExecutionActivityKind::BuildTesting),
+                active_child_processes: Some(1),
+                progress_seq: Some(6),
+                reported_at: Some(t_hung),
+                ..Default::default()
+            },
+            t_hung,
+        )
+        .expect("sibling tel");
+
+    // Phase 1: Hub sends op=107 recover_turn targeting ONLY t_target
+    let (res_p1, _) = state
+        .recover_stalled_turn(
+            "admin_0",
+            "n_real_worker",
+            &t_target,
+            Some(5),
+            None,
+            true,
+            t_hung + 1,
+        )
+        .expect("phase 1");
+    assert!(
+        res_p1.pending_confirmation,
+        "protocol_caps=1 alone must be recognized: {:?}",
+        res_p1.outcome
+    );
+
+    let frame_msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("ctrl timeout")
+        .expect("stream")
+        .expect("frame");
+    let ctrl_env: Envelope = match frame_msg {
+        Message::Text(t) => serde_json::from_str(&t).expect("parse ctrl"),
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(ctrl_env.op, OpCode::NodeControl);
+    assert_eq!(ctrl_env.p["action"], json!("recover_turn"));
+    assert_eq!(ctrl_env.p["target_turn_id"], json!(t_target));
+    let req_id = ctrl_env.p["recovery_request_id"]
+        .as_str()
+        .expect("req_id")
+        .to_string();
+
+    // Isolated worker executes REAL OS-level targeted termination on ONLY target_proc!
+    let kill_status = target_proc.kill_and_wait();
+    assert!(!target_proc.is_alive(), "target OS process must be dead");
+    assert!(
+        sibling_proc.is_alive(),
+        "sibling OS process MUST remain alive after targeted kill!"
+    );
+
+    // Worker reports explicit TargetStopped (even if worker supplies the kill exit code != 0,
+    // Hub MUST preserve the turn's original command_exit_code = Some(0)!).
+    let confirm_env = Envelope {
+        v: PROTOCOL_VERSION,
+        op: OpCode::NodeControl,
+        seq: 2,
+        ref_seq: Some(ctrl_env.seq),
+        ts: t_hung + 2,
+        p: json!({
+            "action": "recover_turn_result",
+            "recovery_request_id": req_id,
+            "target_turn_id": t_target,
+            "result_code": RecoveryConfirmationCode::TargetStopped as u8,
+            "observed_progress_seq": 5,
+            "command_exit_code": kill_status.code().unwrap_or(9),
+            "active_child_processes": 0
+        }),
+    };
+    ws.send(Message::Text(
+        serde_json::to_string(&confirm_env).unwrap().into(),
+    ))
+    .await
+    .expect("send confirm");
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws.next())
+        .await
+        .expect("confirm ack");
+
+    // Verify ONLY t_target released, original exit code 0 preserved, t_sibling still running & Busy
+    assert!(
+        engine
+            .nodes()
+            .get_active_turn("n_real_worker", &t_target)
+            .is_err()
+    );
+    assert!(
+        engine
+            .nodes()
+            .get_active_turn("n_real_worker", &t_sibling)
+            .is_ok()
+    );
+    let outcome = engine.get_turn_outcome(&t_target).expect("outcome");
+    assert_eq!(outcome.turn_outcome, TurnOutcome::RecoveredFromStall);
+    assert_eq!(
+        outcome.command_exit_code,
+        Some(0),
+        "original command exit code 0 must never be overwritten by process kill exit code"
+    );
+    assert!(sibling_proc.is_alive(), "sibling OS process still alive");
+    assert_eq!(hashes_before, hash_directory_tree(&work_dir));
+
+    // Cleanly stop sibling process and complete sibling turn
+    let _ = sibling_proc.kill_and_wait();
+    drop(ws);
+    server.abort();
+}
+
+#[tokio::test]
+async fn p0_1_r3_regression_ordering_partial_duplicate_timeout_multistage_rollback_and_restart() {
+    let tmp = TempDirGuard::new("khora_p01_r3_reg");
+    let db_path = tmp.path().join("hub_p01_r3.db");
+    let base_ts = 1_797_945_000_i64;
+
+    let engine = Arc::new(HubEngine::with_db_path(&db_path).expect("open sqlite"));
+    engine
+        .set_stall_policy(StallPolicyConfig {
+            post_command_stall_sec: 120,
+            generic_stall_alert_sec: 600,
+            telemetry_stale_sec: 90,
+            wake_grace_sec: 120,
+            max_recovery_attempts_per_turn: 2,
+            max_recovery_attempts_per_node: 5,
+            node_recovery_window_sec: 3_600,
+            recovery_confirm_timeout_sec: 60,
+        })
+        .expect("policy");
+    engine
+        .create_space(Space {
+            space_id: "sp_r3".to_string(),
+            space_type: SpaceType::DynamicGroup,
+            gov_policy: GovPolicy::Autonomous,
+            member_ids: vec!["n_r3".to_string()],
+            shared_mem_scope_id: "mem_r3".to_string(),
+            stage_hint: None,
+            max_turns: 20,
+            token_budget_cap: 100_000,
+            on_close_archive_mode: 0,
+        })
+        .expect("space");
+    engine
+        .nodes()
+        .upsert_profile(NodeMeta {
+            node_id: "n_r3".to_string(),
+            meta_version: 1,
+            lifecycle_state: LifecycleState::Offline,
+            reason_code: ReasonCode::Normal,
+            feature_flags: FeatureFlags::empty(),
+            contract: NodeContract {
+                cap_codes: vec![1],
+                effective_ctx_tokens: 32_000,
+                protocol_caps: PROTOCOL_CAP_TARGETED_TURN_RECOVERY,
+                allowed_tools: vec!["fs.read".to_string()],
+                approval_required_tools: Vec::new(),
+                idle_sleep_sec: 300,
+                token_budget_daily: 500_000,
+            },
+            empirical: EmpiricalStats::default(),
+            core_payload: CorePayload::default(),
+            metrics: BTreeMap::new(),
+            metric_rules: Vec::new(),
+            runtime_control: None,
+            capability_note: None,
+        })
+        .expect("upsert");
+    engine
+        .handle_node_register(
+            RegisterPayload {
+                node_id: "n_r3".to_string(),
+                node_kind: NodeKind::ExternalAdapter,
+                cached_meta_version: 0,
+                local_tools: vec!["fs.read".to_string()],
+                quota_ratio: 1.0,
+                load_ratio: 0.1,
+                security_policy: None,
+            },
+            base_ts,
+        )
+        .expect("reg");
+
+    let tokens = Arc::new(TokenStore::new());
+    let state = Arc::new(HubState::new(Arc::clone(&engine), tokens));
+    let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(16);
+    state.bind_node_conn("n_r3", 1, ws_tx).expect("bind");
+
+    let d1 = engine
+        .submit_client_input(
+            "admin_0",
+            ClientInputPayload {
+                space_id: "sp_r3".to_string(),
+                target_node_id: Some("n_r3".to_string()),
+                input_type: 0,
+                content: "r3 stall regression turn".to_string(),
+            },
+            base_ts + 1,
+        )
+        .expect("d1");
+    let t1 = d1.payload.turn_id.clone();
+
+    // 1. Out-of-order late sample MUST NOT overwrite newer BuildTesting(2 children) snapshot
+    let t_obs = base_ts + 500;
+    engine
+        .ingest_execution_telemetry(
+            "n_r3",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::BuildTesting),
+                active_child_processes: Some(2),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(base_ts + 10),
+                progress_seq: Some(4),
+                reported_at: Some(t_obs),
+                ..Default::default()
+            },
+            t_obs,
+        )
+        .expect("fresh build");
+    engine
+        .ingest_execution_telemetry(
+            "n_r3",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                reported_at: Some(t_obs - 200),
+                ..Default::default()
+            },
+            t_obs + 1,
+        )
+        .expect("late sample");
+    let (r_late, _) = state
+        .recover_stalled_turn("admin_0", "n_r3", &t1, None, None, true, t_obs + 2)
+        .expect("recover late");
+    assert!(!r_late.pending_confirmation);
+    assert!(ws_rx.try_recv().is_err());
+
+    // 2. Partial exit-code-only telemetry MUST NOT renew stale 0-child evidence
+    let t_zero = t_obs + 10;
+    engine
+        .ingest_execution_telemetry(
+            "n_r3",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(base_ts + 10),
+                reported_at: Some(t_zero),
+                ..Default::default()
+            },
+            t_zero,
+        )
+        .expect("zero children");
+    engine
+        .ingest_execution_telemetry(
+            "n_r3",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                last_command_exit_code: Some(0),
+                reported_at: Some(t_zero + 180),
+                ..Default::default()
+            },
+            t_zero + 180,
+        )
+        .expect("partial exit only");
+    let (r_partial, _) = state
+        .recover_stalled_turn("admin_0", "n_r3", &t1, None, None, true, t_zero + 181)
+        .expect("recover partial");
+    assert!(!r_partial.pending_confirmation);
+    assert!(ws_rx.try_recv().is_err());
+
+    // 3. Explicit connection protocol_caps=0 overrides pre-seeded NodeContract.protocol_caps=1
+    let t_fresh = t_zero + 200;
+    engine
+        .ingest_execution_telemetry(
+            "n_r3",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(base_ts + 10),
+                reported_at: Some(t_fresh),
+                ..Default::default()
+            },
+            t_fresh,
+        )
+        .expect("fresh zero");
+    engine.set_node_connection_recovery_caps("n_r3", Some(0), None);
+    let (r_old_conn, _) = state
+        .recover_stalled_turn("admin_0", "n_r3", &t1, None, None, true, t_fresh + 1)
+        .expect("recover old conn");
+    assert_eq!(
+        r_old_conn.outcome,
+        RecoveryActionOutcome::EscalatedNodeUnsupported
+    );
+    assert!(ws_rx.try_recv().is_err());
+
+    // Re-declare protocol_caps=1 on live connection
+    engine.set_node_connection_recovery_caps("n_r3", Some(1), None);
+
+    // 4. Phase 1 + duplicate in-flight request deduplication (no overwrite, no 2nd frame)
+    let (r_p1, _) = state
+        .recover_stalled_turn("admin_0", "n_r3", &t1, None, None, true, t_fresh + 2)
+        .expect("p1");
+    assert!(r_p1.pending_confirmation);
+    let req_id_1 = r_p1.recovery_request_id.clone().expect("req_id_1");
+    assert!(ws_rx.try_recv().is_ok());
+
+    let (r_dup, _) = state
+        .recover_stalled_turn("admin_0", "n_r3", &t1, None, None, true, t_fresh + 3)
+        .expect("dup");
+    assert!(r_dup.pending_confirmation);
+    assert_eq!(
+        r_dup.recovery_request_id.as_deref(),
+        Some(req_id_1.as_str())
+    );
+    assert!(ws_rx.try_recv().is_err());
+
+    // 5. Timeout sweep (independent of stall alert toggle) expires once & keeps occupancy held
+    let expired_n = state
+        .sweep_timed_out_recoveries(t_fresh + 65)
+        .expect("sweep timeout");
+    assert_eq!(expired_n, 1);
+    assert_eq!(
+        state
+            .sweep_timed_out_recoveries(t_fresh + 66)
+            .expect("sweep2"),
+        0,
+        "timeout must notify/audit at most once"
+    );
+    assert!(engine.nodes().get_active_turn("n_r3", &t1).is_ok());
+    assert!(engine.list_recovery_audit().iter().any(|a| {
+        a.outcome == RecoveryActionOutcome::EscalatedConfirmTimeout
+            && a.recovery_request_id.as_deref() == Some(req_id_1.as_str())
+    }));
+
+    // 6. Start second pending recovery (within attempt limit 2), inject multi-stage write failures
+    //    on IN_FLIGHT_TURNS_EXT_KEY and RECOVERY_AUDIT_EXT_KEY, then verify restart durability!
+    let t_p2 = t_fresh + 70;
+    engine
+        .ingest_execution_telemetry(
+            "n_r3",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(base_ts + 10),
+                reported_at: Some(t_p2),
+                ..Default::default()
+            },
+            t_p2,
+        )
+        .expect("fresh p2");
+    let (r_p2, _) = state
+        .recover_stalled_turn("admin_0", "n_r3", &t1, None, None, true, t_p2 + 1)
+        .expect("p2");
+    assert!(r_p2.pending_confirmation);
+    let req_id_2 = r_p2.recovery_request_id.clone().expect("req_id_2");
+    assert!(ws_rx.try_recv().is_ok());
+
+    let conf = khora_core::TurnRecoveryConfirmation {
+        recovery_request_id: req_id_2.clone(),
+        target_turn_id: t1.clone(),
+        result_code: RecoveryConfirmationCode::TargetStopped,
+        observed_progress_seq: Some(4),
+        command_exit_code: Some(9), // conflicting exit code -> must preserve original 0!
+        active_child_processes: Some(0),
+    };
+
+    // Fault stage A: IN_FLIGHT_TURNS_EXT_KEY write fails
+    engine.set_ext_write_fault_key(Some(khora_core::IN_FLIGHT_TURNS_EXT_KEY));
+    assert!(
+        state
+            .confirm_stalled_turn_recovery("n_r3", "n_r3", &conf, t_p2 + 2)
+            .is_err()
+    );
+    engine.set_ext_write_fault_key(None);
+    assert!(engine.nodes().get_active_turn("n_r3", &t1).is_ok());
+    assert!(engine.get_turn_outcome(&t1).is_none());
+    assert_eq!(
+        engine
+            .execution_tracker()
+            .get_pending_recovery("n_r3", &t1)
+            .map(|p| p.recovery_request_id),
+        Some(req_id_2.clone())
+    );
+
+    // Fault stage B: RECOVERY_AUDIT_EXT_KEY write fails
+    engine.set_ext_write_fault_key(Some(khora_core::RECOVERY_AUDIT_EXT_KEY));
+    assert!(
+        state
+            .confirm_stalled_turn_recovery("n_r3", "n_r3", &conf, t_p2 + 3)
+            .is_err()
+    );
+    engine.set_ext_write_fault_key(None);
+    assert!(engine.nodes().get_active_turn("n_r3", &t1).is_ok());
+    assert!(engine.get_turn_outcome(&t1).is_none());
+
+    // Restart Hub while pending_recovery is still awaiting confirmation!
+    drop(state);
+    drop(engine);
+    let engine_restarted = Arc::new(HubEngine::with_db_path(&db_path).expect("reopen sqlite"));
+    let _ = engine_restarted
+        .reconcile_node_state(
+            "n_r3",
+            khora_core::NodeReconcileRequest {
+                in_flight_turn_ids: vec![t1.clone()],
+                completed_turns: Vec::new(),
+            },
+            t_p2 + 4,
+        )
+        .expect("reconcile after restart");
+    assert_eq!(
+        engine_restarted
+            .execution_tracker()
+            .get_pending_recovery("n_r3", &t1)
+            .map(|p| p.recovery_request_id),
+        Some(req_id_2.clone()),
+        "pending recovery must survive Hub restart"
+    );
+    let state_restarted = Arc::new(HubState::new(
+        Arc::clone(&engine_restarted),
+        Arc::new(TokenStore::new()),
+    ));
+    let (res_ok, _) = state_restarted
+        .confirm_stalled_turn_recovery("n_r3", "n_r3", &conf, t_p2 + 5)
+        .expect("confirm succeeds after restart");
+    assert!(res_ok.recovered);
+    assert_eq!(
+        engine_restarted
+            .get_turn_outcome(&t1)
+            .expect("outcome")
+            .command_exit_code,
+        Some(0),
+        "original exit code 0 must be preserved across restart & conflicting confirm"
+    );
+    assert!(
+        res_ok
+            .audit
+            .note
+            .as_deref()
+            .is_some_and(|n| n.contains("preserved_original=0")),
+        "conflict must be logged in audit note"
+    );
+
+    // Restart Hub a second time AFTER confirmed recovery -> outcome preserved, turn NOT resurrected!
+    drop(state_restarted);
+    drop(engine_restarted);
+    let engine_final = Arc::new(HubEngine::with_db_path(&db_path).expect("reopen sqlite 2"));
+    assert!(
+        engine_final
+            .reliability_ledger()
+            .get_in_flight(&t1)
+            .is_none(),
+        "recovered turn must not remain in persisted in_flight_turns"
+    );
+    let persisted_out = engine_final
+        .get_turn_outcome(&t1)
+        .expect("persisted outcome");
+    assert_eq!(persisted_out.turn_outcome, TurnOutcome::RecoveredFromStall);
+    assert_eq!(persisted_out.command_exit_code, Some(0));
+}

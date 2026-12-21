@@ -460,6 +460,18 @@ pub fn spawn_maintenance_loop(state: Arc<HubState>, cfg: MaintenanceConfig) -> J
                     tracing::warn!(err_code = err as u16, "maintenance_world_laws_sweep_failed");
                 }
             }
+            match state.sweep_timed_out_recoveries(now_ts) {
+                Ok(expired) if expired > 0 => {
+                    tracing::warn!(expired, "maintenance_recovery_confirm_timeouts_escalated");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        err_code = err as u16,
+                        "maintenance_recovery_confirm_timeout_sweep_failed"
+                    );
+                }
+            }
             if cfg.turn_stall_alert_sec > 0 {
                 match state.sweep_execution_stalls(now_ts) {
                     Ok(alerted) if alerted > 0 => {

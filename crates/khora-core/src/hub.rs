@@ -43,11 +43,12 @@ use crate::execution::{
 use crate::flow_router::FlowRouter;
 use crate::node_registry::{NodeRecord, NodeRegistry, PendingTurn, SuspendedTurn};
 use crate::reliability::{
-    DISPATCH_KEYS_EXT_KEY, IN_FLIGHT_TURNS_EXT_KEY, IdempotentDispatchOutcome, NodeReconcileReport,
-    NodeReconcileRequest, PersistedInFlightTurn, ReliabilityLedger, RetrySafety,
-    SIDE_EFFECTS_EXT_NS, SIDE_EFFECTS_LEDGER_KEY, SideEffectHumanResolution, SideEffectRecord,
-    SideEffectReserveOutcome, SideEffectReserveRequest, TURN_RECEIPTS_EXT_KEY, TURN_SEQ_EXT_KEY,
-    TurnReceipt, parse_turn_seq_from_id,
+    DISPATCH_KEYS_EXT_KEY, DispatchDeliveryStatus, DispatchKeyRecord, IN_FLIGHT_TURNS_EXT_KEY,
+    IdempotentDispatchOutcome, NodeReconcileReport, NodeReconcileRequest, PersistedInFlightTurn,
+    ReliabilityLedger, RetrySafety, SIDE_EFFECTS_EXT_NS, SIDE_EFFECTS_LEDGER_KEY,
+    SideEffectHumanResolution, SideEffectRecord, SideEffectReserveOutcome,
+    SideEffectReserveRequest, TURN_RECEIPTS_EXT_KEY, TURN_SEQ_EXT_KEY, TurnReceipt,
+    compute_client_input_digest, parse_persisted_dispatch_keys, parse_turn_seq_from_id,
 };
 use crate::security_boundary::{
     AuditActorRoleCode, ModelBoundaryVerdict, SECURITY_AUDIT_EXT_KEY, SECURITY_AUDIT_EXT_NS,
@@ -436,6 +437,7 @@ pub struct HubEngine {
     sensory_llm_dispatch: AtomicBool,
     strict_sleep_guard: AtomicBool,
     inject_ext_write_failure: AtomicBool,
+    inject_ext_write_failure_key: Mutex<Option<String>>,
     schedule_seq: AtomicU64,
     goal_seq: AtomicU64,
     subtask_seq: AtomicU64,
@@ -541,6 +543,7 @@ impl HubEngine {
             sensory_llm_dispatch: AtomicBool::new(true),
             strict_sleep_guard: AtomicBool::new(false),
             inject_ext_write_failure: AtomicBool::new(false),
+            inject_ext_write_failure_key: Mutex::new(None),
             schedule_seq: AtomicU64::new(1),
             goal_seq: AtomicU64::new(1),
             subtask_seq: AtomicU64::new(1),
@@ -7193,7 +7196,8 @@ impl HubEngine {
         self.verify_space_membership(actor_id, actor_role, space_id)?;
 
         let Some(idem_key) = idempotency_key.map(str::trim).filter(|s| !s.is_empty()) else {
-            let eid = self.post_space_event(actor_id, actor_role, space_id, turn_id, content, now_ts)?;
+            let eid =
+                self.post_space_event(actor_id, actor_role, space_id, turn_id, content, now_ts)?;
             return Ok((eid, false, 1));
         };
 
@@ -7228,14 +7232,9 @@ impl HubEngine {
             }
             SideEffectReserveOutcome::InFlightConflict { .. } => Err(ErrCode::NodeUnavailable),
             SideEffectReserveOutcome::ProceedExecute { .. } => {
-                let event_id = match self.post_space_event(
-                    actor_id,
-                    actor_role,
-                    space_id,
-                    turn_id,
-                    content,
-                    now_ts,
-                ) {
+                let event_id = match self
+                    .post_space_event(actor_id, actor_role, space_id, turn_id, content, now_ts)
+                {
                     Ok(eid) => eid,
                     Err(err) => {
                         let _ = self.mark_side_effect_unknown(
@@ -7589,8 +7588,8 @@ impl HubEngine {
             .on_turn_dispatched(&target_meta.node_id, &turn_id, now_ts);
         let (prev_receipts, prev_in_flight, prev_keys) =
             self.reliability.snapshot_turns_and_receipts();
-        let (in_flight, dispatch_keys) = self.reliability.record_in_flight(
-            PersistedInFlightTurn {
+        let (in_flight, dispatch_keys) =
+            self.reliability.record_in_flight(PersistedInFlightTurn {
                 turn_id: turn_id.clone(),
                 event_id: event_id.clone(),
                 space_id: dispatch_ctx.space.space_id.clone(),
@@ -7601,8 +7600,7 @@ impl HubEngine {
                 created_at: now_ts,
                 dispatch_idempotency_key: None,
                 linked_side_effect_key: None,
-            },
-        )?;
+            })?;
         if let Err(err) = self.persist_in_flight_turns(&in_flight, &dispatch_keys, now_ts) {
             self.reliability
                 .restore_turns_and_receipts(prev_receipts, prev_in_flight, prev_keys);
@@ -7655,8 +7653,13 @@ impl HubEngine {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         let _ = self.nodes.touch_activity(node_id, now_ts);
-        self.execution
-            .on_turn_chunk(node_id, &chunk.turn_id, chunk.phase_code, &chunk.delta, now_ts);
+        self.execution.on_turn_chunk(
+            node_id,
+            &chunk.turn_id,
+            chunk.phase_code,
+            &chunk.delta,
+            now_ts,
+        );
         self.events.publish_turn_stream(TurnStreamPayload {
             turn_id: chunk.turn_id,
             space_id: turn.space_id,
@@ -7698,12 +7701,16 @@ impl HubEngine {
         if !is_currently_active {
             let (prev_receipts, prev_in_flight, prev_keys) =
                 self.reliability.snapshot_turns_and_receipts();
-            if let Some((receipt, all_receipts)) =
-                self.reliability.record_duplicate_turn_receipt(&done.turn_id)?
+            if let Some((receipt, all_receipts)) = self
+                .reliability
+                .record_duplicate_turn_receipt(&done.turn_id)?
             {
                 if let Err(err) = self.persist_turn_receipts(&all_receipts, now_ts) {
-                    self.reliability
-                        .restore_turns_and_receipts(prev_receipts, prev_in_flight, prev_keys);
+                    self.reliability.restore_turns_and_receipts(
+                        prev_receipts,
+                        prev_in_flight,
+                        prev_keys,
+                    );
                     return Err(err);
                 }
                 if receipt.node_id != node_id {
@@ -7757,12 +7764,18 @@ impl HubEngine {
             done.status_code,
             now_ts,
         )?;
-        self.execution
-            .on_turn_completed(node_id, &done.turn_id, &turn.space_id, done.status_code, now_ts);
+        let exec_snapshot = self.execution.snapshot_state();
+        self.execution.on_turn_completed(
+            node_id,
+            &done.turn_id,
+            &turn.space_id,
+            done.status_code,
+            now_ts,
+        );
         let (prev_receipts, prev_in_flight, prev_keys) =
             self.reliability.snapshot_turns_and_receipts();
-        let (all_receipts, remaining_in_flight) = self.reliability.commit_turn_receipt(
-            TurnReceipt {
+        let (all_receipts, remaining_in_flight, dispatch_keys) =
+            self.reliability.commit_turn_receipt(TurnReceipt {
                 turn_id: done.turn_id.clone(),
                 node_id: node_id.to_string(),
                 space_id: turn.space_id.clone(),
@@ -7771,16 +7784,19 @@ impl HubEngine {
                 usage: done.usage.clone(),
                 committed_at: now_ts,
                 duplicate_replay_count: 0,
-            },
-        )?;
-        if let Err(err) = self.persist_turn_receipts(&all_receipts, now_ts).and_then(|()| {
-            self.put_internal_ext_doc(
-                RELIABILITY_EXT_NS,
-                IN_FLIGHT_TURNS_EXT_KEY,
-                json!({ "turns": remaining_in_flight, "updated_at": now_ts }),
-                now_ts,
-            )
-        }) {
+            })?;
+        let receipts_doc = json!({ "receipts": all_receipts, "updated_at": now_ts });
+        let in_flight_doc = json!({ "turns": remaining_in_flight, "updated_at": now_ts });
+        let keys_doc = json!({ "keys": dispatch_keys, "updated_at": now_ts });
+        if let Err(err) = self.put_internal_ext_docs_batch(
+            &[
+                (RELIABILITY_EXT_NS, TURN_RECEIPTS_EXT_KEY, &receipts_doc),
+                (RELIABILITY_EXT_NS, IN_FLIGHT_TURNS_EXT_KEY, &in_flight_doc),
+                (RELIABILITY_EXT_NS, DISPATCH_KEYS_EXT_KEY, &keys_doc),
+            ],
+            now_ts,
+        ) {
+            self.execution.restore_state(exec_snapshot);
             self.reliability
                 .restore_turns_and_receipts(prev_receipts, prev_in_flight, prev_keys);
             let _ = self.nodes.restore_in_flight_turn(node_id, turn, now_ts);
@@ -8625,8 +8641,8 @@ impl HubEngine {
                     .or(active_space_id)
                     .ok_or(ErrCode::SpaceNotFoundOrNotMember)?;
 
-                let (event_id, idempotent_replay, business_executions) =
-                    self.post_space_event_idempotent(
+                let (event_id, idempotent_replay, business_executions) = self
+                    .post_space_event_idempotent(
                         node_id,
                         role,
                         target_space_id,
@@ -11623,11 +11639,7 @@ impl HubEngine {
             return Err(ErrCode::NodeNotFound);
         }
 
-        let effective_turn_id = match turn_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        {
+        let effective_turn_id = match turn_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
             Some(s) => s.to_string(),
             None => self.allocate_ext_turn_id(now_ts)?,
         };
@@ -11716,7 +11728,8 @@ impl HubEngine {
             );
         }
         let auto_allowed = !grant_expired
-            && (is_auto_approved_by_policy(trimmed_tool, &args, &security_policy) || space_approved);
+            && (is_auto_approved_by_policy(trimmed_tool, &args, &security_policy)
+                || space_approved);
         if auto_allowed {
             self.record_security_audit(
                 node_id,
@@ -12969,19 +12982,42 @@ impl HubEngine {
             max_turn_seq = max_turn_seq.max(next_seq.saturating_sub(1));
         }
 
-        if let Ok(doc) = self.get_ext_doc(RELIABILITY_EXT_NS, RECOVERY_AUDIT_EXT_KEY)
-            && let Some(entries) = doc
+        if let Ok(doc) = self.get_ext_doc(RELIABILITY_EXT_NS, RECOVERY_AUDIT_EXT_KEY) {
+            let entries = doc
                 .data
                 .get("entries")
                 .cloned()
                 .and_then(|v| serde_json::from_value::<Vec<TurnRecoveryAuditRecord>>(v).ok())
-        {
+                .unwrap_or_default();
+            let pending_recoveries = doc
+                .data
+                .get("pending_recoveries")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<PendingTurnRecovery>>(v).ok())
+                .unwrap_or_default();
+            let outcomes = doc
+                .data
+                .get("outcomes")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<TurnOutcomeRecord>>(v).ok())
+                .unwrap_or_default();
             for entry in &entries {
                 if let Some(n) = parse_turn_seq_from_id(&entry.turn_id) {
                     max_turn_seq = max_turn_seq.max(n);
                 }
             }
-            self.execution.hydrate_audit_log(entries);
+            for pending in &pending_recoveries {
+                if let Some(n) = parse_turn_seq_from_id(&pending.turn_id) {
+                    max_turn_seq = max_turn_seq.max(n);
+                }
+            }
+            for out in &outcomes {
+                if let Some(n) = parse_turn_seq_from_id(&out.turn_id) {
+                    max_turn_seq = max_turn_seq.max(n);
+                }
+            }
+            self.execution
+                .hydrate_persisted_state(entries, pending_recoveries, outcomes);
         }
 
         let receipts = self
@@ -13007,12 +13043,7 @@ impl HubEngine {
         let dispatch_keys = self
             .get_ext_doc(RELIABILITY_EXT_NS, DISPATCH_KEYS_EXT_KEY)
             .ok()
-            .and_then(|d| {
-                d.data
-                    .get("keys")
-                    .cloned()
-                    .and_then(|v| serde_json::from_value::<HashMap<String, String>>(v).ok())
-            })
+            .and_then(|d| d.data.get("keys").map(parse_persisted_dispatch_keys))
             .unwrap_or_default();
         let side_effects = self
             .get_ext_doc(SIDE_EFFECTS_EXT_NS, SIDE_EFFECTS_LEDGER_KEY)
@@ -13069,6 +13100,25 @@ impl HubEngine {
             .store(fail_writes, Ordering::SeqCst);
     }
 
+    /// Targeted fault-injection hook for isolated persistence tests: fails writes targeting a
+    /// specific external document `key` (e.g., `in_flight_turns` or `recovery_audit`) to exercise
+    /// multi-stage transactional rollback.
+    pub fn set_ext_write_fault_key(&self, key: Option<&str>) {
+        if let Ok(mut guard) = self.inject_ext_write_failure_key.lock() {
+            *guard = key.map(str::to_string);
+        }
+    }
+
+    fn is_ext_write_faulted(&self, key: &str) -> bool {
+        if self.inject_ext_write_failure.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.inject_ext_write_failure_key
+            .lock()
+            .ok()
+            .is_some_and(|g| g.as_deref() == Some(key))
+    }
+
     fn put_internal_ext_doc(
         &self,
         namespace: &str,
@@ -13076,7 +13126,7 @@ impl HubEngine {
         data: Value,
         now_ts: i64,
     ) -> Result<(), ErrCode> {
-        if self.inject_ext_write_failure.load(Ordering::SeqCst) {
+        if self.is_ext_write_faulted(key) {
             return Err(ErrCode::InternalError);
         }
         let store = self.lock_memory()?;
@@ -13084,11 +13134,32 @@ impl HubEngine {
         Ok(())
     }
 
-    fn persist_turn_receipts(
+    fn put_internal_ext_docs_batch(
         &self,
-        receipts: &[TurnReceipt],
+        docs: &[(&str, &str, &Value)],
         now_ts: i64,
     ) -> Result<(), ErrCode> {
+        for &(_, key, _) in docs {
+            if self.is_ext_write_faulted(key) {
+                return Err(ErrCode::InternalError);
+            }
+        }
+        let mut store = self.lock_memory()?;
+        store.put_ext_docs_batch(docs, now_ts)?;
+        Ok(())
+    }
+
+    fn build_recovery_state_ext_doc(&self, now_ts: i64) -> Value {
+        let (entries, pending_recoveries, outcomes) = self.execution.export_persisted_state();
+        json!({
+            "entries": entries,
+            "pending_recoveries": pending_recoveries,
+            "outcomes": outcomes,
+            "updated_at": now_ts,
+        })
+    }
+
+    fn persist_turn_receipts(&self, receipts: &[TurnReceipt], now_ts: i64) -> Result<(), ErrCode> {
         self.put_internal_ext_doc(
             RELIABILITY_EXT_NS,
             TURN_RECEIPTS_EXT_KEY,
@@ -13100,19 +13171,16 @@ impl HubEngine {
     fn persist_in_flight_turns(
         &self,
         turns: &[PersistedInFlightTurn],
-        dispatch_keys: &HashMap<String, String>,
+        dispatch_keys: &HashMap<String, DispatchKeyRecord>,
         now_ts: i64,
     ) -> Result<(), ErrCode> {
-        self.put_internal_ext_doc(
-            RELIABILITY_EXT_NS,
-            IN_FLIGHT_TURNS_EXT_KEY,
-            json!({ "turns": turns, "updated_at": now_ts }),
-            now_ts,
-        )?;
-        self.put_internal_ext_doc(
-            RELIABILITY_EXT_NS,
-            DISPATCH_KEYS_EXT_KEY,
-            json!({ "keys": dispatch_keys, "updated_at": now_ts }),
+        let turns_doc = json!({ "turns": turns, "updated_at": now_ts });
+        let keys_doc = json!({ "keys": dispatch_keys, "updated_at": now_ts });
+        self.put_internal_ext_docs_batch(
+            &[
+                (RELIABILITY_EXT_NS, IN_FLIGHT_TURNS_EXT_KEY, &turns_doc),
+                (RELIABILITY_EXT_NS, DISPATCH_KEYS_EXT_KEY, &keys_doc),
+            ],
             now_ts,
         )
     }
@@ -13146,6 +13214,21 @@ impl HubEngine {
     #[must_use]
     pub fn security_boundary_manager(&self) -> &SecurityBoundaryManager {
         &self.security_boundary
+    }
+
+    /// Records the targeted-recovery capabilities declared by `node_id` on its live `op=101`
+    /// connection (`protocol_caps` bitmask and/or `recovery_protocol_version`).
+    pub fn set_node_connection_recovery_caps(
+        &self,
+        node_id: &str,
+        protocol_caps: Option<u64>,
+        recovery_protocol_version: Option<u8>,
+    ) {
+        self.execution.set_node_connection_recovery_caps(
+            node_id,
+            protocol_caps,
+            recovery_protocol_version,
+        );
     }
 
     /// Records the targeted-recovery protocol version advertised by `node_id` on `op=101`.
@@ -13182,10 +13265,7 @@ impl HubEngine {
         telemetry: &ExecutionTelemetry,
         now_ts: i64,
     ) -> Result<NodeExecutionView, ErrCode> {
-        let rec = self
-            .nodes
-            .get_node(node_id)?
-            .ok_or(ErrCode::NodeNotFound)?;
+        let rec = self.nodes.get_node(node_id)?.ok_or(ErrCode::NodeNotFound)?;
         if rec.meta.lifecycle_state == LifecycleState::Offboarded {
             return Err(ErrCode::NodeNotFound);
         }
@@ -13202,10 +13282,7 @@ impl HubEngine {
         node_id: &str,
         now_ts: i64,
     ) -> Result<NodeExecutionView, ErrCode> {
-        let rec = self
-            .nodes
-            .get_node(node_id)?
-            .ok_or(ErrCode::NodeNotFound)?;
+        let rec = self.nodes.get_node(node_id)?.ok_or(ErrCode::NodeNotFound)?;
         let pending_list = self.approvals.list_pending()?;
         let mut pending_turns = HashSet::new();
         let mut node_has_ap = false;
@@ -13298,10 +13375,7 @@ impl HubEngine {
         node_connected: bool,
         now_ts: i64,
     ) -> Result<(Option<PendingTurnRecovery>, TurnRecoveryResult), ErrCode> {
-        let rec = self
-            .nodes
-            .get_node(node_id)?
-            .ok_or(ErrCode::NodeNotFound)?;
+        let rec = self.nodes.get_node(node_id)?.ok_or(ErrCode::NodeNotFound)?;
         let turn = rec
             .active_turns
             .iter()
@@ -13314,7 +13388,8 @@ impl HubEngine {
             .any(|ap| ap.node_id == node_id || ap.turn_id == turn_id);
         let supports_recovery = self.execution.node_supports_targeted_recovery(&rec);
 
-        let (pending_req, result, audit_snapshot) = self.execution.begin_recovery_request(
+        let exec_snapshot = self.execution.snapshot_state();
+        let (pending_req, result, _audit_snapshot) = self.execution.begin_recovery_request(
             actor_id,
             &rec,
             &turn,
@@ -13327,12 +13402,15 @@ impl HubEngine {
             now_ts,
         )?;
 
-        self.put_internal_ext_doc(
+        if let Err(err) = self.put_internal_ext_doc(
             RELIABILITY_EXT_NS,
             RECOVERY_AUDIT_EXT_KEY,
-            json!({ "entries": audit_snapshot, "updated_at": now_ts }),
+            self.build_recovery_state_ext_doc(now_ts),
             now_ts,
-        )?;
+        ) {
+            self.execution.restore_state(exec_snapshot);
+            return Err(err);
+        }
 
         let _ = self.append_event_log(&EventLogRecord {
             event_id: self.next_event_id(),
@@ -13370,10 +13448,7 @@ impl HubEngine {
         recovery_request_id: &str,
         now_ts: i64,
     ) -> Result<TurnRecoveryResult, ErrCode> {
-        let rec = self
-            .nodes
-            .get_node(node_id)?
-            .ok_or(ErrCode::NodeNotFound)?;
+        let rec = self.nodes.get_node(node_id)?.ok_or(ErrCode::NodeNotFound)?;
         let turn = rec
             .active_turns
             .iter()
@@ -13385,7 +13460,8 @@ impl HubEngine {
             .iter()
             .any(|ap| ap.node_id == node_id || ap.turn_id == turn_id);
 
-        let (result, audit_snapshot) = self.execution.mark_recovery_delivery_failed(
+        let exec_snapshot = self.execution.snapshot_state();
+        let (result, _audit_snapshot) = self.execution.mark_recovery_delivery_failed(
             actor_id,
             &rec,
             &turn,
@@ -13393,12 +13469,15 @@ impl HubEngine {
             recovery_request_id,
             now_ts,
         )?;
-        self.put_internal_ext_doc(
+        if let Err(err) = self.put_internal_ext_doc(
             RELIABILITY_EXT_NS,
             RECOVERY_AUDIT_EXT_KEY,
-            json!({ "entries": audit_snapshot, "updated_at": now_ts }),
+            self.build_recovery_state_ext_doc(now_ts),
             now_ts,
-        )?;
+        ) {
+            self.execution.restore_state(exec_snapshot);
+            return Err(err);
+        }
         Ok(result)
     }
 
@@ -13414,10 +13493,7 @@ impl HubEngine {
         conf: &TurnRecoveryConfirmation,
         now_ts: i64,
     ) -> Result<(TurnRecoveryResult, Vec<DispatchInstruction>), ErrCode> {
-        let rec = self
-            .nodes
-            .get_node(node_id)?
-            .ok_or(ErrCode::NodeNotFound)?;
+        let rec = self.nodes.get_node(node_id)?.ok_or(ErrCode::NodeNotFound)?;
         let turn = rec
             .active_turns
             .iter()
@@ -13429,38 +13505,51 @@ impl HubEngine {
             .iter()
             .any(|ap| ap.node_id == node_id || ap.turn_id == conf.target_turn_id);
 
-        let (should_release, reset_subtask, result, audit_snapshot) = self
+        let exec_snapshot = self.execution.snapshot_state();
+        let (should_release, reset_subtask, result, _audit_snapshot) = self
             .execution
             .confirm_recovery_result(actor_id, &rec, &turn, has_ap, conf, now_ts)?;
 
-        self.put_internal_ext_doc(
-            RELIABILITY_EXT_NS,
-            RECOVERY_AUDIT_EXT_KEY,
-            json!({ "entries": audit_snapshot, "updated_at": now_ts }),
-            now_ts,
-        )?;
-
         let mut dispatches = Vec::new();
         if should_release {
-            let (cancelled, broadcast) =
-                self.nodes
-                    .force_cancel_single_turn(node_id, &conf.target_turn_id, now_ts)?;
-            if let Ok(mut alerted) = self.alerted_stalled_turns.lock() {
-                alerted.remove(&conf.target_turn_id);
-            }
             let (prev_receipts, prev_in_flight, prev_keys) =
                 self.reliability.snapshot_turns_and_receipts();
             let remaining = self.reliability.remove_in_flight(&conf.target_turn_id)?;
-            if let Err(err) = self.put_internal_ext_doc(
-                RELIABILITY_EXT_NS,
-                IN_FLIGHT_TURNS_EXT_KEY,
-                json!({ "turns": remaining, "updated_at": now_ts }),
+            let audit_doc = self.build_recovery_state_ext_doc(now_ts);
+            let in_flight_doc = json!({ "turns": remaining, "updated_at": now_ts });
+            if let Err(err) = self.put_internal_ext_docs_batch(
+                &[
+                    (RELIABILITY_EXT_NS, RECOVERY_AUDIT_EXT_KEY, &audit_doc),
+                    (RELIABILITY_EXT_NS, IN_FLIGHT_TURNS_EXT_KEY, &in_flight_doc),
+                ],
                 now_ts,
             ) {
-                self.reliability
-                    .restore_turns_and_receipts(prev_receipts, prev_in_flight, prev_keys);
-                let _ = self.nodes.restore_in_flight_turn(node_id, cancelled, now_ts);
+                self.reliability.restore_turns_and_receipts(
+                    prev_receipts,
+                    prev_in_flight,
+                    prev_keys,
+                );
+                self.execution.restore_state(exec_snapshot);
                 return Err(err);
+            }
+            let (cancelled, broadcast) =
+                match self
+                    .nodes
+                    .force_cancel_single_turn(node_id, &conf.target_turn_id, now_ts)
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.reliability.restore_turns_and_receipts(
+                            prev_receipts,
+                            prev_in_flight,
+                            prev_keys,
+                        );
+                        self.execution.restore_state(exec_snapshot);
+                        return Err(err);
+                    }
+                };
+            if let Ok(mut alerted) = self.alerted_stalled_turns.lock() {
+                alerted.remove(&conf.target_turn_id);
             }
             if let Some(sc) = broadcast {
                 self.events.publish_node_state(sc);
@@ -13505,6 +13594,15 @@ impl HubEngine {
                 .map(|o| o.dispatches)
                 .unwrap_or_default();
         } else {
+            if let Err(err) = self.put_internal_ext_doc(
+                RELIABILITY_EXT_NS,
+                RECOVERY_AUDIT_EXT_KEY,
+                self.build_recovery_state_ext_doc(now_ts),
+                now_ts,
+            ) {
+                self.execution.restore_state(exec_snapshot);
+                return Err(err);
+            }
             let _ = self.append_event_log(&EventLogRecord {
                 event_id: self.next_event_id(),
                 space_id: Some(turn.space_id),
@@ -13544,19 +13642,23 @@ impl HubEngine {
             pending_nodes.insert(ap.node_id);
             pending_turns.insert(ap.turn_id);
         }
-        let (expired, audit_snapshot) = self.execution.expire_timed_out_recoveries(
+        let exec_snapshot = self.execution.snapshot_state();
+        let (expired, _audit_snapshot) = self.execution.expire_timed_out_recoveries(
             &records,
             &pending_nodes,
             &pending_turns,
             now_ts,
         )?;
-        if !expired.is_empty() {
-            self.put_internal_ext_doc(
+        if !expired.is_empty()
+            && let Err(err) = self.put_internal_ext_doc(
                 RELIABILITY_EXT_NS,
                 RECOVERY_AUDIT_EXT_KEY,
-                json!({ "entries": audit_snapshot, "updated_at": now_ts }),
+                self.build_recovery_state_ext_doc(now_ts),
                 now_ts,
-            )?;
+            )
+        {
+            self.execution.restore_state(exec_snapshot);
+            return Err(err);
         }
         Ok(expired)
     }
@@ -13611,12 +13713,116 @@ impl HubEngine {
     }
 
     /// Idempotent client-input dispatch returning structured metadata.
-    /// Used by both HTTP `POST /v1/input` and WS `op=201 ClientInput`.
+    /// Direct engine callers default to `DispatchDeliveryStatus::Dispatched`; daemon entrypoints
+    /// use [`Self::reserve_client_input_dispatch`] so transport send failures transition to
+    /// `DeliveryFailed` instead of falsely acknowledging an undelivered turn.
     pub fn submit_client_input_idempotent_with_meta(
         &self,
         from_id: &str,
         req: ClientInputPayload,
         dispatch_key: &str,
+        now_ts: i64,
+    ) -> Result<IdempotentDispatchOutcome<DispatchInstruction>, ErrCode> {
+        self.submit_client_input_idempotent_inner(
+            from_id,
+            req,
+            dispatch_key,
+            DispatchDeliveryStatus::Dispatched,
+            now_ts,
+        )
+    }
+
+    /// Reserves an idempotent client-input dispatch in `DispatchDeliveryStatus::Reserved` before
+    /// the daemon hands off `op=202` to the live WebSocket transport.
+    pub fn reserve_client_input_dispatch(
+        &self,
+        from_id: &str,
+        req: ClientInputPayload,
+        dispatch_key: &str,
+        now_ts: i64,
+    ) -> Result<IdempotentDispatchOutcome<DispatchInstruction>, ErrCode> {
+        self.submit_client_input_idempotent_inner(
+            from_id,
+            req,
+            dispatch_key,
+            DispatchDeliveryStatus::Reserved,
+            now_ts,
+        )
+    }
+
+    /// Promotes a reserved idempotent dispatch to `Dispatched` after `op=202` is handed off to
+    /// the node's outbound WS transport.
+    pub fn mark_dispatch_delivered(&self, dispatch_key: &str, now_ts: i64) -> Result<(), ErrCode> {
+        let key = dispatch_key.trim();
+        if key.is_empty() {
+            return Ok(());
+        }
+        let _guard = self
+            .idempotent_post_lock
+            .lock()
+            .map_err(|_| ErrCode::InternalError)?;
+        let (prev_receipts, prev_in_flight, prev_keys) =
+            self.reliability.snapshot_turns_and_receipts();
+        let dispatch_keys = self.reliability.set_dispatch_delivery_status(
+            key,
+            DispatchDeliveryStatus::Dispatched,
+            now_ts,
+        )?;
+        if let Err(err) = self.put_internal_ext_doc(
+            RELIABILITY_EXT_NS,
+            DISPATCH_KEYS_EXT_KEY,
+            json!({ "keys": dispatch_keys, "updated_at": now_ts }),
+            now_ts,
+        ) {
+            self.reliability
+                .restore_turns_and_receipts(prev_receipts, prev_in_flight, prev_keys);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Marks a reserved idempotent dispatch as deterministically `DeliveryFailed` (never entered
+    /// outbound transport), cancels the undelivered turn slot, and persists the retryable state
+    /// while preserving `request_digest` so matching retries re-dispatch once and conflicting
+    /// payloads are still rejected.
+    pub fn mark_dispatch_delivery_failed(
+        &self,
+        dispatch_key: &str,
+        node_id: &str,
+        turn_id: &str,
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
+        let key = dispatch_key.trim();
+        let _guard = self
+            .idempotent_post_lock
+            .lock()
+            .map_err(|_| ErrCode::InternalError)?;
+        let (prev_receipts, prev_in_flight, prev_keys) =
+            self.reliability.snapshot_turns_and_receipts();
+        let (in_flight, dispatch_keys) = if key.is_empty() {
+            let rem = self.reliability.remove_in_flight(turn_id)?;
+            (rem, prev_keys.clone())
+        } else {
+            self.reliability
+                .mark_dispatch_delivery_failed(key, turn_id, now_ts)?
+        };
+        if let Err(err) = self.persist_in_flight_turns(&in_flight, &dispatch_keys, now_ts) {
+            self.reliability
+                .restore_turns_and_receipts(prev_receipts, prev_in_flight, prev_keys);
+            return Err(err);
+        }
+        let _ = self
+            .nodes
+            .force_cancel_single_turn(node_id, turn_id, now_ts);
+        Ok(())
+    }
+
+    fn submit_client_input_idempotent_inner(
+        &self,
+        from_id: &str,
+        req: ClientInputPayload,
+        dispatch_key: &str,
+        initial_status: DispatchDeliveryStatus,
         now_ts: i64,
     ) -> Result<IdempotentDispatchOutcome<DispatchInstruction>, ErrCode> {
         let key = dispatch_key.trim();
@@ -13634,21 +13840,43 @@ impl HubEngine {
             });
         }
 
+        let request_digest =
+            compute_client_input_digest(from_id, &req.space_id, req.input_type, &req.content);
         let _guard = self
             .idempotent_post_lock
             .lock()
             .map_err(|_| ErrCode::InternalError)?;
 
-        if let Some((existing_turn_id, existing_node_id, existing_space_id)) =
-            self.reliability.lookup_dispatch_metadata(key)
-        {
-            return Ok(IdempotentDispatchOutcome {
-                dispatch: None,
-                turn_id: existing_turn_id,
-                node_id: existing_node_id,
-                space_id: existing_space_id,
-                idempotent_replay: true,
-            });
+        if let Some(existing) = self.reliability.lookup_dispatch_record(key) {
+            let digest_conflict =
+                !existing.request_digest.is_empty() && existing.request_digest != request_digest;
+            let space_conflict = existing
+                .space_id
+                .as_deref()
+                .is_some_and(|s| s.trim() != req.space_id.trim());
+            if digest_conflict || space_conflict {
+                return Err(ErrCode::InvalidPayload);
+            }
+            match existing.delivery_status {
+                DispatchDeliveryStatus::Dispatched | DispatchDeliveryStatus::Completed => {
+                    return Ok(IdempotentDispatchOutcome {
+                        dispatch: None,
+                        turn_id: existing.turn_id,
+                        node_id: existing.node_id,
+                        space_id: existing.space_id,
+                        idempotent_replay: true,
+                    });
+                }
+                DispatchDeliveryStatus::Reserved => {
+                    // Delivery outcome is unknown (e.g., crash or write fault between reserve and
+                    // send confirmation): never blindly replay and never falsely acknowledge!
+                    return Err(ErrCode::NodeUnavailable);
+                }
+                DispatchDeliveryStatus::DeliveryFailed => {
+                    // Previous attempt deterministically failed before entering transport;
+                    // safe to allocate & dispatch a fresh turn for this key.
+                }
+            }
         }
 
         let inst = self.submit_client_input(from_id, req, now_ts)?;
@@ -13657,7 +13885,7 @@ impl HubEngine {
         let sid = inst.payload.space_id.clone();
         let (prev_receipts, prev_in_flight, prev_keys) =
             self.reliability.snapshot_turns_and_receipts();
-        let (in_flight, dispatch_keys) = self.reliability.record_in_flight(
+        let (in_flight, dispatch_keys) = self.reliability.record_in_flight_with_dispatch(
             PersistedInFlightTurn {
                 turn_id: tid.clone(),
                 event_id: inst.payload.event_id.clone(),
@@ -13670,6 +13898,9 @@ impl HubEngine {
                 dispatch_idempotency_key: Some(key.to_string()),
                 linked_side_effect_key: None,
             },
+            Some(request_digest),
+            initial_status,
+            now_ts,
         )?;
         if let Err(err) = self.persist_in_flight_turns(&in_flight, &dispatch_keys, now_ts) {
             self.reliability
@@ -13708,10 +13939,7 @@ impl HubEngine {
         req: NodeReconcileRequest,
         now_ts: i64,
     ) -> Result<(NodeReconcileReport, Vec<DispatchInstruction>), ErrCode> {
-        let rec = self
-            .nodes
-            .get_node(node_id)?
-            .ok_or(ErrCode::NodeNotFound)?;
+        let rec = self.nodes.get_node(node_id)?.ok_or(ErrCode::NodeNotFound)?;
         if rec.meta.lifecycle_state == LifecycleState::Offboarded {
             return Err(ErrCode::NodeNotFound);
         }
@@ -13774,6 +14002,17 @@ impl HubEngine {
                     },
                     now_ts,
                 );
+                if let Ok(Some(updated_keys)) = self
+                    .reliability
+                    .promote_reserved_dispatch_for_turn(&persisted.turn_id, now_ts)
+                {
+                    let _ = self.put_internal_ext_doc(
+                        RELIABILITY_EXT_NS,
+                        DISPATCH_KEYS_EXT_KEY,
+                        json!({ "keys": updated_keys, "updated_at": now_ts }),
+                        now_ts,
+                    );
+                }
                 report.reconciled_running.push(persisted.turn_id);
             } else if persisted
                 .linked_side_effect_key
@@ -13786,18 +14025,31 @@ impl HubEngine {
                     .nodes
                     .force_cancel_single_turn(node_id, &persisted.turn_id, now_ts);
                 let (prev_r, prev_inf, prev_k) = self.reliability.snapshot_turns_and_receipts();
-                let rem = self.reliability.remove_in_flight(&persisted.turn_id)?;
-                if let Err(err) = self.put_internal_ext_doc(
-                    RELIABILITY_EXT_NS,
-                    IN_FLIGHT_TURNS_EXT_KEY,
-                    json!({ "turns": rem, "updated_at": now_ts }),
-                    now_ts,
-                ) {
+                let (rem, updated_keys) = if let Some(ref dkey) = persisted.dispatch_idempotency_key
+                    && self
+                        .reliability
+                        .lookup_dispatch_record(dkey)
+                        .is_some_and(|r| r.delivery_status == DispatchDeliveryStatus::Reserved)
+                {
+                    self.reliability.mark_dispatch_delivery_failed(
+                        dkey,
+                        &persisted.turn_id,
+                        now_ts,
+                    )?
+                } else {
+                    (
+                        self.reliability.remove_in_flight(&persisted.turn_id)?,
+                        prev_k.clone(),
+                    )
+                };
+                if let Err(err) = self.persist_in_flight_turns(&rem, &updated_keys, now_ts) {
                     self.reliability
                         .restore_turns_and_receipts(prev_r, prev_inf, prev_k);
                     return Err(err);
                 }
-                report.reconciled_missing_requeueable.push(persisted.turn_id);
+                report
+                    .reconciled_missing_requeueable
+                    .push(persisted.turn_id);
             }
         }
 

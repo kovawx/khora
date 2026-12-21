@@ -57,6 +57,7 @@ pub struct HubState {
     outbound_capacity: usize,
     out_seq: AtomicU64,
     conn_seq: AtomicU64,
+    idempotent_dispatch_lock: Mutex<()>,
 }
 
 pub const PROVISIONED_TOKENS_EXT_NS: &str = "khora.auth";
@@ -126,6 +127,7 @@ impl HubState {
             outbound_capacity: outbound_capacity.max(1),
             out_seq: AtomicU64::new(1),
             conn_seq: AtomicU64::new(1),
+            idempotent_dispatch_lock: Mutex::new(()),
         }
     }
 
@@ -852,9 +854,9 @@ impl HubState {
                                 .map(|p| match p.approval_timeout_action {
                                     ApprovalTimeoutAction::AutoAllowAllowlisted
                                         if !denied_or_expired
-                                            && p.tool_allowlist
-                                                .iter()
-                                                .any(|t| t.trim().eq_ignore_ascii_case(tool_id)) =>
+                                            && p.tool_allowlist.iter().any(|t| {
+                                                t.trim().eq_ignore_ascii_case(tool_id)
+                                            }) =>
                                     {
                                         ApprovalDecision::AllowOnce
                                     }
@@ -905,6 +907,14 @@ impl HubState {
 
     /// Submits a client `op=201` input with optional `idempotency_key` deduplication and delivers
     /// `op=202` to the live node ONLY on initial execution (never duplicating turns on retry).
+    ///
+    /// Separates reservation, transport delivery, and completion:
+    /// - Deterministic pre-transport send failures (`Closed` / `Full` / `NodeUnavailable`) roll
+    ///   back the undelivered turn and mark the key `DeliveryFailed` so a matching retry after
+    ///   node reconnect actually delivers `op=202` once.
+    /// - Once handed to outbound WS transport, the key advances to `Dispatched` (and `Completed`
+    ///   on `TurnDone`). If status persistence fails after send, the key stays `Reserved` so
+    ///   ambiguous deliveries are never blindly replayed or falsely acknowledged.
     pub fn submit_and_dispatch_idempotent(
         &self,
         from_id: &str,
@@ -912,46 +922,88 @@ impl HubState {
         dispatch_key: Option<&str>,
     ) -> Result<khora_core::IdempotentDispatchOutcome<DispatchInstruction>, ErrCode> {
         let now_ts = self.now_ts();
-        let out = if let Some(key) = dispatch_key.map(str::trim).filter(|s| !s.is_empty()) {
-            self.engine
-                .submit_client_input_idempotent_with_meta(from_id, input, key, now_ts)?
-        } else {
-            let disp = self.engine.submit_client_input(from_id, input, now_ts)?;
-            let tid = disp.payload.turn_id.clone();
-            let nid = disp.target_node_id.clone();
-            let sid = disp.payload.space_id.clone();
-            khora_core::IdempotentDispatchOutcome {
-                dispatch: Some(disp),
-                turn_id: tid,
-                node_id: Some(nid),
-                space_id: Some(sid),
-                idempotent_replay: false,
+        let clean_key = dispatch_key.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(key) = clean_key {
+            let _guard = self
+                .idempotent_dispatch_lock
+                .lock()
+                .map_err(|_| ErrCode::InternalError)?;
+            let out = self
+                .engine
+                .reserve_client_input_dispatch(from_id, input, key, now_ts)?;
+            if let Some(ref dispatch) = out.dispatch {
+                if let Err(err) = self.send_dispatch(dispatch) {
+                    tracing::warn!(
+                        node_id = %dispatch.target_node_id,
+                        turn_id = %dispatch.payload.turn_id,
+                        err_code = err as u16,
+                        "turn_dispatch_delivery_failed_marking_retryable_and_disconnected"
+                    );
+                    if let Err(rb_err) = self.engine.mark_dispatch_delivery_failed(
+                        key,
+                        &dispatch.target_node_id,
+                        &dispatch.payload.turn_id,
+                        now_ts,
+                    ) {
+                        tracing::warn!(
+                            node_id = %dispatch.target_node_id,
+                            turn_id = %dispatch.payload.turn_id,
+                            err_code = rb_err as u16,
+                            "dispatch_delivery_failed_rollback_error"
+                        );
+                    }
+                    if let Err(disc_err) = self.engine.handle_node_disconnect(
+                        &dispatch.target_node_id,
+                        ReasonCode::HeartbeatTimeout,
+                        now_ts,
+                    ) {
+                        tracing::warn!(
+                            node_id = %dispatch.target_node_id,
+                            err_code = disc_err as u16,
+                            "disconnect_fallback_failed"
+                        );
+                    }
+                    return Err(err);
+                }
+                self.engine.mark_dispatch_delivered(key, now_ts)?;
             }
-        };
+            return Ok(out);
+        }
 
-        if let Some(ref dispatch) = out.dispatch
-            && let Err(err) = self.send_dispatch(dispatch)
-        {
+        let disp = self.engine.submit_client_input(from_id, input, now_ts)?;
+        let tid = disp.payload.turn_id.clone();
+        let nid = disp.target_node_id.clone();
+        let sid = disp.payload.space_id.clone();
+        if let Err(err) = self.send_dispatch(&disp) {
             tracing::warn!(
-                node_id = %dispatch.target_node_id,
-                turn_id = %dispatch.payload.turn_id,
+                node_id = %disp.target_node_id,
+                turn_id = %disp.payload.turn_id,
                 err_code = err as u16,
                 "turn_dispatch_delivery_failed_marking_disconnected"
             );
+            let _ = self
+                .engine
+                .mark_dispatch_delivery_failed("", &nid, &tid, now_ts);
             if let Err(disc_err) = self.engine.handle_node_disconnect(
-                &dispatch.target_node_id,
+                &disp.target_node_id,
                 ReasonCode::HeartbeatTimeout,
                 now_ts,
             ) {
                 tracing::warn!(
-                    node_id = %dispatch.target_node_id,
+                    node_id = %disp.target_node_id,
                     err_code = disc_err as u16,
                     "disconnect_fallback_failed"
                 );
             }
             return Err(err);
         }
-        Ok(out)
+        Ok(khora_core::IdempotentDispatchOutcome {
+            dispatch: Some(disp),
+            turn_id: tid,
+            node_id: Some(nid),
+            space_id: Some(sid),
+            idempotent_replay: false,
+        })
     }
 
     /// Submits a client `op=201` input through `HubEngine` and delivers `op=202` to the live node.
@@ -1504,9 +1556,38 @@ impl HubState {
         Ok((result, dispatched))
     }
 
-    /// P0-1 evidence-aware execution stall sweep: emits at most one alert per stuck turn,
-    /// zero alerts on silent long builds / approval waits / sleep-wake grace.
+    /// Expires pending two-phase recovery requests that timed out waiting for explicit node
+    /// confirmation, keeping turn occupancy held and notifying human operators at most once.
+    pub fn sweep_timed_out_recoveries(&self, now_ts: i64) -> Result<usize, ErrCode> {
+        let expired = self.engine.sweep_timed_out_recoveries(now_ts)?;
+        let count = expired.len();
+        for item in expired {
+            self.emit_webhook_event(
+                "agent_notify_human",
+                format!(
+                    "Turn {} on {} recovery confirmation timed out; escalated to human",
+                    item.turn_id, item.node_id
+                ),
+                format!("outcome={}", item.outcome as u8),
+                json!({
+                    "kind": "turn_recovery_confirm_timeout",
+                    "node_id": item.node_id,
+                    "turn_id": item.turn_id,
+                    "recovery_request_id": item.recovery_request_id,
+                    "outcome": item.outcome,
+                    "command_exit_code": item.command_exit_code,
+                    "decision_basis": item.audit.decision_basis,
+                }),
+            );
+        }
+        Ok(count)
+    }
+
+    /// P0-1 evidence-aware execution stall sweep: expires any timed-out recovery confirmations
+    /// and emits at most one alert per stuck turn, with zero alerts on silent long builds,
+    /// approval waits, or sleep-wake grace.
     pub fn sweep_execution_stalls(&self, now_ts: i64) -> Result<usize, ErrCode> {
+        let _ = self.sweep_timed_out_recoveries(now_ts)?;
         let alerts = self.engine.sweep_execution_stalls(now_ts)?;
         let count = alerts.len();
         for alert in alerts {
