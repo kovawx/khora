@@ -8,6 +8,18 @@ Khora 将异构 AI Agent（本地 CLI Agent 如 Codex、Claude Code、Gemini CLI
 
 ---
 
+## 自带参考前端示例（完全解耦，欢迎用 AI 打造更好的前端）
+
+> **关于自带前端的定位说明**：Khora 仓库内置了一套开箱即用的可视化控制台（`apps/khora-console`），但请注意——**它只是作者基于个人偏好与业务视角做的一套参考前端实现，并非强绑定组件。**
+>
+> Khora 的 Rust 引擎内核（`khorad` / `khora-core`）是 **100% 无头、纯数值协议、零 UI 耦合**的：下方截图中的所有能力均通过标准 HTTP / WebSocket / MCP 接口（及 `@khora/sdk`）驱动。**你完全可以直接用 AI 编程助手对接 Khora 引擎，自由定制更简洁、更契合你自身业务场景或交互审美的前端、移动端面板甚至 CLI 驾驶舱。**
+
+| 2D 多层工作室与实时协作流 | 目标 DAG 与独立交叉验收 | 分级多域记忆与本地同步溯源 |
+| :---: | :---: | :---: |
+| ![2D 工作室与实时协作](docs/assets/console-studio-2d.png) | ![目标 DAG 与交叉验收](docs/assets/console-goals-dag.png) | ![分级多域记忆视图](docs/assets/console-memory-explorer.png) |
+
+---
+
 ## 核心特性
 
 - **纯数值无头内核（`khora-proto` / `khora-core` / `khorad`）**

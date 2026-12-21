@@ -8,6 +8,18 @@ It treats heterogeneous AI agents (local CLI agents such as Codex, Claude Code, 
 
 ---
 
+## Reference Web Console Showcase (Decoupled — Build Your Own with AI!)
+
+> **Important Note on the Built-In Frontend**: Khora includes a ready-to-use Studio Console (`apps/khora-console`) as a **personal / reference UI implementation** so you can visualize and operate your agent fleet out of the box.
+>
+> Because Khora's Rust kernel (`khorad` / `khora-core`) is **100% headless, pure-numeric, and UI-agnostic**, this frontend is completely optional and decoupled. Every feature you see below calls the standard HTTP, WebSocket, and MCP APIs (and `@khora/sdk`) — **you can point an AI coding assistant at Khora's API spec to build a cleaner, domain-specific, mobile, or completely different frontend tailored to your own workflow.**
+
+| 2D Studio Workspace & Live Collaboration | Goal DAG & Independent Cross-Review | Tiered Multi-Domain Memory Explorer |
+| :---: | :---: | :---: |
+| ![Studio Workspace](docs/assets/console-studio-2d.png) | ![Goal DAG Kanban](docs/assets/console-goals-dag.png) | ![Memory Explorer](docs/assets/console-memory-explorer.png) |
+
+---
+
 ## Key Capabilities
 
 - **Pure-Numeric Headless Kernel (`khora-proto` / `khora-core` / `khorad`)**
