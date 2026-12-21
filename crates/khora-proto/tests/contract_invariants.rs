@@ -152,7 +152,7 @@ fn protocol_spec_publishes_every_wire_variant_once() -> Result<(), serde_json::E
     assert_eq!(spec.metric_ops.len(), 4);
     assert_eq!(spec.space_member_actions.len(), 2);
     assert_eq!(spec.stream_event_kinds.len(), 2);
-    assert_eq!(spec.op_codes.len(), 29);
+    assert_eq!(spec.op_codes.len(), 30);
     assert_eq!(spec.err_codes.len(), 15);
 
     // No duplicates in any numeric table.

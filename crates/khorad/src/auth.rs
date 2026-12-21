@@ -84,11 +84,17 @@ pub struct Principal {
     pub role: TokenRole,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct TokenEntry {
+    principal: Principal,
+    expires_at: Option<i64>,
+}
+
 /// Thread-safe in-memory Bearer token registry storing salted SHA-256 digests only.
 #[derive(Clone)]
 pub struct TokenStore {
     salt: [u8; 32],
-    tokens: Arc<RwLock<HashMap<TokenDigest, Principal>>>,
+    tokens: Arc<RwLock<HashMap<TokenDigest, TokenEntry>>>,
 }
 
 impl Default for TokenStore {
@@ -123,6 +129,17 @@ impl TokenStore {
         id: impl Into<String>,
         role: TokenRole,
     ) -> Result<(), ErrCode> {
+        self.insert_token_with_expiry(token, id, role, None)
+    }
+
+    /// Registers a Bearer token with an optional Unix expiration timestamp (`expires_at`).
+    pub fn insert_token_with_expiry(
+        &self,
+        token: impl AsRef<str>,
+        id: impl Into<String>,
+        role: TokenRole,
+        expires_at: Option<i64>,
+    ) -> Result<(), ErrCode> {
         let raw = token.as_ref().trim();
         if raw.is_empty() {
             return Err(ErrCode::InvalidPayload);
@@ -131,21 +148,37 @@ impl TokenStore {
         let mut guard = self.tokens.write().map_err(|_| ErrCode::InternalError)?;
         guard.insert(
             digest,
-            Principal {
-                id: id.into(),
-                role,
+            TokenEntry {
+                principal: Principal {
+                    id: id.into(),
+                    role,
+                },
+                expires_at,
             },
         );
         Ok(())
     }
 
-    /// Resolves a raw Bearer token string to its `Principal` using constant-time digest matching.
+    /// Resolves a raw Bearer token string to its `Principal` using constant-time digest matching
+    /// and current wall-clock expiration check.
     pub fn resolve(&self, raw_token: &str) -> Result<Principal, ErrCode> {
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        self.resolve_at(raw_token, now_ts)
+    }
+
+    /// Resolves a raw Bearer token string at `now_ts`, rejecting expired tokens with `AuthInvalid`.
+    pub fn resolve_at(&self, raw_token: &str, now_ts: i64) -> Result<Principal, ErrCode> {
         let candidate = compute_digest(&self.salt, raw_token);
         let guard = self.tokens.read().map_err(|_| ErrCode::InternalError)?;
         match guard.get_key_value(&candidate) {
-            Some((stored, principal)) if constant_time_eq_32(&stored.0, &candidate.0) => {
-                Ok(principal.clone())
+            Some((stored, entry)) if constant_time_eq_32(&stored.0, &candidate.0) => {
+                if entry.expires_at.is_some_and(|exp| now_ts >= exp) {
+                    return Err(ErrCode::AuthInvalid);
+                }
+                Ok(entry.principal.clone())
             }
             _ => Err(ErrCode::AuthInvalid),
         }
@@ -157,11 +190,25 @@ impl TokenStore {
         raw_token: &str,
         allowed_roles: &[TokenRole],
     ) -> Result<Principal, ErrCode> {
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        self.authorize_raw_token_at(raw_token, allowed_roles, now_ts)
+    }
+
+    /// Validates a raw token string at `now_ts` against expiration and role gates.
+    pub fn authorize_raw_token_at(
+        &self,
+        raw_token: &str,
+        allowed_roles: &[TokenRole],
+        now_ts: i64,
+    ) -> Result<Principal, ErrCode> {
         let token = raw_token.trim();
         if token.is_empty() {
             return Err(ErrCode::AuthInvalid);
         }
-        let principal = self.resolve(token)?;
+        let principal = self.resolve_at(token, now_ts)?;
         if !allowed_roles.contains(&principal.role) {
             return Err(ErrCode::PermissionDenied);
         }
@@ -173,6 +220,20 @@ impl TokenStore {
         &self,
         headers: &HeaderMap,
         allowed_roles: &[TokenRole],
+    ) -> Result<Principal, ErrCode> {
+        let now_ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        self.authorize_at(headers, allowed_roles, now_ts)
+    }
+
+    /// Extracts `Authorization: Bearer <token>`, validates expiration at `now_ts`, and checks role gates.
+    pub fn authorize_at(
+        &self,
+        headers: &HeaderMap,
+        allowed_roles: &[TokenRole],
+        now_ts: i64,
     ) -> Result<Principal, ErrCode> {
         let raw_header = headers
             .get(AUTHORIZATION)
@@ -186,7 +247,7 @@ impl TokenStore {
             .filter(|s| !s.is_empty())
             .ok_or(ErrCode::AuthInvalid)?;
 
-        self.authorize_raw_token(token, allowed_roles)
+        self.authorize_raw_token_at(token, allowed_roles, now_ts)
     }
 }
 

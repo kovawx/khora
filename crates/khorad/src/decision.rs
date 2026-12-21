@@ -1023,7 +1023,7 @@ pub async fn evaluate_approval_risk(
         None => "unknown".to_string(),
     };
 
-    let (auto_allow, reason) = match mode {
+    let (mut auto_allow, mut reason) = match mode {
         ApprovalAutoMode::AutoAllowAll => (
             true,
             format!(
@@ -1064,6 +1064,34 @@ pub async fn evaluate_approval_risk(
             format!("advisory_only (risk={risk_label})"),
         ),
     };
+
+    // P0-3 hard permission boundary: model suggestions MUST NEVER override an explicit deny,
+    // revive an expired authorization grant, cross restricted space boundaries, or expand
+    // existing authorization scope.
+    if auto_allow {
+        let boundary = state.engine().evaluate_model_approval_boundary(
+            node_id,
+            space_id,
+            tool_id,
+            args,
+            now_ts,
+        );
+        let space_restricted = space_id.is_some_and(|sp| {
+            !state
+                .engine()
+                .security_boundary_manager()
+                .is_space_allowed(node_id, sp)
+        });
+        let must_block = boundary.explicitly_denied
+            || boundary.grant_expired
+            || space_restricted
+            || ((used_jev || mode == ApprovalAutoMode::AutoAllowLowRisk)
+                && !boundary.allowed_to_auto_approve);
+        if must_block {
+            auto_allow = false;
+            reason = format!("blocked_by_security_boundary: {}", boundary.reason);
+        }
+    }
 
     if used_jev || mode == ApprovalAutoMode::AutoAllowAll || fallback_reason.is_some() {
         append_audit_entry(

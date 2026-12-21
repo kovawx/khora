@@ -137,6 +137,29 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/v1/nodes/{node_id}/wake", post(wake_node))
         .route("/v1/nodes/{node_id}/recover", post(recover_node))
         .route("/v1/nodes/{node_id}/cancel-turn", post(cancel_node_turn))
+        .route("/v1/nodes/{node_id}/execution", get(get_node_execution))
+        .route("/v1/nodes/{node_id}/telemetry", post(post_node_telemetry))
+        .route(
+            "/v1/nodes/{node_id}/turns/{turn_id}/recover",
+            post(post_recover_stalled_turn),
+        )
+        .route("/v1/nodes/{node_id}/reconcile", post(post_node_reconcile))
+        .route(
+            "/v1/nodes/{node_id}/security-boundary",
+            get(get_node_security_boundary).put(put_node_security_boundary),
+        )
+        .route("/v1/world/execution", get(get_world_execution))
+        .route(
+            "/v1/reliability/recovery-audit",
+            get(get_reliability_recovery_audit),
+        )
+        .route("/v1/effects/execute", post(post_effect_execute))
+        .route("/v1/effects/{idempotency_key}", get(get_effect_record))
+        .route(
+            "/v1/effects/{idempotency_key}/resolve",
+            post(post_effect_resolve),
+        )
+        .route("/v1/security/audit", get(get_security_audit))
         .route("/v1/nodes/{node_id}/offboard", post(offboard_node))
         .route("/v1/nodes/{node_id}/relations", get(list_node_relations))
         .route(
@@ -3622,4 +3645,376 @@ async fn get_world_decision_audit(
     Ok(Json(json!({
         "entries": entries,
     })))
+}
+
+// =========================================================================
+// P0-1 / P0-2 / P0-3 HTTP Handlers: Execution Diagnostics, Stuck-Turn
+// Recovery, Reconciliation, Cross-Node Side-Effect Ledger & Security Audit
+// =========================================================================
+
+async fn get_world_execution(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
+        .map_err(|code| DaemonError::new(code, "world_execution_auth"))?;
+    let nodes = state
+        .engine()
+        .describe_world_execution(state.now_ts())
+        .map_err(|code| DaemonError::new(code, "world_execution_query"))?;
+    Ok(Json(json!({
+        "nodes": nodes,
+        "policy": state.engine().stall_policy(),
+    })))
+}
+
+async fn get_node_execution(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+) -> Result<Json<khora_core::NodeExecutionView>, DaemonError> {
+    let principal = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client, TokenRole::Node])
+        .map_err(|code| DaemonError::new(code, "node_execution_auth"))?;
+    if principal.role == TokenRole::Node && principal.id != node_id {
+        return Err(DaemonError::new(
+            ErrCode::PermissionDenied,
+            "node_execution_self_only",
+        ));
+    }
+    let view = state
+        .engine()
+        .describe_node_execution(&node_id, state.now_ts())
+        .map_err(|code| DaemonError::new(code, "node_execution_query"))?;
+    Ok(Json(view))
+}
+
+async fn post_node_telemetry(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<khora_core::NodeExecutionView>, DaemonError> {
+    let principal = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Node, TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "node_telemetry_auth"))?;
+    if principal.role == TokenRole::Node && principal.id != node_id {
+        return Err(DaemonError::new(
+            ErrCode::PermissionDenied,
+            "node_telemetry_self_only",
+        ));
+    }
+    let tel: khora_core::ExecutionTelemetry = parse_json_body(&body, "node_telemetry_body")?;
+    let view = state
+        .engine()
+        .ingest_execution_telemetry(&node_id, &tel, state.now_ts())
+        .map_err(|code| DaemonError::new(code, "node_telemetry_ingest"))?;
+    Ok(Json(view))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RecoverTurnBody {
+    #[serde(default)]
+    expected_progress_seq: Option<u64>,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default = "default_cancel_reset_subtask")]
+    reset_subtask: bool,
+}
+
+async fn post_recover_stalled_turn(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path((node_id, turn_id)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    let principal = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "recover_turn_auth"))?;
+    let req: RecoverTurnBody = if body.is_empty() {
+        RecoverTurnBody {
+            expected_progress_seq: None,
+            note: None,
+            reset_subtask: true,
+        }
+    } else {
+        parse_json_body(&body, "recover_turn_body")?
+    };
+    let (result, dispatched_count) = state
+        .recover_stalled_turn(
+            &principal.id,
+            &node_id,
+            &turn_id,
+            req.expected_progress_seq,
+            req.note.as_deref(),
+            req.reset_subtask,
+            state.now_ts(),
+        )
+        .map_err(|code| DaemonError::new(code, "recover_turn_exec"))?;
+    Ok(Json(json!({
+        "result": result,
+        "dispatched_count": dispatched_count,
+    })))
+}
+
+async fn get_reliability_recovery_audit(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
+        .map_err(|code| DaemonError::new(code, "recovery_audit_auth"))?;
+    let entries = state.engine().list_recovery_audit();
+    Ok(Json(json!({ "entries": entries })))
+}
+
+async fn post_node_reconcile(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<khora_core::NodeReconcileReport>, DaemonError> {
+    let principal = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Node, TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "node_reconcile_auth"))?;
+    if principal.role == TokenRole::Node && principal.id != node_id {
+        return Err(DaemonError::new(
+            ErrCode::PermissionDenied,
+            "node_reconcile_self_only",
+        ));
+    }
+    let req: khora_core::NodeReconcileRequest = if body.is_empty() {
+        khora_core::NodeReconcileRequest::default()
+    } else {
+        parse_json_body(&body, "node_reconcile_body")?
+    };
+    let (report, dispatches) = state
+        .engine()
+        .reconcile_node_state(&node_id, req, state.now_ts())
+        .map_err(|code| DaemonError::new(code, "node_reconcile_exec"))?;
+    state.forward_handoffs(&dispatches);
+    Ok(Json(report))
+}
+
+#[derive(Debug, Deserialize)]
+struct EffectExecuteBody {
+    idempotency_key: String,
+    operation: String,
+    #[serde(default)]
+    node_id: Option<String>,
+    #[serde(default)]
+    turn_id: Option<String>,
+    #[serde(default)]
+    space_id: Option<String>,
+    #[serde(default)]
+    payload: Value,
+    #[serde(default)]
+    safety: khora_core::RetrySafety,
+    /// Optional outcome simulation mode for isolated testing: `"commit"` (default) | `"unknown_freeze"`.
+    #[serde(default)]
+    mode: Option<String>,
+    #[serde(default)]
+    external_ref: Option<String>,
+    #[serde(default)]
+    result: Option<Value>,
+    #[serde(default)]
+    freeze_reason: Option<String>,
+}
+
+async fn post_effect_execute(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    let principal = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Node, TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "effect_execute_auth"))?;
+    let req: EffectExecuteBody = parse_json_body(&body, "effect_execute_body")?;
+    let node_id = if principal.role == TokenRole::Admin {
+        req.node_id.unwrap_or_else(|| principal.id.clone())
+    } else {
+        principal.id.clone()
+    };
+    let now_ts = state.now_ts();
+    let reserve_req = khora_core::SideEffectReserveRequest {
+        idempotency_key: req.idempotency_key.clone(),
+        operation: req.operation,
+        node_id,
+        turn_id: req.turn_id,
+        space_id: req.space_id,
+        payload: req.payload,
+        safety: req.safety,
+    };
+    let outcome = state
+        .engine()
+        .reserve_side_effect(&reserve_req, now_ts)
+        .map_err(|code| DaemonError::new(code, "effect_reserve"))?;
+
+    match outcome {
+        khora_core::SideEffectReserveOutcome::ProceedExecute { .. } => {
+            if req.mode.as_deref() == Some("unknown_freeze") {
+                let reason = req
+                    .freeze_reason
+                    .as_deref()
+                    .unwrap_or("downstream_outcome_unknown");
+                let frozen = state
+                    .engine()
+                    .mark_side_effect_unknown(&req.idempotency_key, reason, now_ts)
+                    .map_err(|code| DaemonError::new(code, "effect_unknown_freeze"))?;
+                Ok(Json(json!({
+                    "executed": false,
+                    "disposition": "frozen_pending_human_verification",
+                    "record": frozen,
+                })))
+            } else {
+                let committed = state
+                    .engine()
+                    .commit_side_effect(
+                        &req.idempotency_key,
+                        req.external_ref,
+                        req.result.unwrap_or_else(|| json!({ "ok": true })),
+                        now_ts,
+                    )
+                    .map_err(|code| DaemonError::new(code, "effect_commit"))?;
+                Ok(Json(json!({
+                    "executed": true,
+                    "disposition": "committed",
+                    "record": committed,
+                })))
+            }
+        }
+        khora_core::SideEffectReserveOutcome::ReplayedCommitted { record } => Ok(Json(json!({
+            "executed": false,
+            "disposition": "replayed_committed",
+            "record": record,
+        }))),
+        khora_core::SideEffectReserveOutcome::FrozenPendingHumanVerification { record } => {
+            Ok(Json(json!({
+                "executed": false,
+                "disposition": "frozen_pending_human_verification",
+                "record": record,
+            })))
+        }
+        khora_core::SideEffectReserveOutcome::InFlightConflict { record } => Ok(Json(json!({
+            "executed": false,
+            "disposition": "in_flight_conflict",
+            "record": record,
+        }))),
+    }
+}
+
+async fn get_effect_record(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(idempotency_key): Path<String>,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client, TokenRole::Node])
+        .map_err(|code| DaemonError::new(code, "effect_get_auth"))?;
+    let record = state
+        .engine()
+        .get_side_effect(&idempotency_key)
+        .ok_or_else(|| DaemonError::new(ErrCode::ExtDocNotFound, "effect_not_found"))?;
+    Ok(Json(json!({ "record": record })))
+}
+
+#[derive(Debug, Deserialize)]
+struct EffectResolveBody {
+    resolution: khora_core::SideEffectHumanResolution,
+    #[serde(default)]
+    external_ref: Option<String>,
+    #[serde(default)]
+    result: Option<Value>,
+}
+
+async fn post_effect_resolve(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(idempotency_key): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    let principal = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "effect_resolve_auth"))?;
+    let req: EffectResolveBody = parse_json_body(&body, "effect_resolve_body")?;
+    let record = state
+        .engine()
+        .resolve_frozen_side_effect(
+            &idempotency_key,
+            &principal.id,
+            req.resolution,
+            req.external_ref,
+            req.result,
+            state.now_ts(),
+        )
+        .map_err(|code| DaemonError::new(code, "effect_resolve_exec"))?;
+    Ok(Json(json!({ "ok": true, "record": record })))
+}
+
+async fn get_node_security_boundary(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+) -> Result<Json<khora_core::SecurityBoundaryPolicy>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "security_boundary_get_auth"))?;
+    Ok(Json(state.engine().get_security_boundary(&node_id)))
+}
+
+async fn put_node_security_boundary(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<khora_core::SecurityBoundaryPolicy>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "security_boundary_put_auth"))?;
+    let policy: khora_core::SecurityBoundaryPolicy =
+        parse_json_body(&body, "security_boundary_put_body")?;
+    let saved = state
+        .engine()
+        .set_security_boundary(&node_id, policy, state.now_ts())
+        .map_err(|code| DaemonError::new(code, "security_boundary_put_save"))?;
+    Ok(Json(saved))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SecurityAuditQuery {
+    #[serde(default)]
+    actor_id: Option<String>,
+    #[serde(default)]
+    decision: Option<String>,
+    #[serde(default)]
+    limit: Option<usize>,
+}
+
+async fn get_security_audit(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Query(query): Query<SecurityAuditQuery>,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "security_audit_auth"))?;
+    let entries = state.engine().list_security_audit(
+        query.actor_id.as_deref(),
+        query.decision.as_deref(),
+        query.limit.unwrap_or(100),
+    );
+    Ok(Json(json!({ "entries": entries })))
 }

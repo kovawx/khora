@@ -362,10 +362,30 @@ pub async fn handle_mcp_post(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let principal = state
+    let principal = match state
         .tokens()
         .authorize(&headers, &[TokenRole::Node, TokenRole::Admin])
-        .map_err(ApiError)?;
+    {
+        Ok(p) => p,
+        Err(code) => {
+            state.engine().record_security_audit(
+                "anonymous_or_invalid",
+                "unknown",
+                "endpoint:/v1/mcp",
+                "token_auth",
+                if code == ErrCode::AuthInvalid {
+                    "auth_invalid_or_expired"
+                } else {
+                    "deny"
+                },
+                "blocked_not_executed",
+                &format!("mcp_auth_rejected(err_code={})", code as u16),
+                json!({ "endpoint": "/v1/mcp" }),
+                state.now_ts(),
+            );
+            return Err(ApiError(code));
+        }
+    };
 
     let req: JsonRpcRequest = match serde_json::from_slice(&body) {
         Ok(parsed) => parsed,
@@ -450,6 +470,35 @@ pub async fn handle_mcp_post(
                         detail = err.detail.as_deref().unwrap_or(""),
                         "mcp_tool_call_failed"
                     );
+                    if matches!(
+                        err.err_code,
+                        ErrCode::PermissionDenied
+                            | ErrCode::SpaceNotFoundOrNotMember
+                            | ErrCode::MemScopeForbidden
+                    ) {
+                        state.engine().record_security_audit(
+                            &principal.id,
+                            if principal.role == TokenRole::Admin {
+                                "admin"
+                            } else {
+                                "node"
+                            },
+                            &format!("mcp:{}", call.name),
+                            "mcp_tool_call",
+                            if matches!(
+                                err.err_code,
+                                ErrCode::SpaceNotFoundOrNotMember | ErrCode::MemScopeForbidden
+                            ) {
+                                "cross_space_deny"
+                            } else {
+                                "deny"
+                            },
+                            "blocked_not_executed",
+                            err.detail.as_deref().unwrap_or("mcp_permission_denied"),
+                            json!({ "tool": call.name, "err_code": err.err_code as u16 }),
+                            state.now_ts(),
+                        );
+                    }
                     build_tool_error(err.err_code, err.detail.as_deref())
                 }
             };

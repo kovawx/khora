@@ -35,7 +35,9 @@ pub const DEFAULT_NODE_OUTBOUND_CAPACITY: usize = 256;
 #[derive(Debug, Clone)]
 struct LiveNodeConn {
     conn_id: u64,
+    session_epoch: u64,
     tx: mpsc::Sender<Envelope>,
+    shutdown_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
 /// Shared application state for `khorad` HTTP and WebSocket handlers.
@@ -258,13 +260,68 @@ impl HubState {
         conn_id: u64,
         tx: mpsc::Sender<Envelope>,
     ) -> Result<(), ErrCode> {
-        let mut map = self.node_conns.write().map_err(|_| {
-            tracing::error!(node_id, conn_id, "node_conns_rwlock_poisoned");
-            ErrCode::InternalError
-        })?;
-        map.insert(node_id.to_string(), LiveNodeConn { conn_id, tx });
-        tracing::info!(node_id, conn_id, "node_conn_bound");
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let epoch = self.engine.next_node_session_epoch(node_id).unwrap_or(1);
+        let _ = self.bind_node_conn_with_fencing(node_id, conn_id, epoch, tx, shutdown_tx)?;
         Ok(())
+    }
+
+    /// Registers a bounded live node WS outbound sender with single-active-executor fencing:
+    /// if `node_id` already has a live connection, immediately triggers its `shutdown_tx` so
+    /// only ONE executor connection can ever be active for a given `node_id`.
+    /// Returns `true` if a superseded connection was evicted.
+    pub fn bind_node_conn_with_fencing(
+        &self,
+        node_id: &str,
+        conn_id: u64,
+        session_epoch: u64,
+        tx: mpsc::Sender<Envelope>,
+        shutdown_tx: oneshot::Sender<()>,
+    ) -> Result<bool, ErrCode> {
+        let prev = {
+            let mut map = self.node_conns.write().map_err(|_| {
+                tracing::error!(node_id, conn_id, "node_conns_rwlock_poisoned");
+                ErrCode::InternalError
+            })?;
+            map.insert(
+                node_id.to_string(),
+                LiveNodeConn {
+                    conn_id,
+                    session_epoch,
+                    tx,
+                    shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
+                },
+            )
+        };
+        let mut evicted = false;
+        if let Some(old) = prev
+            && old.conn_id != conn_id
+        {
+            evicted = true;
+            if let Ok(mut slot) = old.shutdown_tx.lock()
+                && let Some(tx_close) = slot.take()
+            {
+                let _ = tx_close.send(());
+            }
+            tracing::warn!(
+                node_id,
+                old_conn_id = old.conn_id,
+                old_epoch = old.session_epoch,
+                new_conn_id = conn_id,
+                new_epoch = session_epoch,
+                "node_conn_fenced_superseded_connection"
+            );
+        }
+        tracing::info!(node_id, conn_id, session_epoch, evicted, "node_conn_bound");
+        Ok(evicted)
+    }
+
+    /// Returns `true` iff `(node_id, conn_id)` is still the sole active live connection for `node_id`.
+    #[must_use]
+    pub fn is_active_node_conn(&self, node_id: &str, conn_id: u64) -> bool {
+        self.node_conns
+            .read()
+            .is_ok_and(|map| map.get(node_id).is_some_and(|c| c.conn_id == conn_id))
     }
 
     /// Returns a snapshot of all currently connected live node IDs.
@@ -1281,6 +1338,93 @@ impl HubState {
         let dispatched = dispatches.len();
         self.forward_handoffs(&dispatches);
         Ok((cancelled_ids, dispatched))
+    }
+
+    /// P0-1 targeted single-turn recovery: recovers ONLY `turn_id` when evidence is sufficient
+    /// and no fresh progress arrived, sends targeted `op=107` (`action="recover_turn"`) to the
+    /// live node if connected, and forwards any newly unlocked dispatches.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_stalled_turn(
+        &self,
+        actor_id: &str,
+        node_id: &str,
+        turn_id: &str,
+        expected_progress_seq: Option<u64>,
+        note: Option<&str>,
+        reset_subtask: bool,
+        now_ts: i64,
+    ) -> Result<(khora_core::TurnRecoveryResult, usize), ErrCode> {
+        let (result, dispatches) = self.engine.recover_stalled_turn(
+            actor_id,
+            node_id,
+            turn_id,
+            expected_progress_seq,
+            note,
+            reset_subtask,
+            now_ts,
+        )?;
+        if result.recovered {
+            let ctrl = NodeControlPayload {
+                node_id: node_id.to_string(),
+                command_id: format!("recover:{turn_id}"),
+                action: "recover_turn".to_string(),
+                target_version: None,
+                download_path: None,
+                sha256: None,
+                source_commit: Some(turn_id.to_string()),
+                allow_source_build: false,
+                force: false,
+                adapter_policy: None,
+            };
+            let _ = self.send_node_control(&ctrl);
+        } else if result.escalated_to_human {
+            self.emit_webhook_event(
+                "agent_notify_human",
+                format!("Turn {turn_id} on {node_id} escalated to human verification"),
+                result.audit.note.clone(),
+                json!({
+                    "kind": "turn_recovery_escalated",
+                    "node_id": node_id,
+                    "turn_id": turn_id,
+                    "outcome": result.outcome,
+                    "command_exit_code": result.command_exit_code,
+                    "decision_basis": result.audit.decision_basis,
+                }),
+            );
+        }
+        let dispatched = dispatches.len();
+        self.forward_handoffs(&dispatches);
+        Ok((result, dispatched))
+    }
+
+    /// P0-1 evidence-aware execution stall sweep: emits at most one alert per stuck turn,
+    /// zero alerts on silent long builds / approval waits / sleep-wake grace.
+    pub fn sweep_execution_stalls(&self, now_ts: i64) -> Result<usize, ErrCode> {
+        let alerts = self.engine.sweep_execution_stalls(now_ts)?;
+        let count = alerts.len();
+        for alert in alerts {
+            self.emit_webhook_event(
+                "agent_notify_human",
+                format!(
+                    "Execution alert: {} turn {} ({:?})",
+                    alert.node_id, alert.turn_id, alert.activity
+                ),
+                alert.decision_basis.explanation.clone(),
+                json!({
+                    "kind": "execution_stall_alert",
+                    "node_id": alert.node_id,
+                    "turn_id": alert.turn_id,
+                    "space_id": alert.space_id,
+                    "activity": alert.activity,
+                    "silent_sec": alert.silent_sec,
+                    "command_exit_code": alert.command_exit_code,
+                    "sufficient_evidence_for_recovery": alert.sufficient_evidence_for_recovery,
+                    "escalated_to_human": alert.escalated_to_human,
+                    "decision_basis": alert.decision_basis,
+                }),
+            );
+        }
+        Ok(count)
     }
 
     /// Runs the built-in 0-Token turn-stall watchdog and dispatches outbound webhooks when any

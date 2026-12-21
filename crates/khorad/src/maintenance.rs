@@ -461,15 +461,15 @@ pub fn spawn_maintenance_loop(state: Arc<HubState>, cfg: MaintenanceConfig) -> J
                 }
             }
             if cfg.turn_stall_alert_sec > 0 {
-                match state.sweep_stalled_turns(cfg.turn_stall_alert_sec, now_ts) {
+                match state.sweep_execution_stalls(now_ts) {
                     Ok(alerted) if alerted > 0 => {
-                        tracing::warn!(alerted, "maintenance_turn_stall_alerts_emitted");
+                        tracing::warn!(alerted, "maintenance_execution_stall_alerts_emitted");
                     }
                     Ok(_) => {}
                     Err(err) => {
                         tracing::warn!(
                             err_code = err as u16,
-                            "maintenance_turn_stall_sweep_failed"
+                            "maintenance_execution_stall_sweep_failed"
                         );
                     }
                 }

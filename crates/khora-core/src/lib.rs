@@ -2,15 +2,36 @@
 //! node registry, space manager, and real-time event bus.
 
 pub mod event_bus;
+pub mod execution;
 pub mod flow_router;
 pub mod hub;
 pub mod node_registry;
+pub mod reliability;
+pub mod security_boundary;
 pub mod space_manager;
 pub mod supervisor;
 pub mod tools;
 
 pub use event_bus::{DEFAULT_EVENT_BUS_CAPACITY, EventBus, HubEvent};
+pub use execution::{
+    ExecutionActivityKind, ExecutionDecisionBasis, ExecutionStallAlert, ExecutionTelemetry,
+    ExecutionTracker, NodeExecutionView, RECOVERY_AUDIT_EXT_KEY, RELIABILITY_EXT_NS,
+    RecoveryActionOutcome, StallPolicyConfig, TurnExecutionView, TurnOutcome, TurnOutcomeRecord,
+    TurnRecoveryAuditRecord, TurnRecoveryResult, classify_command_label,
+};
 pub use flow_router::FlowRouter;
+pub use reliability::{
+    DISPATCH_KEYS_EXT_KEY, IN_FLIGHT_TURNS_EXT_KEY, NodeReconcileReport, NodeReconcileRequest,
+    PersistedInFlightTurn, ReliabilityLedger, RetrySafety, SIDE_EFFECTS_EXT_NS,
+    SIDE_EFFECTS_LEDGER_KEY, SideEffectHumanResolution, SideEffectRecord,
+    SideEffectReserveOutcome, SideEffectReserveRequest, SideEffectStatus, TURN_RECEIPTS_EXT_KEY,
+    TurnReceipt,
+};
+pub use security_boundary::{
+    ModelBoundaryVerdict, SECURITY_AUDIT_EXT_KEY, SECURITY_AUDIT_EXT_NS,
+    SECURITY_BOUNDARY_EXT_NS, SecurityAuditEntry, SecurityBoundaryManager, SecurityBoundaryPolicy,
+    check_explicit_deny, redact_inline_secrets, sanitize_audit_value,
+};
 pub use hub::{
     ApprovalResolutionOutcome, DEFAULT_HEARTBEAT_INTERVAL_SEC, DEFAULT_HISTORY_TOKEN_BUDGET,
     DEFAULT_MAX_HISTORY_TURNS, DEFAULT_RECALL_TOKEN_BUDGET, DISTILLED_KNOWLEDGE_TAG,

@@ -5,14 +5,14 @@ use std::sync::Arc;
 
 use axum::extract::ws::{Message, Utf8Bytes, WebSocket};
 use futures_util::{SinkExt, StreamExt};
-use khora_core::ToolExecOutcome;
+use khora_core::{ExecutionTelemetry, NodeReconcileRequest, ToolExecOutcome};
 use khora_proto::{
     AckPayload, ApprovalDecisionPayload, ClientInputPayload, Envelope, ErrCode, HeartbeatPayload,
     LifecycleState, MemSearchReqPayload, MemTierUpdateReqPayload, MemWriteReqPayload, OpCode,
     PROTOCOL_VERSION, ReasonCode, RegisterPayload, StateChangePayload, ToolExecReqPayload,
     ToolMountReqPayload, TurnChunkPayload, TurnDonePayload,
 };
-use tokio::sync::{broadcast, mpsc};
+use tokio::sync::{broadcast, mpsc, oneshot};
 use tracing::Instrument;
 
 use crate::auth::Principal;
@@ -35,12 +35,23 @@ pub async fn handle_node_socket(socket: WebSocket, state: Arc<HubState>, princip
     async move {
         let (mut ws_tx, mut ws_rx) = socket.split();
         let (out_tx, mut out_rx) = mpsc::channel::<Envelope>(state.outbound_capacity());
+        let (shutdown_tx, mut shutdown_rx) = oneshot::channel::<()>();
+        let mut shutdown_tx_slot = Some(shutdown_tx);
         let mut bound_node_id: Option<String> = None;
 
         tracing::info!("ws_node_connected");
 
         loop {
             tokio::select! {
+                _ = &mut shutdown_rx => {
+                    tracing::warn!(
+                        node_id = bound_node_id.as_deref().unwrap_or(""),
+                        conn_id,
+                        "ws_node_fenced_closing_superseded_connection"
+                    );
+                    let _ = ws_tx.send(Message::Close(None)).await;
+                    break;
+                }
                 maybe_out = out_rx.recv() => {
                     let Some(env) = maybe_out else {
                         break;
@@ -85,6 +96,7 @@ pub async fn handle_node_socket(socket: WebSocket, state: Arc<HubState>, princip
                                     &state,
                                     &principal,
                                     &out_tx,
+                                    &mut shutdown_tx_slot,
                                     conn_id,
                                     &mut bound_node_id,
                                     text.as_str(),
@@ -153,6 +165,7 @@ fn process_node_frame(
     state: &Arc<HubState>,
     principal: &Principal,
     out_tx: &mpsc::Sender<Envelope>,
+    shutdown_tx_slot: &mut Option<oneshot::Sender<()>>,
     conn_id: u64,
     bound_node_id: &mut Option<String>,
     raw: &str,
@@ -177,6 +190,11 @@ fn process_node_frame(
     let now_ts = state.now_ts();
     let result = match env.op {
         OpCode::NodeRegister => {
+            let in_flight_turn_ids: Vec<String> = env
+                .p
+                .get("in_flight_turn_ids")
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
+                .unwrap_or_default();
             let req: RegisterPayload = match serde_json::from_value(env.p) {
                 Ok(v) => v,
                 Err(err) => {
@@ -189,10 +207,37 @@ fn process_node_frame(
             let node_id = req.node_id.clone();
             match state.engine().handle_node_register(req, now_ts) {
                 Ok(welcome) => {
-                    if let Err(err) = state.bind_node_conn(&node_id, conn_id, out_tx.clone()) {
+                    let epoch = state
+                        .engine()
+                        .next_node_session_epoch(&node_id)
+                        .unwrap_or(1);
+                    let shutdown_tx = shutdown_tx_slot
+                        .take()
+                        .unwrap_or_else(|| oneshot::channel().0);
+                    if let Err(err) = state.bind_node_conn_with_fencing(
+                        &node_id,
+                        conn_id,
+                        epoch,
+                        out_tx.clone(),
+                        shutdown_tx,
+                    ) {
                         Err(err)
                     } else {
                         *bound_node_id = Some(node_id.clone());
+                        let mut stale_turn_ids = Vec::new();
+                        if !in_flight_turn_ids.is_empty()
+                            && let Ok((report, dispatches)) = state.engine().reconcile_node_state(
+                                &node_id,
+                                NodeReconcileRequest {
+                                    in_flight_turn_ids,
+                                    completed_turns: Vec::new(),
+                                },
+                                now_ts,
+                            )
+                        {
+                            stale_turn_ids = report.stale_turn_ids;
+                            state.forward_handoffs(&dispatches);
+                        }
                         state.notify_peers_of_world_event(
                             &node_id,
                             khora_proto::StimulusKind::PeerEnteredRoom,
@@ -203,7 +248,20 @@ fn process_node_frame(
                             }),
                             300,
                         );
-                        state.build_envelope(OpCode::NodeWelcome, Some(env.seq), &welcome)
+                        let mut welcome_val =
+                            serde_json::to_value(&welcome).map_err(|_| ErrCode::InternalError);
+                        if let Ok(serde_json::Value::Object(ref mut obj)) = welcome_val {
+                            obj.insert("session_epoch".to_string(), serde_json::json!(epoch));
+                            if !stale_turn_ids.is_empty() {
+                                obj.insert(
+                                    "stale_turn_ids".to_string(),
+                                    serde_json::json!(stale_turn_ids),
+                                );
+                            }
+                        }
+                        welcome_val.and_then(|val| {
+                            state.build_envelope(OpCode::NodeWelcome, Some(env.seq), &val)
+                        })
                     }
                 }
                 Err(err) => Err(err),
@@ -213,6 +271,13 @@ fn process_node_frame(
             let Some(active_id) = bound_node_id.as_deref() else {
                 return Some(state.build_error_envelope(Some(env.seq), ErrCode::PermissionDenied));
             };
+            if !state.is_active_node_conn(active_id, conn_id) {
+                return Some(state.build_error_envelope(Some(env.seq), ErrCode::PermissionDenied));
+            }
+            let execution_tel: Option<ExecutionTelemetry> = env
+                .p
+                .get("execution")
+                .and_then(|v| serde_json::from_value::<ExecutionTelemetry>(v.clone()).ok());
             let hb: HeartbeatPayload = match serde_json::from_value(env.p) {
                 Ok(v) => v,
                 Err(err) => {
@@ -225,7 +290,11 @@ fn process_node_frame(
             if hb.node_id != active_id {
                 return Some(state.build_error_envelope(Some(env.seq), ErrCode::PermissionDenied));
             }
-            match state.engine().handle_node_heartbeat(hb, now_ts) {
+            match state.engine().handle_node_heartbeat_with_telemetry(
+                hb,
+                execution_tel.as_ref(),
+                now_ts,
+            ) {
                 Ok(outcome) => {
                     state.forward_handoffs(&outcome.handoff_dispatches);
                     state.build_envelope(
@@ -246,6 +315,9 @@ fn process_node_frame(
             let Some(active_id) = bound_node_id.as_deref() else {
                 return Some(state.build_error_envelope(Some(env.seq), ErrCode::PermissionDenied));
             };
+            if !state.is_active_node_conn(active_id, conn_id) {
+                return Some(state.build_error_envelope(Some(env.seq), ErrCode::PermissionDenied));
+            }
             let change: StateChangePayload = match serde_json::from_value(env.p) {
                 Ok(v) => v,
                 Err(err) => {
@@ -283,6 +355,9 @@ fn process_node_frame(
             let Some(active_id) = bound_node_id.as_deref() else {
                 return Some(state.build_error_envelope(Some(env.seq), ErrCode::PermissionDenied));
             };
+            if !state.is_active_node_conn(active_id, conn_id) {
+                return Some(state.build_error_envelope(Some(env.seq), ErrCode::PermissionDenied));
+            }
             let chunk: TurnChunkPayload = match serde_json::from_value(env.p) {
                 Ok(v) => v,
                 Err(err) => {
@@ -311,6 +386,9 @@ fn process_node_frame(
             let Some(active_id) = bound_node_id.as_deref() else {
                 return Some(state.build_error_envelope(Some(env.seq), ErrCode::PermissionDenied));
             };
+            if !state.is_active_node_conn(active_id, conn_id) {
+                return Some(state.build_error_envelope(Some(env.seq), ErrCode::PermissionDenied));
+            }
             let done: TurnDonePayload = match serde_json::from_value(env.p) {
                 Ok(v) => v,
                 Err(err) => {
@@ -364,6 +442,9 @@ fn process_node_frame(
             let Some(active_id) = bound_node_id.as_deref() else {
                 return Some(state.build_error_envelope(Some(env.seq), ErrCode::PermissionDenied));
             };
+            if !state.is_active_node_conn(active_id, conn_id) {
+                return Some(state.build_error_envelope(Some(env.seq), ErrCode::PermissionDenied));
+            }
             let req: ToolExecReqPayload = match serde_json::from_value(env.p) {
                 Ok(v) => v,
                 Err(err) => {

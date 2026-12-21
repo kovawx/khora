@@ -870,6 +870,71 @@ impl NodeRegistry {
         Ok((cancelled, broadcast))
     }
 
+    /// Targeted single-turn recovery: removes ONLY `turn_id` from `node_id`'s `active_turns`
+    /// without disturbing other active turns. Transitions `Busy -> Idle` only when no other
+    /// active turns remain on the node.
+    pub fn force_cancel_single_turn(
+        &self,
+        node_id: &str,
+        turn_id: &str,
+        now_ts: i64,
+    ) -> Result<(PendingTurn, Option<StateChangePayload>), ErrCode> {
+        let mut state = self.write_state()?;
+        let record = state.nodes.get_mut(node_id).ok_or(ErrCode::NodeNotFound)?;
+        if record.meta.lifecycle_state == LifecycleState::Offboarded {
+            return Err(ErrCode::NodeNotFound);
+        }
+        let pos = record
+            .active_turns
+            .iter()
+            .position(|t| t.turn_id == turn_id)
+            .ok_or(ErrCode::InvalidPayload)?;
+        let cancelled = record.active_turns.remove(pos);
+        let prev_state = record.meta.lifecycle_state;
+        let broadcast = if record.active_turns.is_empty() && prev_state == LifecycleState::Busy {
+            record.meta.lifecycle_state = LifecycleState::Idle;
+            record.meta.reason_code = ReasonCode::Normal;
+            record.schedulable = true;
+            record.last_activity_ts = now_ts;
+            Some(StateChangePayload {
+                node_id: node_id.to_string(),
+                space_id: Some(cancelled.space_id.clone()),
+                prev_state,
+                next_state: LifecycleState::Idle,
+                reason_code: ReasonCode::Normal,
+                turn_id: Some(cancelled.turn_id.clone()),
+            })
+        } else {
+            None
+        };
+        Ok((cancelled, broadcast))
+    }
+
+    /// Restores a previously persisted in-flight turn onto `node_id` (used after Hub restart
+    /// reconciliation when a reconnecting node reports it is still executing `turn_id`).
+    pub fn restore_in_flight_turn(
+        &self,
+        node_id: &str,
+        turn: PendingTurn,
+        now_ts: i64,
+    ) -> Result<bool, ErrCode> {
+        let mut state = self.write_state()?;
+        let record = state.nodes.get_mut(node_id).ok_or(ErrCode::NodeNotFound)?;
+        if record.meta.lifecycle_state == LifecycleState::Offboarded {
+            return Err(ErrCode::NodeNotFound);
+        }
+        if record.active_turns.iter().any(|t| t.turn_id == turn.turn_id) {
+            return Ok(false);
+        }
+        record.active_turns.push(turn);
+        if record.meta.lifecycle_state == LifecycleState::Idle {
+            record.meta.lifecycle_state = LifecycleState::Busy;
+            record.meta.reason_code = ReasonCode::Normal;
+        }
+        record.last_activity_ts = record.last_activity_ts.max(now_ts);
+        Ok(true)
+    }
+
     /// Checks whether a specific node is currently eligible to receive dispatched turns.
     pub fn ensure_schedulable(&self, node_id: &str) -> Result<NodeMeta, ErrCode> {
         let state = self.read_state()?;
