@@ -56,8 +56,6 @@ git push origin v0.1.0
    - 自动将 Tag 版本号（去除前缀 `v`）通过 `KHORA_ADAPTER_VERSION_OVERRIDE` 注入 `khora-adapter`。
    - 在每个平台 Runner 上直接执行 `khora-adapter --self-check` 验证协议版本与产物完整性。
 3. **自动归档至 GitHub Release**：
-   - 独立 `khora-adapter-<target>[.exe]`（可直接用于 Hub `/v1/releases/adapter` 分发）
+   - 独立 `khora-adapter-<target>[.exe]`
    - 完整平台套件包 `khora-<version>-<target>.tar.gz` / `.zip`（含 `khorad`、`khora-adapter`、`khora-cli`、`khora-node`）
    - `SHA256SUMS.txt` 与 `adapter-manifest.json`
-4. **可选自动推送至自建 Hub**：
-   - 若在仓库 Secrets 中配置了 `KHORA_HUB_URL` 与 `KHORA_ADMIN_TOKEN`，CI 会在发版完成后自动将三端 `khora-adapter` 上传到 Hub（`auto_dispatch=true`），触发全网空闲自动升级。

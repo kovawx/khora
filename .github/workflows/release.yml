@@ -142,7 +142,7 @@ jobs:
           path: release-out/*
 
   publish-release:
-    name: Publish GitHub Release & Optional Hub Push
+    name: Publish GitHub Release
     needs: [resolve-meta, build-binaries]
     runs-on: ubuntu-latest
     steps:
@@ -204,30 +204,3 @@ jobs:
           prerelease: ${{ needs.resolve-meta.outputs.prerelease == 'true' }}
           generate_release_notes: true
           files: publish/*
-
-      - name: Optional Auto-Upload Adapter Releases to Private Hub
-        shell: bash
-        env:
-          HUB_URL: ${{ secrets.KHORA_HUB_URL }}
-          ADMIN_TOKEN: ${{ secrets.KHORA_ADMIN_TOKEN }}
-          REL_VERSION: ${{ needs.resolve-meta.outputs.version }}
-          REL_SHA: ${{ needs.resolve-meta.outputs.short_sha }}
-          REL_TAG: ${{ needs.resolve-meta.outputs.tag }}
-        run: |
-          set -euo pipefail
-          if [ -z "${HUB_URL}" ] || [ -z "${ADMIN_TOKEN}" ]; then
-            echo "Skipping Hub auto-upload (KHORA_HUB_URL or KHORA_ADMIN_TOKEN secret not set)."
-            exit 0
-          fi
-          BASE="${HUB_URL%/}"
-          for meta in downloaded-artifacts/meta-*.json; do
-            TARGET="$(python3 -c "import json; print(json.load(open('${meta}'))['target_triple'])")"
-            FILE="$(python3 -c "import json; print(json.load(open('${meta}'))['filename'])")"
-            echo "Uploading ${FILE} (${TARGET}) -> ${BASE}/v1/releases/adapter"
-            curl -fsS -X POST \
-              -H "Authorization: Bearer ${ADMIN_TOKEN}" \
-              -H "Content-Type: application/octet-stream" \
-              --data-binary "@publish/${FILE}" \
-              "${BASE}/v1/releases/adapter?version=${REL_VERSION}&target=${TARGET}&filename=${FILE}&source_commit=${REL_SHA}&notes=github_release_${REL_TAG}&auto_dispatch=true"
-            echo ""
-          done

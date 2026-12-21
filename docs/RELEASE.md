@@ -56,8 +56,6 @@ Pushing any `v*` tag triggers [`.github/workflows/release.yml`](../.github/workf
    - Injects `KHORA_ADAPTER_VERSION_OVERRIDE` (tag without leading `v`) into `khora-adapter`.
    - Executes `khora-adapter --self-check` on every platform to verify protocol and version integrity before publishing.
 3. **Published GitHub Release Assets**:
-   - Standalone `khora-adapter-<target>[.exe]` binaries (ready for Hub `/v1/releases/adapter`)
+   - Standalone `khora-adapter-<target>[.exe]` binaries
    - Full platform archives `khora-<version>-<target>.tar.gz` / `.zip` (`khorad`, `khora-adapter`, `khora-cli`, `khora-node`)
    - `SHA256SUMS.txt` and `adapter-manifest.json`
-4. **Optional Auto-Push to Self-Hosted Hub**:
-   - If repository secrets `KHORA_HUB_URL` and `KHORA_ADMIN_TOKEN` are configured, CI automatically uploads all compiled `khora-adapter` binaries to `POST /v1/releases/adapter?auto_dispatch=true`, triggering idle-safe self-upgrades across all connected fleet nodes.
