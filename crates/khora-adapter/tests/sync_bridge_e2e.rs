@@ -128,6 +128,9 @@ async fn persona_sync_modes_and_bidirectional_conflict_safety_e2e() -> TestResul
     // 1. AgentLocal: local SOUL.md pushes authoritatively to Hub; repeat sync is NoChange
     fs::write(&soul_path, "local_claude_soul_v1\n")?;
     let local_bridge = LocalWorkspaceBridge::new(LocalSyncConfig {
+        source_host: "isolated".into(),
+        extra_memory_paths: Vec::new(),
+        sync_interval_sec: 0,
         hub_http_url: http_url.clone(),
         state_dir: state_dir.clone(),
         persona_file: Some(soul_path.clone()),
@@ -163,6 +166,9 @@ async fn persona_sync_modes_and_bidirectional_conflict_safety_e2e() -> TestResul
         },
     )?;
     let hub_bridge = LocalWorkspaceBridge::new(LocalSyncConfig {
+        source_host: "isolated".into(),
+        extra_memory_paths: Vec::new(),
+        sync_interval_sec: 0,
         hub_http_url: http_url.clone(),
         state_dir: state_dir.clone(),
         persona_file: Some(soul_path.clone()),
@@ -194,6 +200,9 @@ async fn persona_sync_modes_and_bidirectional_conflict_safety_e2e() -> TestResul
     fs::write(&soul_path, "local_concurrent_edit_v4\n")?;
 
     let bi_bridge = LocalWorkspaceBridge::new(LocalSyncConfig {
+        source_host: "isolated".into(),
+        extra_memory_paths: Vec::new(),
+        sync_interval_sec: 0,
         hub_http_url: http_url,
         state_dir,
         persona_file: Some(soul_path.clone()),
@@ -241,6 +250,9 @@ async fn private_memory_bidirectional_sync_shared_projection_and_isolation_e2e()
     )?;
 
     let bridge = LocalWorkspaceBridge::new(LocalSyncConfig {
+        source_host: "isolated".into(),
+        extra_memory_paths: Vec::new(),
+        sync_interval_sec: 0,
         hub_http_url: http_url,
         state_dir,
         persona_file: None,

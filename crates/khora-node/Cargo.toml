@@ -13,6 +13,7 @@ workspace = true
 clap.workspace = true
 futures-util.workspace = true
 khora-discovery.workspace = true
+khora-client.workspace = true
 khora-proto.workspace = true
 reqwest.workspace = true
 serde.workspace = true

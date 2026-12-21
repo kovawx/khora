@@ -9,6 +9,7 @@ use khora_proto::{NodeKind, PROTOCOL_VERSION};
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    khora_client::recovery::enable_daemon_state();
     for arg in std::env::args().skip(1) {
         if arg == "--self-check" {
             println!("{}", upgrade::self_check_json());

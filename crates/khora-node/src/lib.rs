@@ -28,7 +28,7 @@ use khora_proto::{
     PROTOCOL_VERSION, PhaseCode, ReasonCode, RegisterPayload, RuntimeControl, SecurityPolicy,
     SecurityTier, StateChangePayload, ToolExecReqPayload, ToolExecResPayload, ToolMountReqPayload,
     ToolMountResPayload, ToolStub, TurnChunkPayload, TurnDispatchPayload, TurnDonePayload,
-    UsageStats, WelcomePayload,
+    UsageStats,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -746,6 +746,11 @@ where
     let mut current_delay_ms = initial_delay_ms;
     let mut consecutive_retries: u32 = 0;
 
+    let mut work = Work {
+        ledger: khora_client::recovery::Ledger::open(&config.node_id)
+            .map_err(|_| NodeError::Config("node_recovery_lock"))?,
+        ..Work::default()
+    };
     let mut cached_meta = CachedNodeMeta::default();
     let mut spent_tokens: u64 = 0;
 
@@ -759,6 +764,7 @@ where
             Arc::clone(&tool_executor),
             &mut cached_meta,
             &mut spent_tokens,
+            &mut work,
             &mut handshake_succeeded,
             shutdown.as_mut(),
         )
@@ -844,12 +850,22 @@ where
     }
 }
 
+#[derive(Default)]
+struct Work {
+    ledger: khora_client::recovery::Ledger,
+    active_turn: Option<ActiveTurn>,
+    active_done_rx: Option<oneshot::Receiver<Result<TurnExecutionResult, ProviderError>>>,
+    pending_dispatches: VecDeque<TurnDispatchPayload>,
+}
+
+#[allow(clippy::too_many_arguments)]
 async fn run_node_session<P, T, S>(
     config: &NodeConfig,
     provider: Arc<P>,
     tool_executor: Arc<T>,
     cached_meta: &mut CachedNodeMeta,
     spent_tokens: &mut u64,
+    work: &mut Work,
     handshake_succeeded: &mut bool,
     mut shutdown: Pin<&mut S>,
 ) -> Result<NodeSessionEnd, NodeError>
@@ -858,6 +874,12 @@ where
     T: LocalToolExecutor + 'static,
     S: Future<Output = ()> + Send,
 {
+    let Work {
+        ledger,
+        active_turn,
+        active_done_rx,
+        pending_dispatches,
+    } = work;
     let mut req = config
         .hub_ws_url
         .as_str()
@@ -867,10 +889,10 @@ where
         .map_err(|_| NodeError::Config("KHORA_TOKEN"))?;
     req.headers_mut().insert("authorization", auth_header);
 
-    let (ws_stream, _) = tokio::select! {
+    let (ws_stream, _relay) = tokio::select! {
         biased;
         _ = shutdown.as_mut() => return Ok(NodeSessionEnd::Shutdown),
-        res = tokio_tungstenite::connect_async(req) => res.map_err(map_ws_connect_error)?,
+        res = khora_client::recovery::connect(req) => res.map_err(map_ws_connect_error)?,
     };
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
@@ -884,14 +906,21 @@ where
         &mut seq,
         OpCode::NodeRegister,
         None,
-        &RegisterPayload {
-            node_id: config.node_id.clone(),
-            node_kind: NodeKind::ApiShell,
-            cached_meta_version: cached_meta.meta_version,
-            local_tools: config.local_tools.clone(),
-            quota_ratio: initial_quota_ratio,
-            load_ratio: 0.0,
-            security_policy: config.security_policy.clone(),
+        &khora_client::recovery::Registration {
+            in_flight_turn_ids: active_turn
+                .iter()
+                .map(|t| t.turn_id.as_str())
+                .chain(pending_dispatches.iter().map(|t| t.turn_id.as_str()))
+                .collect(),
+            base: RegisterPayload {
+                node_id: config.node_id.clone(),
+                node_kind: NodeKind::ApiShell,
+                cached_meta_version: cached_meta.meta_version,
+                local_tools: config.local_tools.clone(),
+                quota_ratio: initial_quota_ratio,
+                load_ratio: 0.0,
+                security_policy: config.security_policy.clone(),
+            },
         },
     )
     .await?;
@@ -900,8 +929,17 @@ where
     let welcome = tokio::select! {
         biased;
         _ = shutdown.as_mut() => return Ok(NodeSessionEnd::Shutdown),
-        res = await_welcome(&mut ws_tx, &mut ws_rx, reg_seq) => res?,
+        res = tokio::time::timeout(
+            khora_client::recovery::IO_LIMIT,
+            await_welcome(&mut ws_tx, &mut ws_rx, reg_seq),
+        ) => res.map_err(|_| NodeError::Closed)??,
     };
+    if welcome.base.node_id != config.node_id {
+        return Err(NodeError::Protocol(ErrCode::PermissionDenied));
+    }
+    // Never cancel a running worker from this advisory list. Only discard work not yet started.
+    pending_dispatches.retain(|d| !welcome.stale_turn_ids.contains(&d.turn_id));
+    let welcome = welcome.base;
     *handshake_succeeded = true;
     let mut current_state = welcome.lifecycle_state;
     cached_meta.meta_version = welcome.meta_version;
@@ -924,15 +962,38 @@ where
     heartbeat_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     heartbeat_ticker.reset();
 
-    let mut active_turn: Option<ActiveTurn> = None;
-    let mut active_done_rx: Option<oneshot::Receiver<Result<TurnExecutionResult, ProviderError>>> =
-        None;
-    let mut pending_dispatches: VecDeque<TurnDispatchPayload> = VecDeque::new();
+    let mut link = khora_client::recovery::Link::default();
+    for done in ledger.pending.values() {
+        let id = send_frame(&mut ws_tx, &mut seq, OpCode::TurnDone, None, done).await?;
+        link.receipts.insert(id, done.turn_id.clone());
+    }
+    if active_turn.is_some() {
+        current_state = LifecycleState::Busy;
+    }
+
     let mut pending_mounts: HashMap<u64, MountReplyTx> = HashMap::new();
     let mut pending_execs_by_seq: HashMap<u64, PendingExecEntry> = HashMap::new();
     let mut pending_approval_execs: HashMap<(String, String), ExecReplyTx> = HashMap::new();
 
     loop {
+        if active_turn.is_none()
+            && let Some(next_dispatch) = pending_dispatches.front().cloned()
+        {
+            let (turn, done_rx) = start_turn(
+                &mut ws_tx,
+                &mut seq,
+                &config.node_id,
+                &mut current_state,
+                cached_meta,
+                Arc::clone(&provider),
+                Arc::clone(&tool_executor),
+                next_dispatch,
+            )
+            .await?;
+            *active_turn = Some(turn);
+            *active_done_rx = Some(done_rx);
+            pending_dispatches.pop_front();
+        }
         let has_active_turn = active_done_rx.is_some();
         let has_action_rx = active_turn
             .as_ref()
@@ -969,7 +1030,7 @@ where
                 return Ok(NodeSessionEnd::Shutdown);
             }
 
-            maybe_action = recv_opt_action(&mut active_turn), if has_action_rx => {
+            maybe_action = recv_opt_action(active_turn), if has_action_rx => {
                 match maybe_action {
                     Some(action) => {
                         handle_turn_action(
@@ -982,41 +1043,16 @@ where
                         .await?;
                     }
                     None => {
-                        if let Some(ref mut turn) = active_turn {
+                        if let Some(turn) = active_turn.as_mut() {
                             turn.action_rx = None;
                         }
                     }
                 }
             }
 
-            done_res = recv_opt_done(&mut active_done_rx), if has_active_turn => {
-                active_done_rx = None;
+            done_res = recv_opt_done(active_done_rx), if has_active_turn => {
+                *active_done_rx = None;
                 if let Some(mut finished) = active_turn.take() {
-                    // Drain any remaining streamed phase deltas before emitting op=204 TurnDone.
-                    if let Some(ref mut rx) = finished.action_rx {
-                        while let Ok(action) = rx.try_recv() {
-                            if let TurnAction::PhaseDelta {
-                                turn_id,
-                                phase_code,
-                                delta,
-                            } = action
-                                && !delta.is_empty()
-                            {
-                                send_frame(
-                                    &mut ws_tx,
-                                    &mut seq,
-                                    OpCode::TurnChunk,
-                                    None,
-                                    &TurnChunkPayload {
-                                        turn_id,
-                                        phase_code,
-                                        delta,
-                                    },
-                                )
-                                .await?;
-                            }
-                        }
-                    }
                     pending_mounts.clear();
                     pending_execs_by_seq.clear();
                     pending_approval_execs.clear();
@@ -1029,20 +1065,43 @@ where
                                 .saturating_add(turn_res.usage.out_tokens);
                             *spent_tokens = spent_tokens.saturating_add(turn_tokens);
 
-                            send_frame(
-                                &mut ws_tx,
-                                &mut seq,
-                                OpCode::TurnDone,
-                                None,
-                                &TurnDonePayload {
-                                    turn_id: finished.turn_id.clone(),
-                                    status_code: 0,
-                                    output: turn_res.output,
-                                    usage: turn_res.usage,
-                                    phases: Vec::new(),
-                                },
-                            )
-                            .await?;
+                            let done = TurnDonePayload {
+                                turn_id: finished.turn_id.clone(),
+                                status_code: 0,
+                                output: turn_res.output,
+                                usage: turn_res.usage,
+                                phases: Vec::new(),
+                            };
+                            ledger.pending.insert(done.turn_id.clone(), done.clone());
+                            // Drain any remaining streamed phase deltas before emitting op=204 TurnDone.
+                            if let Some(ref mut rx) = finished.action_rx {
+                                while let Ok(action) = rx.try_recv() {
+                                    if let TurnAction::PhaseDelta {
+                                        turn_id,
+                                        phase_code,
+                                        delta,
+                                    } = action
+                                        && !delta.is_empty()
+                                    {
+                                        send_frame(
+                                            &mut ws_tx,
+                                            &mut seq,
+                                            OpCode::TurnChunk,
+                                            None,
+                                            &TurnChunkPayload {
+                                                turn_id,
+                                                phase_code,
+                                                delta,
+                                            },
+                                        )
+                                        .await?;
+                                    }
+                                }
+                            }
+
+                            let sent =
+                                send_frame(&mut ws_tx, &mut seq, OpCode::TurnDone, None, &done).await?;
+                            link.receipts.insert(sent, done.turn_id);
 
                             // Local daily token quota stop-loss check.
                             if is_quota_exhausted(*spent_tokens, config.daily_token_quota) {
@@ -1090,20 +1149,18 @@ where
                             return Ok(NodeSessionEnd::QuotaExhausted);
                         }
                         Ok(Err(_)) | Err(_) => {
-                            send_frame(
-                                &mut ws_tx,
-                                &mut seq,
-                                OpCode::TurnDone,
-                                None,
-                                &TurnDonePayload {
-                                    turn_id: finished.turn_id.clone(),
-                                    status_code: ErrCode::InternalError as u16,
-                                    output: String::new(),
-                                    usage: UsageStats::default(),
-                                    phases: Vec::new(),
-                                },
-                            )
-                            .await?;
+                            let done = TurnDonePayload {
+                                turn_id: finished.turn_id.clone(),
+                                status_code: ErrCode::InternalError as u16,
+                                output: String::new(),
+                                usage: UsageStats::default(),
+                                phases: Vec::new(),
+                            };
+                            ledger.pending.insert(done.turn_id.clone(), done.clone());
+
+                            let sent =
+                                send_frame(&mut ws_tx, &mut seq, OpCode::TurnDone, None, &done).await?;
+                            link.receipts.insert(sent, done.turn_id);
                             send_frame(
                                 &mut ws_tx,
                                 &mut seq,
@@ -1122,29 +1179,16 @@ where
                             current_state = LifecycleState::Idle;
                         }
                     }
-
-                    if let Some(next_dispatch) = pending_dispatches.pop_front() {
-                        let (turn, done_rx) = start_turn(
-                            &mut ws_tx,
-                            &mut seq,
-                            &config.node_id,
-                            &mut current_state,
-                            cached_meta,
-                            Arc::clone(&provider),
-                            Arc::clone(&tool_executor),
-                            next_dispatch,
-                        )
-                        .await?;
-                        active_turn = Some(turn);
-                        active_done_rx = Some(done_rx);
-                    }
                 }
             }
 
             _ = heartbeat_ticker.tick() => {
                 let load_ratio = if active_turn.is_some() { 1.0 } else { 0.0 };
                 let quota_ratio = compute_quota_ratio(*spent_tokens, config.daily_token_quota);
-                send_frame(
+                if link.expired() {
+                    return Err(NodeError::Closed);
+                }
+                let sent = send_frame(
                     &mut ws_tx,
                     &mut seq,
                     OpCode::NodeHeartbeat,
@@ -1157,13 +1201,11 @@ where
                     },
                 )
                 .await?;
+                link.sent(sent);
             }
 
             maybe_frame = ws_rx.next() => {
                 let Some(frame_res) = maybe_frame else {
-                    if let Some(turn) = active_turn.take() {
-                        turn.handle.abort();
-                    }
                     return Ok(NodeSessionEnd::Disconnected);
                 };
                 let msg = frame_res.map_err(|err| NodeError::WebSocket(err.to_string()))?;
@@ -1190,22 +1232,35 @@ where
                                     return Ok(NodeSessionEnd::QuotaExhausted);
                                 }
 
-                                if active_turn.is_none() {
-                                    let (turn, done_rx) = start_turn(
-                                        &mut ws_tx,
-                                        &mut seq,
-                                        &config.node_id,
-                                        &mut current_state,
-                                        cached_meta,
-                                        Arc::clone(&provider),
-                                        Arc::clone(&tool_executor),
-                                        dispatch,
-                                    )
-                                    .await?;
-                                    active_turn = Some(turn);
-                                    active_done_rx = Some(done_rx);
-                                } else {
-                                    pending_dispatches.push_back(dispatch);
+                                match ledger
+                                    .claim(&dispatch.turn_id)
+                                    .map_err(|_| NodeError::Config("turn_journal"))?
+                                {
+                                    khora_client::recovery::Claim::New => {
+                                        pending_dispatches.push_back(dispatch)
+                                    }
+                                    khora_client::recovery::Claim::Duplicate => continue,
+                                    khora_client::recovery::Claim::Uncertain => {
+                                        eprintln!(
+                                            "turn_outcome_unknown: manual reconciliation required"
+                                        );
+                                        send_frame(
+                                            &mut ws_tx,
+                                            &mut seq,
+                                            OpCode::NodeStateChange,
+                                            None,
+                                            &StateChangePayload {
+                                                node_id: config.node_id.clone(),
+                                                space_id: Some(dispatch.space_id),
+                                                prev_state: current_state,
+                                                next_state: LifecycleState::Blocked,
+                                                reason_code: ReasonCode::ApprovalRequired,
+                                                turn_id: Some(dispatch.turn_id),
+                                            },
+                                        )
+                                        .await?;
+                                        current_state = LifecycleState::Blocked;
+                                    }
                                 }
                             }
                             OpCode::NodeMetaSync => {
@@ -1281,7 +1336,12 @@ where
                                     }
                                 }
                             }
-                            OpCode::Ack => {}
+                            OpCode::Ack => {
+                                if let Ok(ack) = serde_json::from_value::<AckPayload>(env.p) {
+                                    link.ack(ledger, env.ref_seq, &config.node_id, &ack)
+                                        .map_err(|_| NodeError::Config("turn_journal"))?;
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -1292,9 +1352,6 @@ where
                             .map_err(|err| NodeError::WebSocket(err.to_string()))?;
                     }
                     Message::Close(_) => {
-                        if let Some(turn) = active_turn.take() {
-                            turn.handle.abort();
-                        }
                         return Ok(NodeSessionEnd::Disconnected);
                     }
                     Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
@@ -1793,7 +1850,7 @@ async fn await_welcome<Tx, Rx>(
     ws_tx: &mut Tx,
     ws_rx: &mut Rx,
     expected_ref_seq: u64,
-) -> Result<WelcomePayload, NodeError>
+) -> Result<khora_client::recovery::Welcome, NodeError>
 where
     Tx: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
     Rx: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
@@ -1804,8 +1861,10 @@ where
             Message::Text(text) => {
                 let env: Envelope = serde_json::from_str(text.as_str())
                     .map_err(|err| NodeError::Serialization(err.to_string()))?;
-                if env.op == OpCode::NodeWelcome {
-                    let welcome: WelcomePayload = serde_json::from_value(env.p)
+                if env.op == OpCode::NodeWelcome
+                    && env.ref_seq.is_none_or(|r| r == expected_ref_seq)
+                {
+                    let welcome: khora_client::recovery::Welcome = serde_json::from_value(env.p)
                         .map_err(|err| NodeError::Serialization(err.to_string()))?;
                     return Ok(welcome);
                 }
@@ -1871,10 +1930,13 @@ where
     };
     let wire =
         serde_json::to_string(&env).map_err(|err| NodeError::Serialization(err.to_string()))?;
-    ws_tx
-        .send(Message::Text(wire.into()))
-        .await
-        .map_err(|err| NodeError::WebSocket(err.to_string()))?;
+    tokio::time::timeout(
+        khora_client::recovery::IO_LIMIT,
+        ws_tx.send(Message::Text(wire.into())),
+    )
+    .await
+    .map_err(|_| NodeError::Closed)?
+    .map_err(|err| NodeError::WebSocket(err.to_string()))?;
     Ok(current_seq)
 }
 
