@@ -467,6 +467,28 @@ pub struct TurnRecoveryResult {
     pub audit: TurnRecoveryAuditRecord,
 }
 
+/// Durable per-turn recovery attempt counter persisted independently of the bounded audit log
+/// so audit rotation never resets per-turn recovery limits across Hub restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedTurnRecoveryCounter {
+    pub node_id: String,
+    pub turn_id: String,
+    pub recovery_attempts: u32,
+    #[serde(default)]
+    pub counted_recovery_request_ids: Vec<String>,
+    #[serde(default)]
+    pub escalated_to_human: bool,
+}
+
+/// Durable per-node sliding-window recovery attempt record (deduplicated by
+/// `recovery_request_id`) persisted independently of the bounded audit log.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedNodeRecoveryAttempt {
+    pub node_id: String,
+    pub recovery_request_id: String,
+    pub ts: i64,
+}
+
 /// Alert emitted when a turn crosses its stall window (deduplicated to at most once per turn/window).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionStallAlert {
@@ -530,8 +552,9 @@ struct ExecutionTrackerState {
     /// `NodeContract` metadata so legacy connections cannot be misclassified and capable
     /// connections advertising `protocol_caps=1` or `recovery_protocol_version>=1` are recognized).
     node_live_recovery_caps: HashMap<String, LiveConnectionRecoveryCaps>,
-    /// Per `node_id` timestamps of confirmed auto-recoveries (for sliding-window rate limit).
-    node_recovery_history: HashMap<String, Vec<i64>>,
+    /// Per `node_id` `(recovery_request_id, ts)` records of counted recovery attempts (for
+    /// deduplicated sliding-window rate limiting across restarts and audit log rotation).
+    node_recovery_history: HashMap<String, Vec<(String, i64)>>,
     /// Alerted `turn_id` keys ensuring single alert per declared stall window.
     alerted_turns: HashSet<String>,
     /// Preserved terminal/recovered turn outcomes (decoupling command_exit_code from turn_outcome).
@@ -700,9 +723,12 @@ impl ExecutionTracker {
                 .collect();
             for (nid, tid, rid, ts) in audit_for_counts {
                 let entry = state.turns.entry((nid.clone(), tid)).or_default();
-                if entry.counted_recovery_request_ids.insert(rid) {
+                if entry.counted_recovery_request_ids.insert(rid.clone()) {
                     entry.recovery_attempts = entry.recovery_attempts.saturating_add(1);
-                    state.node_recovery_history.entry(nid).or_default().push(ts);
+                }
+                let hist = state.node_recovery_history.entry(nid).or_default();
+                if !hist.iter().any(|(existing_rid, _)| existing_rid == &rid) {
+                    hist.push((rid, ts));
                 }
             }
 
@@ -732,6 +758,117 @@ impl ExecutionTracker {
                 state.outcomes.insert(out.turn_id.clone(), out);
             }
         }
+    }
+
+    /// Hydrates durable per-turn recovery attempt counters and per-node sliding-window attempt
+    /// records independently of the bounded 200-row audit log, deduplicating by
+    /// `recovery_request_id` so audit rotation never resets rate limits across restarts.
+    pub fn hydrate_persisted_recovery_limits(
+        &self,
+        turn_counters: Vec<PersistedTurnRecoveryCounter>,
+        node_attempts: Vec<PersistedNodeRecoveryAttempt>,
+    ) {
+        if let Ok(mut state) = self.write_state() {
+            let mut max_req_seq = state.request_seq;
+            for counter in turn_counters {
+                for rid in &counter.counted_recovery_request_ids {
+                    if let Some(seq) = parse_trailing_seq(rid) {
+                        max_req_seq = max_req_seq.max(seq);
+                    }
+                }
+                let entry = state
+                    .turns
+                    .entry((counter.node_id, counter.turn_id))
+                    .or_default();
+                for rid in counter.counted_recovery_request_ids {
+                    entry.counted_recovery_request_ids.insert(rid);
+                }
+                let unique_len =
+                    u32::try_from(entry.counted_recovery_request_ids.len()).unwrap_or(u32::MAX);
+                entry.recovery_attempts = entry
+                    .recovery_attempts
+                    .max(counter.recovery_attempts)
+                    .max(unique_len);
+                entry.escalated_to_human |= counter.escalated_to_human;
+            }
+            for attempt in node_attempts {
+                if let Some(seq) = parse_trailing_seq(&attempt.recovery_request_id) {
+                    max_req_seq = max_req_seq.max(seq);
+                }
+                let hist = state
+                    .node_recovery_history
+                    .entry(attempt.node_id)
+                    .or_default();
+                if !hist
+                    .iter()
+                    .any(|(rid, _)| rid == &attempt.recovery_request_id)
+                {
+                    hist.push((attempt.recovery_request_id, attempt.ts));
+                }
+            }
+            state.request_seq = state.request_seq.max(max_req_seq);
+        }
+    }
+
+    /// Exports durable per-turn recovery attempt counters and per-node sliding-window attempt
+    /// records independently of the bounded audit log.
+    #[must_use]
+    pub fn export_persisted_recovery_limits(
+        &self,
+    ) -> (
+        Vec<PersistedTurnRecoveryCounter>,
+        Vec<PersistedNodeRecoveryAttempt>,
+    ) {
+        self.inner
+            .read()
+            .map(|g| {
+                let mut turn_counters: Vec<PersistedTurnRecoveryCounter> = g
+                    .turns
+                    .iter()
+                    .filter(|(_, t)| {
+                        t.recovery_attempts > 0
+                            || !t.counted_recovery_request_ids.is_empty()
+                            || t.escalated_to_human
+                    })
+                    .map(|((node_id, turn_id), t)| {
+                        let mut rids: Vec<String> =
+                            t.counted_recovery_request_ids.iter().cloned().collect();
+                        rids.sort();
+                        PersistedTurnRecoveryCounter {
+                            node_id: node_id.clone(),
+                            turn_id: turn_id.clone(),
+                            recovery_attempts: t.recovery_attempts,
+                            counted_recovery_request_ids: rids,
+                            escalated_to_human: t.escalated_to_human,
+                        }
+                    })
+                    .collect();
+                turn_counters.sort_by(|a, b| {
+                    a.node_id
+                        .cmp(&b.node_id)
+                        .then_with(|| a.turn_id.cmp(&b.turn_id))
+                });
+
+                let mut node_attempts: Vec<PersistedNodeRecoveryAttempt> = g
+                    .node_recovery_history
+                    .iter()
+                    .flat_map(|(node_id, hist)| {
+                        hist.iter().map(|(rid, ts)| PersistedNodeRecoveryAttempt {
+                            node_id: node_id.clone(),
+                            recovery_request_id: rid.clone(),
+                            ts: *ts,
+                        })
+                    })
+                    .collect();
+                node_attempts.sort_by(|a, b| {
+                    a.node_id
+                        .cmp(&b.node_id)
+                        .then_with(|| a.ts.cmp(&b.ts))
+                        .then_with(|| a.recovery_request_id.cmp(&b.recovery_request_id))
+                });
+                (turn_counters, node_attempts)
+            })
+            .unwrap_or_default()
     }
 
     /// Exports current audit log, active pending recoveries, and preserved turn outcomes for
@@ -1337,7 +1474,7 @@ impl ExecutionTracker {
             .get(&rec.meta.node_id)
             .map(|hist| {
                 hist.iter()
-                    .filter(|&&ts| now_ts.saturating_sub(ts) <= window_i64)
+                    .filter(|(_, ts)| now_ts.saturating_sub(*ts) <= window_i64)
                     .count() as u32
             })
             .unwrap_or(0);
@@ -1687,19 +1824,85 @@ impl ExecutionTracker {
             _ => None,
         };
 
-        // Update observed telemetry from node confirmation without clobbering original exit code.
+        // Evaluate pre-confirmation active evidence BEFORE applying any confirmation fields so a
+        // late or timestamp-less `active_child_processes: Some(0)` confirmation can NEVER clobber
+        // fresher active execution evidence (e.g., BuildTesting / 2 children observed since the
+        // recovery request was issued).
+        let pre_view = classify_turn_inner(&state, rec, turn, has_pending_approval, now_ts);
+        let reported_active_children = conf.active_child_processes.is_some_and(|n| n > 0);
+        let tracked_active_children = state
+            .turns
+            .get(&key)
+            .and_then(|t| t.active_child_processes)
+            .is_some_and(|n| n > 0);
+        let active_evidence_since_request = state.turns.get(&key).is_some_and(|t| {
+            let act_since = t
+                .reported_activity_ts
+                .is_some_and(|ts| ts >= pending.requested_at)
+                && matches!(
+                    t.reported_activity,
+                    Some(
+                        ExecutionActivityKind::BuildTesting
+                            | ExecutionActivityKind::CommandExecuting
+                            | ExecutionActivityKind::ApprovalWaiting
+                            | ExecutionActivityKind::SleepWaking
+                    )
+                );
+            let child_since = t
+                .active_child_processes_ts
+                .is_some_and(|ts| ts >= pending.requested_at)
+                && t.active_child_processes.is_some_and(|n| n > 0);
+            let wake_since = t.last_wake_ts.is_some_and(|ts| ts >= pending.requested_at);
+            act_since || child_since || wake_since
+        }) || state
+            .node_wake_ts
+            .get(&rec.meta.node_id)
+            .copied()
+            .is_some_and(|ts| ts >= pending.requested_at);
+        let conflicting_active_evidence = reported_active_children
+            || tracked_active_children
+            || active_evidence_since_request
+            || has_pending_approval
+            || pre_view.decision_basis.pending_approval
+            || matches!(
+                pre_view.activity,
+                ExecutionActivityKind::BuildTesting
+                    | ExecutionActivityKind::CommandExecuting
+                    | ExecutionActivityKind::ApprovalWaiting
+                    | ExecutionActivityKind::SleepWaking
+            );
+
+        // Update observed telemetry from node confirmation without clobbering original exit code
+        // or overwriting active/post-request telemetry with an un-timestamped zero-child report.
         if let Some(t) = state.turns.get_mut(&key) {
             if t.last_command_exit_code.is_none() && conf.command_exit_code.is_some() {
                 t.last_command_exit_code = conf.command_exit_code;
                 t.last_command_exit_code_ts = Some(now_ts);
             }
-            if conf.active_child_processes.is_some() {
-                t.active_child_processes = conf.active_child_processes;
-                t.active_child_processes_ts = Some(
-                    t.active_child_processes_ts
-                        .map_or(now_ts, |p| p.max(now_ts)),
-                );
-                t.last_process_telemetry_ts = t.active_child_processes_ts;
+            if let Some(conf_children) = conf.active_child_processes {
+                let has_newer_post_request_telemetry = t
+                    .active_child_processes_ts
+                    .is_some_and(|ts| ts > pending.requested_at)
+                    || t.reported_activity_ts
+                        .is_some_and(|ts| ts > pending.requested_at);
+                if conf_children > 0 {
+                    t.active_child_processes = Some(
+                        t.active_child_processes
+                            .map_or(conf_children, |prev| prev.max(conf_children)),
+                    );
+                    t.active_child_processes_ts = Some(
+                        t.active_child_processes_ts
+                            .map_or(now_ts, |p| p.max(now_ts)),
+                    );
+                    t.last_process_telemetry_ts = t.active_child_processes_ts;
+                } else if !conflicting_active_evidence && !has_newer_post_request_telemetry {
+                    t.active_child_processes = Some(0);
+                    t.active_child_processes_ts = Some(
+                        t.active_child_processes_ts
+                            .map_or(now_ts, |p| p.max(now_ts)),
+                    );
+                    t.last_process_telemetry_ts = t.active_child_processes_ts;
+                }
             }
             t.pending_recovery = None;
         }
@@ -1714,23 +1917,6 @@ impl ExecutionTracker {
             || conf
                 .observed_progress_seq
                 .is_some_and(|obs| obs > pending.expected_progress_seq);
-        let reported_active_children = conf.active_child_processes.is_some_and(|n| n > 0);
-        let tracked_active_children = state
-            .turns
-            .get(&key)
-            .and_then(|t| t.active_child_processes)
-            .is_some_and(|n| n > 0);
-        let conflicting_active_evidence = reported_active_children
-            || tracked_active_children
-            || has_pending_approval
-            || view.decision_basis.pending_approval
-            || matches!(
-                view.activity,
-                ExecutionActivityKind::BuildTesting
-                    | ExecutionActivityKind::CommandExecuting
-                    | ExecutionActivityKind::ApprovalWaiting
-                    | ExecutionActivityKind::SleepWaking
-            );
         let mut extra_note: Option<String> = None;
 
         let (should_release, outcome, turn_outcome, escalated) = match conf.result_code {
@@ -1810,12 +1996,16 @@ impl ExecutionTracker {
                 }
             }
             RecoveryConfirmationCode::AbortedNewProgress => {
-                if let Some(obs) = conf.observed_progress_seq
-                    && let Some(t) = state.turns.get_mut(&key)
-                    && obs > t.progress_seq
-                {
-                    t.progress_seq = obs;
-                    t.has_telemetry_progress_seq = true;
+                if let Some(t) = state.turns.get_mut(&key) {
+                    if let Some(obs) = conf.observed_progress_seq
+                        && obs > t.progress_seq
+                    {
+                        t.progress_seq = obs;
+                        t.has_telemetry_progress_seq = true;
+                    }
+                    // An explicit `AbortedNewProgress` confirmation from the node proves fresh
+                    // activity even when `observed_progress_seq` is omitted or unchanged; always
+                    // restart the full post-command silence window and clear prior stall alerts.
                     t.last_progress_ts = t.last_progress_ts.max(now_ts);
                     t.alerted = false;
                     state.alerted_turns.remove(&turn.turn_id);
@@ -1998,12 +2188,14 @@ fn record_recovery_attempt_once(
         .insert(recovery_request_id.to_string())
     {
         entry.recovery_attempts = entry.recovery_attempts.saturating_add(1);
-        let hist = state
-            .node_recovery_history
-            .entry(node_id.to_string())
-            .or_default();
-        hist.retain(|&ts| now_ts.saturating_sub(ts) <= window_i64);
-        hist.push(now_ts);
+    }
+    let hist = state
+        .node_recovery_history
+        .entry(node_id.to_string())
+        .or_default();
+    hist.retain(|(_, ts)| now_ts.saturating_sub(*ts) <= window_i64);
+    if !hist.iter().any(|(rid, _)| rid == recovery_request_id) {
+        hist.push((recovery_request_id.to_string(), now_ts));
     }
     entry.recovery_attempts
 }

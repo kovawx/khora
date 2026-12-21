@@ -1630,3 +1630,243 @@ async fn p0_2_r5_regression_atomic_space_post_resolve_slots_and_duplicate_commit
     );
     srv2.abort();
 }
+
+#[tokio::test]
+async fn p0_2_r6_regression_delivered_no_receipt_freeze_and_atomic_khora_speak_peer() {
+    let tmp = TempDirGuard::new("khora_p0_2_r6");
+
+    // 1. Dispatched turn with op=202 read by WS, worker dies without completion receipt ->
+    //    empty reconcile MUST freeze as UnknownFrozen (NOT requeueable), pause retries, and
+    //    support BOTH ConfirmNotAppliedAllowRetry (single retry) and ConfirmCommitted (no retry).
+    let db_disp = tmp.path().join("delivered_no_receipt.db");
+    let (host, engine, state, server) = spawn_live_hub(&db_disp).await;
+    let (mut ws_win, _) = connect_and_register(&host, "n_win", "win_p02", vec![]).await;
+    let input_a = ClientInputPayload {
+        space_id: "sp_ops".to_string(),
+        target_node_id: Some("n_win".to_string()),
+        input_type: 0,
+        content: "r6 delivered no receipt branch A".to_string(),
+    };
+    let input_b = ClientInputPayload {
+        space_id: "sp_ops".to_string(),
+        target_node_id: Some("n_win".to_string()),
+        input_type: 0,
+        content: "r6 delivered no receipt branch B".to_string(),
+    };
+    let disp_a = state
+        .submit_and_dispatch_idempotent("admin_0", input_a.clone(), Some("r6-key-a"))
+        .expect("disp a");
+    let frame_a = tokio::time::timeout(Duration::from_secs(2), ws_win.next())
+        .await
+        .expect("timeout a")
+        .expect("stream a")
+        .expect("msg a");
+    let env_a: Envelope = match frame_a {
+        Message::Text(t) => serde_json::from_str(&t).expect("env a"),
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(env_a.op, OpCode::TurnDispatch);
+    assert_eq!(env_a.p["turn_id"], json!(disp_a.turn_id));
+
+    drop(ws_win);
+    server.abort();
+    let _ = server.await;
+    drop(state);
+    drop(engine);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let (host, next, state, server) = spawn_live_hub(&db_disp).await;
+    let (_ws_win, _) = connect_and_register(&host, "n_win", "win_p02", vec![]).await;
+    let (mut ws_mac, _) = connect_and_register(&host, "n_mac", "mac_p02", vec![]).await;
+    let (rep, _) = next
+        .reconcile_node_state("n_win", NodeReconcileRequest::default(), state.now_ts())
+        .expect("reconcile a");
+    assert!(rep.reconciled_frozen_unknown.contains(&disp_a.turn_id));
+    assert!(!rep.reconciled_missing_requeueable.contains(&disp_a.turn_id));
+
+    // Retry while frozen MUST pause (Err(NodeUnavailable)), never falsely report replay=true!
+    let paused = state.submit_and_dispatch_idempotent(
+        "admin_0",
+        ClientInputPayload {
+            target_node_id: Some("n_mac".to_string()),
+            ..input_a.clone()
+        },
+        Some("r6-key-a"),
+    );
+    assert_eq!(paused.err(), Some(ErrCode::NodeUnavailable));
+
+    // Branch A: ConfirmNotAppliedAllowRetry -> allows exactly one retry on n_mac, then replays
+    let res_a = next
+        .resolve_frozen_dispatch(
+            "r6-key-a",
+            "admin_0",
+            SideEffectHumanResolution::ConfirmNotAppliedAllowRetry,
+            state.now_ts(),
+        )
+        .expect("resolve a");
+    assert_eq!(
+        res_a.delivery_status,
+        khora_core::DispatchDeliveryStatus::DeliveryFailed
+    );
+    let retried_a = state
+        .submit_and_dispatch_idempotent(
+            "admin_0",
+            ClientInputPayload {
+                target_node_id: Some("n_mac".to_string()),
+                ..input_a.clone()
+            },
+            Some("r6-key-a"),
+        )
+        .expect("retry a");
+    assert!(!retried_a.idempotent_replay);
+    assert!(retried_a.dispatch.is_some());
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), ws_mac.next())
+            .await
+            .is_ok()
+    );
+    let dedup_a = state
+        .submit_and_dispatch_idempotent(
+            "admin_0",
+            ClientInputPayload {
+                target_node_id: Some("n_mac".to_string()),
+                ..input_a
+            },
+            Some("r6-key-a"),
+        )
+        .expect("dedup a");
+    assert!(dedup_a.idempotent_replay);
+    assert!(dedup_a.dispatch.is_none());
+
+    // Branch B: ConfirmCommitted -> marks Completed & writes receipt; subsequent retry MUST NOT dispatch
+    let disp_b = state
+        .submit_and_dispatch_idempotent("admin_0", input_b.clone(), Some("r6-key-b"))
+        .expect("disp b");
+    let (rep_b, _) = next
+        .reconcile_node_state("n_win", NodeReconcileRequest::default(), state.now_ts())
+        .expect("reconcile b");
+    assert!(rep_b.reconciled_frozen_unknown.contains(&disp_b.turn_id));
+    let res_b = next
+        .resolve_frozen_dispatch(
+            "r6-key-b",
+            "admin_0",
+            SideEffectHumanResolution::ConfirmCommitted,
+            state.now_ts(),
+        )
+        .expect("resolve b");
+    assert_eq!(
+        res_b.delivery_status,
+        khora_core::DispatchDeliveryStatus::Completed
+    );
+    let after_b = state
+        .submit_and_dispatch_idempotent(
+            "admin_0",
+            ClientInputPayload {
+                target_node_id: Some("n_mac".to_string()),
+                ..input_b
+            },
+            Some("r6-key-b"),
+        )
+        .expect("after b");
+    assert!(after_b.idempotent_replay);
+    assert!(after_b.dispatch.is_none());
+    server.abort();
+
+    // 2. khora_speak with mention_node_id + expect_reply=true: fault on ledger commit MUST roll back
+    //    op=201, op=403, and peer in_flight_turns atomically; after restart, retry succeeds once!
+    let db_speak = tmp.path().join("speak_peer_atomic.db");
+    let (host, engine, state, server) = spawn_live_hub(&db_speak).await;
+    let (_ws_win, _) = connect_and_register(&host, "n_win", "win_p02", vec![]).await;
+    let (_ws_mac, _) = connect_and_register(&host, "n_mac", "mac_p02", vec![]).await;
+    engine.set_ext_write_fault_key(Some("ledger"));
+    let speak_args = json!({
+        "space_id": "sp_ops",
+        "content": "r6 atomic peer speak",
+        "mention_node_id": "n_mac",
+        "expect_reply": true,
+        "idempotency_key": "r6-peer-speak"
+    });
+    let (_, first_speak) = mcp_call_p02(
+        &format!("http://{host}"),
+        "win_p02",
+        "khora_speak",
+        speak_args.clone(),
+    )
+    .await;
+    assert_eq!(first_speak["result"]["isError"], json!(true));
+    assert_eq!(
+        engine
+            .reliability_ledger()
+            .list_in_flight_for_node("n_mac")
+            .len(),
+        0
+    );
+    assert_eq!(
+        engine
+            .poll_space_events("n_win", TokenRole::Node, "sp_ops", None, 50)
+            .expect("poll")
+            .into_iter()
+            .filter(|e| e.payload.to_string().contains("r6 atomic peer speak"))
+            .count(),
+        0
+    );
+    engine.set_ext_write_fault_key(None);
+    drop(_ws_win);
+    drop(_ws_mac);
+    server.abort();
+    let _ = server.await;
+    drop(state);
+    drop(engine);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    let (host, next, _state, server) = spawn_live_hub(&db_speak).await;
+    assert_eq!(
+        next.reliability_ledger()
+            .list_in_flight_for_node("n_mac")
+            .len(),
+        0
+    );
+    let (_ws_win, _) = connect_and_register(&host, "n_win", "win_p02", vec![]).await;
+    let (_ws_mac, _) = connect_and_register(&host, "n_mac", "mac_p02", vec![]).await;
+    let (_, retry_speak) = mcp_call_p02(
+        &format!("http://{host}"),
+        "win_p02",
+        "khora_speak",
+        speak_args.clone(),
+    )
+    .await;
+    assert_eq!(retry_speak["result"]["isError"], json!(false));
+    assert_eq!(
+        next.reliability_ledger()
+            .list_in_flight_for_node("n_mac")
+            .len(),
+        1
+    );
+    let (_, replay_speak) = mcp_call_p02(
+        &format!("http://{host}"),
+        "win_p02",
+        "khora_speak",
+        speak_args,
+    )
+    .await;
+    assert_eq!(replay_speak["result"]["isError"], json!(false));
+    assert_eq!(
+        replay_speak["result"]["structuredContent"]["idempotent_replay"],
+        json!(true)
+    );
+    assert_eq!(
+        next.reliability_ledger()
+            .list_in_flight_for_node("n_mac")
+            .len(),
+        1
+    );
+    let matching_events: Vec<_> = next
+        .poll_space_events("n_win", TokenRole::Node, "sp_ops", None, 50)
+        .expect("poll2")
+        .into_iter()
+        .filter(|e| e.payload.to_string().contains("r6 atomic peer speak"))
+        .collect();
+    // Strictly 1 op=201 (ClientInput to n_mac) + 1 op=403 (TurnStreamBroadcast) = 2 events total!
+    assert_eq!(matching_events.len(), 2);
+    server.abort();
+}

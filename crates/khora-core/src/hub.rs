@@ -37,8 +37,9 @@ use serde_json::{Value, json};
 use crate::event_bus::EventBus;
 use crate::execution::{
     ExecutionStallAlert, ExecutionTelemetry, ExecutionTracker, NodeExecutionView,
-    PendingTurnRecovery, RECOVERY_AUDIT_EXT_KEY, RELIABILITY_EXT_NS, StallPolicyConfig,
-    TurnOutcomeRecord, TurnRecoveryAuditRecord, TurnRecoveryConfirmation, TurnRecoveryResult,
+    PendingTurnRecovery, PersistedNodeRecoveryAttempt, PersistedTurnRecoveryCounter,
+    RECOVERY_AUDIT_EXT_KEY, RELIABILITY_EXT_NS, StallPolicyConfig, TurnOutcomeRecord,
+    TurnRecoveryAuditRecord, TurnRecoveryConfirmation, TurnRecoveryResult,
 };
 use crate::flow_router::FlowRouter;
 use crate::node_registry::{NodeRecord, NodeRegistry, PendingTurn, SuspendedTurn};
@@ -105,6 +106,15 @@ fn validate_ext_ident(ident: &str) -> Result<(), ErrCode> {
 pub struct DispatchInstruction {
     pub target_node_id: String,
     pub payload: TurnDispatchPayload,
+}
+
+struct StagedPeerClientInput {
+    dispatch: DispatchInstruction,
+    in_flight: PersistedInFlightTurn,
+    client_input_event: EventLogRecord,
+    wake_event: Option<(EventLogRecord, StateChangePayload)>,
+    next_turn_seq: u64,
+    recalled_skill_ids: Vec<String>,
 }
 
 /// Outcome of handling `op=104` or `op=103` stop-loss, including any auto-handed-off turns.
@@ -7665,6 +7675,174 @@ impl HubEngine {
         })
     }
 
+    /// Stages a targeted peer `ClientInput` dispatch in memory (reserving node occupancy without
+    /// writing any `event_log` or `ext_documents` rows yet) so callers like `khora_speak` can
+    /// commit the peer `op=201`, `in_flight_turns`, `turn_seq`, `op=403`, and side-effect ledger
+    /// inside a single atomic SQLite transaction.
+    fn stage_peer_client_input(
+        &self,
+        from_id: &str,
+        space_id: &str,
+        peer_id: &str,
+        input_type: u8,
+        content: &str,
+        now_ts: i64,
+    ) -> Result<StagedPeerClientInput, ErrCode> {
+        let space = self
+            .spaces
+            .get_space(space_id)?
+            .ok_or(ErrCode::SpaceNotFoundOrNotMember)?;
+        if space.space_type != SpaceType::GlobalPublic
+            && !space.member_ids.iter().any(|m| m == peer_id)
+        {
+            return Err(ErrCode::SpaceNotFoundOrNotMember);
+        }
+        let (candidate_meta, needs_wake) = self.nodes.check_dispatch_target(peer_id)?;
+        if needs_wake && self.is_strict_sleep_guard_enabled() {
+            return Err(ErrCode::NodeUnavailable);
+        }
+        let effective_state = if needs_wake {
+            LifecycleState::Idle
+        } else {
+            candidate_meta.lifecycle_state
+        };
+        let dispatch_ctx =
+            self.spaces
+                .validate_dispatch(space_id, &candidate_meta.node_id, effective_state)?;
+
+        let (target_meta, wake_event) = if needs_wake {
+            let (woken_meta, wake_change) = self.nodes.wake_node(
+                &candidate_meta.node_id,
+                Some(dispatch_ctx.space.space_id.clone()),
+                now_ts,
+            )?;
+            let log_payload =
+                serde_json::to_value(&wake_change).map_err(|_| ErrCode::InternalError)?;
+            let ev = EventLogRecord {
+                event_id: self.next_event_id(),
+                space_id: wake_change.space_id.clone(),
+                actor_id: wake_change.node_id.clone(),
+                op: OpCode::NodeStateChange,
+                payload: log_payload,
+                ts: now_ts,
+            };
+            (woken_meta, Some((ev, wake_change)))
+        } else {
+            (candidate_meta, None)
+        };
+
+        let seq = self.turn_seq.fetch_add(1, Ordering::SeqCst);
+        let next_turn_seq = seq.saturating_add(1);
+        let turn_id = format!("t_{seq}");
+        let event_id = self.next_event_id();
+        let turn_token_budget = resolve_turn_budget(
+            dispatch_ctx.remaining_token_budget,
+            target_meta.contract.token_budget_daily,
+        );
+
+        let log_req = ClientInputPayload {
+            space_id: space_id.to_string(),
+            target_node_id: Some(target_meta.node_id.clone()),
+            input_type,
+            content: content.to_string(),
+        };
+        let log_payload = serde_json::to_value(&log_req).map_err(|_| ErrCode::InternalError)?;
+        let client_input_event = EventLogRecord {
+            event_id: event_id.clone(),
+            space_id: Some(dispatch_ctx.space.space_id.clone()),
+            actor_id: from_id.to_string(),
+            op: OpCode::ClientInput,
+            payload: log_payload,
+            ts: now_ts,
+        };
+
+        let (recalled_cards, recalled_skill_ids) = self.recall_slices_with_skills_for_turn(
+            &target_meta.node_id,
+            &dispatch_ctx.space.space_id,
+            from_id,
+            &dispatch_ctx.space.member_ids,
+            content,
+            now_ts,
+        )?;
+        let relation_hints =
+            self.collect_relation_hints(&target_meta, &dispatch_ctx.space.member_ids)?;
+        let recent_history =
+            self.collect_recent_history(&dispatch_ctx.space.space_id, Some(&event_id))?;
+
+        let input = TurnInputRef {
+            from_id: from_id.to_string(),
+            content: content.to_string(),
+        };
+        let effective_security = self.get_node_security_policy(&target_meta.node_id)?;
+        let (effective_runtime_control, adaptive_hint) = adaptive_runtime_control_for_turn(
+            target_meta.runtime_control.as_ref(),
+            input_type,
+            from_id,
+            &input.content,
+            dispatch_ctx.space.stage_hint.as_deref(),
+        );
+        self.nodes.assign_turn(
+            &target_meta.node_id,
+            PendingTurn {
+                turn_id: turn_id.clone(),
+                event_id: event_id.clone(),
+                space_id: dispatch_ctx.space.space_id.clone(),
+                assigned_node_id: target_meta.node_id.clone(),
+                input: input.clone(),
+                turn_token_budget,
+                created_at: now_ts,
+                phase_traces: Vec::new(),
+                runtime_control: effective_runtime_control.clone(),
+            },
+        )?;
+        let in_flight = PersistedInFlightTurn {
+            turn_id: turn_id.clone(),
+            event_id: event_id.clone(),
+            space_id: dispatch_ctx.space.space_id.clone(),
+            node_id: target_meta.node_id.clone(),
+            from_id: input.from_id.clone(),
+            content: input.content.clone(),
+            turn_token_budget,
+            created_at: now_ts,
+            dispatch_idempotency_key: None,
+            linked_side_effect_key: None,
+        };
+        let final_stage_hint = match (adaptive_hint, dispatch_ctx.space.stage_hint) {
+            (Some(ah), Some(existing)) if !existing.trim().is_empty() => {
+                Some(format!("{ah} | {existing}"))
+            }
+            (Some(ah), _) => Some(ah.to_string()),
+            (None, existing) => existing,
+        };
+        let payload = TurnDispatchPayload {
+            turn_id,
+            event_id,
+            space_id: dispatch_ctx.space.space_id,
+            gov_policy: dispatch_ctx.space.gov_policy,
+            meta_version: target_meta.meta_version,
+            stage_hint: final_stage_hint,
+            ephemeral_hints: collect_triggered_hints(&target_meta),
+            relation_hints,
+            recalled_cards,
+            recent_history,
+            input,
+            turn_token_budget,
+            security_policy: Some(effective_security),
+            runtime_control: effective_runtime_control,
+        };
+        Ok(StagedPeerClientInput {
+            dispatch: DispatchInstruction {
+                target_node_id: target_meta.node_id,
+                payload,
+            },
+            in_flight,
+            client_input_event,
+            wake_event,
+            next_turn_seq,
+            recalled_skill_ids,
+        })
+    }
+
     /// Handles `op=203` chunk from a node, coalesces non-output phase traces on the active turn,
     /// and broadcasts `op=403` to subscribed clients.
     pub fn handle_turn_chunk(&self, node_id: &str, chunk: TurnChunkPayload) -> Result<(), ErrCode> {
@@ -9900,56 +10078,48 @@ impl HubEngine {
                     ts: now_ts,
                 };
 
-                let mut dispatches = Vec::new();
-                let mut created_peer_turns: Vec<(String, String)> = Vec::new();
+                let mut staged_peers: Vec<StagedPeerClientInput> = Vec::new();
                 let mut dispatched_to: Option<String> = None;
                 let mut dispatched_peers: Vec<String> = Vec::new();
                 let mut reply_turn_id: Option<String> = None;
 
                 for peer_id in chosen_peers {
-                    match self.submit_client_input(
+                    match self.stage_peer_client_input(
                         node_id,
-                        ClientInputPayload {
-                            space_id: target_space_id.to_string(),
-                            target_node_id: Some(peer_id.clone()),
-                            input_type: 1,
-                            content: content.to_string(),
-                        },
+                        target_space_id,
+                        &peer_id,
+                        1,
+                        content,
                         now_ts,
                     ) {
-                        Ok(mut dispatch) => {
+                        Ok(mut staged) => {
                             if is_auto_mention_only {
                                 let no_loop_hint = "peer_chat_reply: reply concisely in 1-2 sentences; do not call khora_speak with expect_reply=true unless further collaboration is needed";
-                                dispatch.payload.stage_hint =
-                                    Some(match dispatch.payload.stage_hint.take() {
+                                staged.dispatch.payload.stage_hint =
+                                    Some(match staged.dispatch.payload.stage_hint.take() {
                                         Some(existing) if !existing.trim().is_empty() => {
                                             format!("{no_loop_hint} | {existing}")
                                         }
                                         _ => no_loop_hint.to_string(),
                                     });
                             }
-                            let _ = self.observe_peer_handoff(
-                                target_space_id,
-                                node_id,
-                                &peer_id,
-                                now_ts,
-                            );
                             if dispatched_to.is_none() {
                                 dispatched_to = Some(peer_id.clone());
-                                reply_turn_id = Some(dispatch.payload.turn_id.clone());
+                                reply_turn_id = Some(staged.dispatch.payload.turn_id.clone());
                             }
-                            created_peer_turns
-                                .push((peer_id.clone(), dispatch.payload.turn_id.clone()));
                             dispatched_peers.push(peer_id);
-                            dispatches.push(dispatch);
+                            staged_peers.push(staged);
                         }
                         Err(err) => {
                             // Only fail hard if an explicit single mention failed; auto-detected
                             // secondary peers that are busy/offline are skipped gracefully.
                             if !is_auto_mention_only && dispatched_peers.is_empty() {
-                                for (pid, tid) in &created_peer_turns {
-                                    let _ = self.nodes.force_cancel_single_turn(pid, tid, now_ts);
-                                    let _ = self.reliability.remove_in_flight(tid);
+                                for st in &staged_peers {
+                                    let _ = self.nodes.force_cancel_single_turn(
+                                        &st.dispatch.target_node_id,
+                                        &st.dispatch.payload.turn_id,
+                                        now_ts,
+                                    );
                                 }
                                 if let Some(ref key) = idem_key {
                                     let _ = self.mark_side_effect_unknown(
@@ -9974,31 +10144,167 @@ impl HubEngine {
                     "reply_turn_id": reply_turn_id,
                     "autonomy_paused": autonomy_paused,
                 });
-                if let Some(ref key) = idem_key {
-                    let prev_effects = self.reliability.snapshot_side_effects();
-                    let (_, snapshot) = self.reliability.commit_side_effect(
+
+                let mut events_to_commit: Vec<EventLogRecord> =
+                    Vec::with_capacity(staged_peers.len() * 2 + 1);
+                for st in &staged_peers {
+                    if let Some((ref wake_ev, _)) = st.wake_event {
+                        events_to_commit.push(wake_ev.clone());
+                    }
+                    events_to_commit.push(st.client_input_event.clone());
+                }
+                events_to_commit.push(event_record);
+
+                let (prev_receipts, prev_in_flight, prev_keys) =
+                    self.reliability.snapshot_turns_and_receipts();
+                let prev_effects = self.reliability.snapshot_side_effects();
+
+                let mut peer_turns_state: Option<(
+                    Vec<PersistedInFlightTurn>,
+                    HashMap<String, DispatchKeyRecord>,
+                    u64,
+                )> = None;
+                for st in &staged_peers {
+                    match self.reliability.record_in_flight(st.in_flight.clone()) {
+                        Ok((inf, keys)) => {
+                            let next_seq = peer_turns_state
+                                .as_ref()
+                                .map_or(st.next_turn_seq, |(_, _, cur)| {
+                                    (*cur).max(st.next_turn_seq)
+                                });
+                            peer_turns_state = Some((inf, keys, next_seq));
+                        }
+                        Err(err) => {
+                            self.reliability.restore_turns_and_receipts(
+                                prev_receipts,
+                                prev_in_flight,
+                                prev_keys,
+                            );
+                            for s in &staged_peers {
+                                let _ = self.nodes.force_cancel_single_turn(
+                                    &s.dispatch.target_node_id,
+                                    &s.dispatch.payload.turn_id,
+                                    now_ts,
+                                );
+                            }
+                            if let Some(ref key) = idem_key {
+                                let _ = self.mark_side_effect_unknown(
+                                    key,
+                                    "khora_speak_peer_record_failed",
+                                    now_ts,
+                                );
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+
+                let effects_snapshot_opt = if let Some(ref key) = idem_key {
+                    match self.reliability.commit_side_effect(
                         key,
                         Some(event_id.clone()),
                         result_val.clone(),
                         now_ts,
-                    )?;
-                    if let Err(err) =
-                        self.append_event_and_persist_side_effects(&event_record, &snapshot, now_ts)
-                    {
-                        self.reliability.restore_side_effects(prev_effects);
-                        for (pid, tid) in &created_peer_turns {
-                            let _ = self.nodes.force_cancel_single_turn(pid, tid, now_ts);
-                            let _ = self.reliability.remove_in_flight(tid);
+                    ) {
+                        Ok((_, snapshot)) => Some(snapshot),
+                        Err(err) => {
+                            self.reliability.restore_side_effects(prev_effects);
+                            self.reliability.restore_turns_and_receipts(
+                                prev_receipts,
+                                prev_in_flight,
+                                prev_keys,
+                            );
+                            for s in &staged_peers {
+                                let _ = self.nodes.force_cancel_single_turn(
+                                    &s.dispatch.target_node_id,
+                                    &s.dispatch.payload.turn_id,
+                                    now_ts,
+                                );
+                            }
+                            return Err(err);
                         }
+                    }
+                } else {
+                    None
+                };
+
+                let turn_seq_doc = peer_turns_state.as_ref().map(
+                    |(_, _, next_seq)| json!({ "next_turn_seq": next_seq, "updated_at": now_ts }),
+                );
+                let turns_doc = peer_turns_state
+                    .as_ref()
+                    .map(|(inf, _, _)| json!({ "turns": inf, "updated_at": now_ts }));
+                let keys_doc = peer_turns_state
+                    .as_ref()
+                    .map(|(_, keys, _)| json!({ "keys": keys, "updated_at": now_ts }));
+                let ledger_doc = effects_snapshot_opt
+                    .as_ref()
+                    .map(|records| json!({ "records": records, "updated_at": now_ts }));
+
+                let mut docs_to_commit: Vec<(&str, &str, &Value)> = Vec::new();
+                if let Some(ref doc) = turn_seq_doc {
+                    docs_to_commit.push((RELIABILITY_EXT_NS, TURN_SEQ_EXT_KEY, doc));
+                }
+                if let Some(ref doc) = turns_doc {
+                    docs_to_commit.push((RELIABILITY_EXT_NS, IN_FLIGHT_TURNS_EXT_KEY, doc));
+                }
+                if let Some(ref doc) = keys_doc {
+                    docs_to_commit.push((RELIABILITY_EXT_NS, DISPATCH_KEYS_EXT_KEY, doc));
+                }
+                if let Some(ref doc) = ledger_doc {
+                    docs_to_commit.push((SIDE_EFFECTS_EXT_NS, SIDE_EFFECTS_LEDGER_KEY, doc));
+                }
+
+                if let Err(err) = self.append_events_and_put_internal_ext_docs(
+                    &events_to_commit,
+                    &docs_to_commit,
+                    now_ts,
+                ) {
+                    self.reliability.restore_side_effects(prev_effects);
+                    self.reliability.restore_turns_and_receipts(
+                        prev_receipts,
+                        prev_in_flight,
+                        prev_keys,
+                    );
+                    for st in &staged_peers {
+                        let _ = self.nodes.force_cancel_single_turn(
+                            &st.dispatch.target_node_id,
+                            &st.dispatch.payload.turn_id,
+                            now_ts,
+                        );
+                    }
+                    if let Some(ref key) = idem_key {
                         let _ = self.mark_side_effect_unknown(
                             key,
                             "khora_speak_atomic_commit_aborted",
                             now_ts,
                         );
-                        return Err(err);
                     }
-                } else {
-                    self.append_event_log(&event_record)?;
+                    return Err(err);
+                }
+
+                let mut dispatches = Vec::with_capacity(staged_peers.len());
+                for st in staged_peers {
+                    if !st.recalled_skill_ids.is_empty()
+                        && let Ok(mut guard) = self.recalled_skills_by_turn.lock()
+                    {
+                        guard.insert(st.dispatch.payload.turn_id.clone(), st.recalled_skill_ids);
+                    }
+                    self.execution.on_turn_dispatched(
+                        &st.dispatch.target_node_id,
+                        &st.dispatch.payload.turn_id,
+                        now_ts,
+                    );
+                    let _ = self.observe_peer_handoff(
+                        target_space_id,
+                        node_id,
+                        &st.dispatch.target_node_id,
+                        now_ts,
+                    );
+                    if let Some((_, wake_change)) = st.wake_event {
+                        self.events.publish_node_state(wake_change);
+                    }
+                    dispatches.push(st.dispatch);
                 }
                 self.events.publish_turn_stream(stream_payload);
                 Ok((result_val, dispatches))
@@ -13065,6 +13371,18 @@ impl HubEngine {
                 .cloned()
                 .and_then(|v| serde_json::from_value::<Vec<TurnOutcomeRecord>>(v).ok())
                 .unwrap_or_default();
+            let turn_counters = doc
+                .data
+                .get("turn_recovery_counters")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<PersistedTurnRecoveryCounter>>(v).ok())
+                .unwrap_or_default();
+            let node_attempts = doc
+                .data
+                .get("node_recovery_attempts")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<PersistedNodeRecoveryAttempt>>(v).ok())
+                .unwrap_or_default();
             for entry in &entries {
                 if let Some(n) = parse_turn_seq_from_id(&entry.turn_id) {
                     max_turn_seq = max_turn_seq.max(n);
@@ -13080,8 +13398,15 @@ impl HubEngine {
                     max_turn_seq = max_turn_seq.max(n);
                 }
             }
+            for counter in &turn_counters {
+                if let Some(n) = parse_turn_seq_from_id(&counter.turn_id) {
+                    max_turn_seq = max_turn_seq.max(n);
+                }
+            }
             self.execution
                 .hydrate_persisted_state(entries, pending_recoveries, outcomes);
+            self.execution
+                .hydrate_persisted_recovery_limits(turn_counters, node_attempts);
         }
 
         let receipts = self
@@ -13243,10 +13568,13 @@ impl HubEngine {
 
     fn build_recovery_state_ext_doc(&self, now_ts: i64) -> Value {
         let (entries, pending_recoveries, outcomes) = self.execution.export_persisted_state();
+        let (turn_counters, node_attempts) = self.execution.export_persisted_recovery_limits();
         json!({
             "entries": entries,
             "pending_recoveries": pending_recoveries,
             "outcomes": outcomes,
+            "turn_recovery_counters": turn_counters,
+            "node_recovery_attempts": node_attempts,
             "updated_at": now_ts,
         })
     }
@@ -13296,16 +13624,27 @@ impl HubEngine {
         records: &[SideEffectRecord],
         now_ts: i64,
     ) -> Result<(), ErrCode> {
-        if self.is_ext_write_faulted(SIDE_EFFECTS_LEDGER_KEY) {
-            return Err(ErrCode::InternalError);
-        }
         let ledger_doc = json!({ "records": records, "updated_at": now_ts });
-        let mut store = self.lock_memory()?;
-        store.append_event_and_put_ext_docs(
-            event,
+        self.append_events_and_put_internal_ext_docs(
+            std::slice::from_ref(event),
             &[(SIDE_EFFECTS_EXT_NS, SIDE_EFFECTS_LEDGER_KEY, &ledger_doc)],
             now_ts,
-        )?;
+        )
+    }
+
+    fn append_events_and_put_internal_ext_docs(
+        &self,
+        events: &[EventLogRecord],
+        docs: &[(&str, &str, &Value)],
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
+        for (_, key, _) in docs {
+            if self.is_ext_write_faulted(key) {
+                return Err(ErrCode::InternalError);
+            }
+        }
+        let mut store = self.lock_memory()?;
+        store.append_events_and_put_ext_docs(events, docs, now_ts)?;
         Ok(())
     }
 
@@ -14278,6 +14617,7 @@ impl HubEngine {
                                     matches!(
                                         r.delivery_status,
                                         DispatchDeliveryStatus::Reserved
+                                            | DispatchDeliveryStatus::Dispatched
                                             | DispatchDeliveryStatus::UnknownFrozen
                                     )
                                 })
@@ -14285,7 +14625,12 @@ impl HubEngine {
                         });
 
                 if has_frozen_side_effect || uncertain_dispatch.is_some() {
-                    if let Some((ref dkey, DispatchDeliveryStatus::Reserved)) = uncertain_dispatch {
+                    if let Some((ref dkey, status)) = uncertain_dispatch
+                        && matches!(
+                            status,
+                            DispatchDeliveryStatus::Reserved | DispatchDeliveryStatus::Dispatched
+                        )
+                    {
                         let (prev_r, prev_inf, prev_k) =
                             self.reliability.snapshot_turns_and_receipts();
                         let updated_keys = self.reliability.freeze_unknown_dispatch(
@@ -14303,6 +14648,11 @@ impl HubEngine {
                                 .restore_turns_and_receipts(prev_r, prev_inf, prev_k);
                             return Err(err);
                         }
+                        let freeze_reason = if status == DispatchDeliveryStatus::Dispatched {
+                            "node_reconcile_missing_dispatched_turn_no_receipt"
+                        } else {
+                            "node_reconcile_missing_reserved_dispatch_unknown"
+                        };
                         let _ = self.append_event_log(&EventLogRecord {
                             event_id: self.next_event_id(),
                             space_id: Some(persisted.space_id.clone()),
@@ -14313,7 +14663,7 @@ impl HubEngine {
                                 "dispatch_key": dkey,
                                 "node_id": node_id,
                                 "turn_id": persisted.turn_id,
-                                "reason": "node_reconcile_missing_reserved_dispatch_unknown",
+                                "reason": freeze_reason,
                             }),
                             ts: now_ts,
                         });

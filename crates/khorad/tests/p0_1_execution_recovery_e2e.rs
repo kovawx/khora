@@ -2455,3 +2455,331 @@ async fn p0_1_r5_regression_progress_with_history_conflicting_ack_and_stop_faile
     );
     assert!(ws_rx.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn p0_1_r6_regression_build_late_ack_aborted_cooldown_and_audit_rotation_limits() {
+    let tmp = TempDirGuard::new("khora_p0_1_r6");
+    let db = tmp.path().join("hub.db");
+    let engine = Arc::new(HubEngine::with_db_path(&db).expect("db"));
+    engine.hydrate_from_store().expect("hydrate");
+    let base_ts = 1_798_500_000_i64;
+    let policy = StallPolicyConfig {
+        post_command_stall_sec: 120,
+        generic_stall_alert_sec: 1_800,
+        telemetry_stale_sec: 120,
+        wake_grace_sec: 120,
+        recovery_confirm_timeout_sec: 60,
+        max_recovery_attempts_per_turn: 2,
+        max_recovery_attempts_per_node: 5,
+        node_recovery_window_sec: 3_600,
+    };
+    engine.set_stall_policy(policy).expect("policy");
+    engine
+        .spaces()
+        .create_space(Space {
+            space_id: "sp_r6".to_string(),
+            space_type: SpaceType::DynamicGroup,
+            gov_policy: GovPolicy::Autonomous,
+            member_ids: vec!["n_r6".to_string()],
+            shared_mem_scope_id: "mem_r6".to_string(),
+            stage_hint: None,
+            max_turns: 50,
+            token_budget_cap: 100_000,
+            on_close_archive_mode: 0,
+        })
+        .expect("space");
+    let node_meta = NodeMeta {
+        node_id: "n_r6".to_string(),
+        meta_version: 1,
+        lifecycle_state: LifecycleState::Offline,
+        reason_code: ReasonCode::Normal,
+        feature_flags: FeatureFlags::empty(),
+        contract: NodeContract {
+            cap_codes: vec![1],
+            effective_ctx_tokens: 32_000,
+            protocol_caps: PROTOCOL_CAP_TARGETED_TURN_RECOVERY,
+            allowed_tools: vec!["fs.read".to_string()],
+            approval_required_tools: Vec::new(),
+            idle_sleep_sec: 300,
+            token_budget_daily: 500_000,
+        },
+        empirical: EmpiricalStats::default(),
+        core_payload: CorePayload::default(),
+        metrics: BTreeMap::new(),
+        metric_rules: Vec::new(),
+        runtime_control: None,
+        capability_note: None,
+    };
+    engine
+        .nodes()
+        .upsert_profile(node_meta.clone())
+        .expect("upsert");
+    engine
+        .handle_node_register(
+            RegisterPayload {
+                node_id: "n_r6".to_string(),
+                node_kind: NodeKind::ExternalAdapter,
+                cached_meta_version: 0,
+                local_tools: vec!["fs.read".to_string()],
+                quota_ratio: 1.0,
+                load_ratio: 0.1,
+                security_policy: None,
+            },
+            base_ts,
+        )
+        .expect("reg");
+    let state = Arc::new(HubState::new(
+        Arc::clone(&engine),
+        Arc::new(TokenStore::new()),
+    ));
+    let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(16);
+    state.bind_node_conn("n_r6", 1, ws_tx).expect("bind");
+
+    let disp = engine
+        .submit_client_input(
+            "admin_0",
+            ClientInputPayload {
+                space_id: "sp_r6".to_string(),
+                target_node_id: Some("n_r6".to_string()),
+                input_type: 0,
+                content: "r6 stall recovery safety".to_string(),
+            },
+            base_ts,
+        )
+        .expect("disp");
+    let t1 = disp.payload.turn_id;
+    let t_cmd_done = base_ts + 100;
+    let mut now = t_cmd_done + 3_000;
+
+    // Seed initial post-command stall at seq=11
+    engine
+        .ingest_execution_telemetry(
+            "n_r6",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(t_cmd_done),
+                reported_at: Some(now),
+                progress_seq: Some(11),
+                ..Default::default()
+            },
+            now,
+        )
+        .expect("seed stall");
+
+    // 1. AbortedNewProgress with omitted seq, equal seq, and advancing seq MUST all restart
+    //    the 120s silence window so immediate +1s retry never emits a recovery frame!
+    for obs_seq in [None, Some(11), Some(12)] {
+        let (req, _) = state
+            .recover_stalled_turn("admin_0", "n_r6", &t1, None, None, true, now + 1)
+            .expect("req");
+        assert!(req.pending_confirmation);
+        let req_id = req.recovery_request_id.expect("req_id");
+        assert!(ws_rx.try_recv().is_ok());
+
+        let (aborted, _) = state
+            .confirm_stalled_turn_recovery(
+                "n_r6",
+                "n_r6",
+                &khora_core::TurnRecoveryConfirmation {
+                    target_turn_id: t1.clone(),
+                    recovery_request_id: req_id,
+                    observed_progress_seq: obs_seq,
+                    command_exit_code: Some(0),
+                    active_child_processes: Some(0),
+                    result_code: RecoveryConfirmationCode::AbortedNewProgress,
+                },
+                now + 2,
+            )
+            .expect("abort");
+        assert_eq!(aborted.outcome, RecoveryActionOutcome::AbortedNewProgress);
+
+        let (immediate, _) = state
+            .recover_stalled_turn("admin_0", "n_r6", &t1, None, None, true, now + 3)
+            .expect("immediate retry");
+        assert!(!immediate.pending_confirmation);
+        assert_eq!(immediate.outcome, RecoveryActionOutcome::BlockedNotStalled);
+        assert!(
+            ws_rx.try_recv().is_err(),
+            "obs_seq={obs_seq:?} must suppress +1s recovery frame"
+        );
+
+        // Advance past the fresh 120s silence window with fresh 0-child telemetry for next iteration
+        now += 130;
+        engine
+            .ingest_execution_telemetry(
+                "n_r6",
+                &ExecutionTelemetry {
+                    turn_id: Some(t1.clone()),
+                    activity: Some(ExecutionActivityKind::ModelWaiting),
+                    active_child_processes: Some(0),
+                    last_command_exit_code: Some(0),
+                    last_command_finished_at: Some(t_cmd_done),
+                    reported_at: Some(now),
+                    ..Default::default()
+                },
+                now,
+            )
+            .expect("restall");
+    }
+
+    // 2. Active BuildTesting/2 telemetry observed AFTER recover_turn request MUST NOT be clobbered
+    //    by a subsequent TargetStopped confirmation carrying active_child_processes=Some(0)!
+    let (req_build, _) = state
+        .recover_stalled_turn("admin_0", "n_r6", &t1, None, None, true, now + 1)
+        .expect("req_build");
+    let req_build_id = req_build.recovery_request_id.expect("req_build_id");
+    assert!(ws_rx.try_recv().is_ok());
+
+    engine
+        .ingest_execution_telemetry(
+            "n_r6",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                reported_at: Some(now + 2),
+                activity: Some(ExecutionActivityKind::BuildTesting),
+                active_child_processes: Some(2),
+                ..Default::default()
+            },
+            now + 2,
+        )
+        .expect("build telemetry");
+    let (late_ack, _) = state
+        .confirm_stalled_turn_recovery(
+            "n_r6",
+            "n_r6",
+            &khora_core::TurnRecoveryConfirmation {
+                target_turn_id: t1.clone(),
+                recovery_request_id: req_build_id,
+                observed_progress_seq: Some(12),
+                command_exit_code: Some(0),
+                active_child_processes: Some(0),
+                result_code: RecoveryConfirmationCode::TargetStopped,
+            },
+            now + 3,
+        )
+        .expect("late ack");
+    assert!(!late_ack.recovered);
+    assert!(late_ack.escalated_to_human);
+    assert_eq!(late_ack.audit.activity, ExecutionActivityKind::BuildTesting);
+    assert!(engine.nodes().get_active_turn("n_r6", &t1).is_ok());
+
+    // 3. Second failed attempt (StopFailed) hits attempt limit=2; rotate audit log past 200 rows,
+    //    reopen SQLite, reconcile active turn, refresh telemetry -> attempt count MUST remain 2
+    //    and reject a 3rd recovery frame!
+    engine
+        .ingest_execution_telemetry(
+            "n_r6",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                reported_at: Some(now + 10),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(t_cmd_done),
+                ..Default::default()
+            },
+            now + 10,
+        )
+        .expect("clear build");
+    let (req2, _) = state
+        .recover_stalled_turn("admin_0", "n_r6", &t1, None, None, true, now + 11)
+        .expect("req2");
+    let req2_id = req2.recovery_request_id.expect("req2_id");
+    assert!(ws_rx.try_recv().is_ok());
+    state
+        .confirm_stalled_turn_recovery(
+            "n_r6",
+            "n_r6",
+            &khora_core::TurnRecoveryConfirmation {
+                target_turn_id: t1.clone(),
+                recovery_request_id: req2_id,
+                observed_progress_seq: Some(12),
+                command_exit_code: Some(0),
+                active_child_processes: Some(0),
+                result_code: RecoveryConfirmationCode::StopFailed,
+            },
+            now + 12,
+        )
+        .expect("stop failed");
+    for _ in 0..205 {
+        let (limited, _) = state
+            .recover_stalled_turn("admin_0", "n_r6", &t1, None, None, true, now + 13)
+            .expect("limited");
+        assert_eq!(
+            limited.outcome,
+            RecoveryActionOutcome::EscalatedAttemptLimitReached
+        );
+    }
+    assert_eq!(engine.list_recovery_audit().len(), 200);
+    assert!(ws_rx.try_recv().is_err());
+
+    drop(state);
+    drop(engine);
+
+    let restarted = Arc::new(HubEngine::with_db_path(&db).expect("reopen"));
+    restarted.hydrate_from_store().expect("rehydrate");
+    restarted.set_stall_policy(policy).expect("policy2");
+    restarted
+        .nodes()
+        .upsert_profile(node_meta)
+        .expect("upsert2");
+    restarted
+        .handle_node_register(
+            RegisterPayload {
+                node_id: "n_r6".to_string(),
+                node_kind: NodeKind::ExternalAdapter,
+                cached_meta_version: 0,
+                local_tools: vec!["fs.read".to_string()],
+                quota_ratio: 1.0,
+                load_ratio: 0.1,
+                security_policy: None,
+            },
+            now + 20,
+        )
+        .expect("reg2");
+    let (rep, _) = restarted
+        .reconcile_node_state(
+            "n_r6",
+            khora_core::NodeReconcileRequest {
+                in_flight_turn_ids: vec![t1.clone()],
+                completed_turns: vec![],
+            },
+            now + 20,
+        )
+        .expect("reconcile");
+    assert!(rep.reconciled_running.contains(&t1));
+    let state2 = HubState::new(Arc::clone(&restarted), Arc::new(TokenStore::new()));
+    let (tx2, mut rx2) = tokio::sync::mpsc::channel(16);
+    state2.bind_node_conn("n_r6", 2, tx2).expect("bind2");
+    restarted
+        .ingest_execution_telemetry(
+            "n_r6",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                reported_at: Some(now + 200),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(t_cmd_done),
+                progress_seq: Some(12),
+                ..Default::default()
+            },
+            now + 200,
+        )
+        .expect("refresh after restart");
+    let v_after = restarted
+        .describe_node_execution("n_r6", now + 201)
+        .expect("describe");
+    assert_eq!(v_after.active_turns[0].recovery_attempts, 2);
+    let (third, _) = state2
+        .recover_stalled_turn("admin_0", "n_r6", &t1, None, None, true, now + 201)
+        .expect("third");
+    assert_eq!(
+        third.outcome,
+        RecoveryActionOutcome::EscalatedAttemptLimitReached
+    );
+    assert!(rx2.try_recv().is_err());
+}

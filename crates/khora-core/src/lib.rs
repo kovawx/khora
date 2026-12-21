@@ -16,10 +16,11 @@ pub use event_bus::{DEFAULT_EVENT_BUS_CAPACITY, EventBus, HubEvent};
 pub use execution::{
     ExecutionActivityKind, ExecutionDecisionBasis, ExecutionRuleCode, ExecutionStallAlert,
     ExecutionTelemetry, ExecutionTracker, ExecutionTrackerSnapshot, NodeExecutionView,
-    PROTOCOL_CAP_TARGETED_TURN_RECOVERY, PendingTurnRecovery, RECOVERY_AUDIT_EXT_KEY,
-    RELIABILITY_EXT_NS, RecoveryActionOutcome, RecoveryConfirmationCode, StallPolicyConfig,
-    TurnExecutionView, TurnOutcome, TurnOutcomeRecord, TurnRecoveryAuditRecord,
-    TurnRecoveryConfirmation, TurnRecoveryResult, classify_command_label,
+    PROTOCOL_CAP_TARGETED_TURN_RECOVERY, PendingTurnRecovery, PersistedNodeRecoveryAttempt,
+    PersistedTurnRecoveryCounter, RECOVERY_AUDIT_EXT_KEY, RELIABILITY_EXT_NS,
+    RecoveryActionOutcome, RecoveryConfirmationCode, StallPolicyConfig, TurnExecutionView,
+    TurnOutcome, TurnOutcomeRecord, TurnRecoveryAuditRecord, TurnRecoveryConfirmation,
+    TurnRecoveryResult, classify_command_label,
 };
 pub use flow_router::FlowRouter;
 pub use hub::{

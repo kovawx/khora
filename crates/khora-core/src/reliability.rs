@@ -727,9 +727,10 @@ impl ReliabilityLedger {
         ))
     }
 
-    /// Freezes a `Reserved` dispatch key into `UnknownFrozen` when reconciliation cannot prove
-    /// whether the frame was delivered or executed (absence in node running list is NOT proof of
-    /// non-execution). Keeps the turn record and key frozen until explicit human verification.
+    /// Freezes a `Reserved` or `Dispatched` dispatch key into `UnknownFrozen` when reconciliation
+    /// cannot prove whether the turn executed or completed (absence in node running list without a
+    /// completion receipt is NOT proof of non-execution). Keeps the turn record and key frozen
+    /// until explicit human verification.
     pub fn freeze_unknown_dispatch(
         &self,
         dispatch_key: &str,
@@ -739,7 +740,10 @@ impl ReliabilityLedger {
         let mut state = self.write_state()?;
         if let Some(rec) = state.dispatch_keys.get_mut(dispatch_key.trim())
             && rec.turn_id == turn_id
-            && rec.delivery_status == DispatchDeliveryStatus::Reserved
+            && matches!(
+                rec.delivery_status,
+                DispatchDeliveryStatus::Reserved | DispatchDeliveryStatus::Dispatched
+            )
         {
             rec.delivery_status = DispatchDeliveryStatus::UnknownFrozen;
             rec.updated_at = now_ts;
