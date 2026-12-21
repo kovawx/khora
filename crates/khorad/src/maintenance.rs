@@ -112,56 +112,154 @@ pub fn spawn_maintenance_loop(state: Arc<HubState>, cfg: MaintenanceConfig) -> J
         loop {
             match rx.recv().await {
                 Ok(HubEvent::ApprovalPending(ap)) => {
-                    bridge_state.emit_webhook_event(
-                        "approval_pending",
-                        format!("Approval required: {} -> {}", ap.node_id, ap.tool_id),
-                        format!(
-                            "approval_id={} | space={} | args={}",
-                            ap.approval_id,
-                            ap.space_id.as_deref().unwrap_or("global"),
-                            ap.args
-                        ),
-                        json!({
-                            "approval_id": ap.approval_id,
-                            "node_id": ap.node_id,
-                            "space_id": ap.space_id,
-                            "tool_id": ap.tool_id,
-                            "args": ap.args,
-                        }),
-                    );
+                    let st = Arc::clone(&bridge_state);
+                    tokio::spawn(async move {
+                        let triage = crate::decision::evaluate_approval_risk(
+                            &st,
+                            &ap.node_id,
+                            ap.space_id.as_deref(),
+                            &ap.tool_id,
+                            &ap.args,
+                        )
+                        .await;
+                        if triage.auto_allow {
+                            let _ = st.resolve_approval(
+                                "jev_decision",
+                                khora_proto::ApprovalDecisionPayload {
+                                    approval_id: ap.approval_id.clone(),
+                                    decision: khora_proto::ApprovalDecision::AllowOnce,
+                                },
+                            );
+                            return;
+                        }
+                        let risk_note = if triage.used_jev {
+                            format!(
+                                " | risk={}({:.2}, safe={:.0}%)",
+                                triage.risk_label,
+                                triage.risk_score.unwrap_or(0.0),
+                                triage.safe_probability.unwrap_or(0.0) * 100.0
+                            )
+                        } else {
+                            String::new()
+                        };
+                        st.emit_webhook_event(
+                            "approval_pending",
+                            format!("Approval required: {} -> {}", ap.node_id, ap.tool_id),
+                            format!(
+                                "approval_id={} | space={} | args={}{risk_note}",
+                                ap.approval_id,
+                                ap.space_id.as_deref().unwrap_or("global"),
+                                ap.args
+                            ),
+                            json!({
+                                "approval_id": ap.approval_id,
+                                "node_id": ap.node_id,
+                                "space_id": ap.space_id,
+                                "tool_id": ap.tool_id,
+                                "args": ap.args,
+                                "jev_risk_label": triage.risk_label,
+                                "jev_risk_score": triage.risk_score,
+                                "jev_safe_prob": triage.safe_probability,
+                            }),
+                        );
+                    });
                 }
                 Ok(HubEvent::WorldStimulus(ws))
                     if ws.trajectory_kind == "handoff_loop_reminder" =>
                 {
-                    let from_id = ws
-                        .data
-                        .get("from_node_id")
-                        .and_then(serde_json::Value::as_str)
-                        .or(ws.source_node_id.as_deref())
-                        .unwrap_or("agent");
-                    let to_id = ws
-                        .data
-                        .get("to_node_id")
-                        .and_then(serde_json::Value::as_str)
-                        .unwrap_or(ws.target_node_id.as_str());
-                    let bounces = ws
-                        .data
-                        .get("pair_bounces")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(0);
-                    let hops = ws
-                        .data
-                        .get("recent_space_hops")
-                        .and_then(serde_json::Value::as_u64)
-                        .unwrap_or(bounces);
-                    bridge_state.emit_webhook_event(
-                        "handoff_loop_reminder",
-                        format!("High-frequency handoff reminder: {from_id} <-> {to_id}"),
-                        format!(
-                            "pair_bounces={bounces} | recent_space_hops={hops} | not_blocked=true (FYI for human review)"
-                        ),
-                        ws.data.clone(),
-                    );
+                    let st = Arc::clone(&bridge_state);
+                    tokio::spawn(async move {
+                        let space_id = ws
+                            .data
+                            .get("space_id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("sp_global")
+                            .to_string();
+                        let from_id = ws
+                            .data
+                            .get("from_node_id")
+                            .and_then(serde_json::Value::as_str)
+                            .or(ws.source_node_id.as_deref())
+                            .unwrap_or("agent")
+                            .to_string();
+                        let to_id = ws
+                            .data
+                            .get("to_node_id")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or(ws.target_node_id.as_str())
+                            .to_string();
+                        let bounces = ws
+                            .data
+                            .get("pair_bounces")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        let hops = ws
+                            .data
+                            .get("recent_space_hops")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(bounces);
+
+                        let sup = crate::decision::evaluate_handoff_loop(
+                            &st, &space_id, &from_id, &to_id, bounces, hops,
+                        )
+                        .await;
+                        match sup.action {
+                            crate::decision::HandoffAction::AllowContinue => {
+                                tracing::info!(
+                                    space_id = %space_id,
+                                    from_id = %from_id,
+                                    to_id = %to_id,
+                                    summary = %sup.summary,
+                                    "jev_handoff_loop_suppressed_productive"
+                                );
+                            }
+                            crate::decision::HandoffAction::PauseAutonomy => {
+                                let _ = st.engine().set_autonomy_paused(true, st.now_ts());
+                                let mut payload = ws.data.clone();
+                                if let Some(obj) = payload.as_object_mut() {
+                                    obj.insert(
+                                        "jev_assessment".to_string(),
+                                        serde_json::Value::String(sup.summary.clone()),
+                                    );
+                                    obj.insert(
+                                        "autonomy_paused".to_string(),
+                                        serde_json::Value::Bool(true),
+                                    );
+                                }
+                                st.emit_webhook_event(
+                                    "handoff_loop_reminder",
+                                    format!(
+                                        "Autonomy paused on unproductive loop: {from_id} <-> {to_id}"
+                                    ),
+                                    format!(
+                                        "pair_bounces={bounces} | recent_space_hops={hops} | paused_by=system_one ({})",
+                                        sup.summary
+                                    ),
+                                    payload,
+                                );
+                            }
+                            crate::decision::HandoffAction::RemindHuman => {
+                                let mut payload = ws.data.clone();
+                                if sup.used_jev
+                                    && let Some(obj) = payload.as_object_mut()
+                                {
+                                    obj.insert(
+                                        "jev_assessment".to_string(),
+                                        serde_json::Value::String(sup.summary.clone()),
+                                    );
+                                }
+                                st.emit_webhook_event(
+                                    "handoff_loop_reminder",
+                                    format!("High-frequency handoff reminder: {from_id} <-> {to_id}"),
+                                    format!(
+                                        "pair_bounces={bounces} | recent_space_hops={hops} | {}",
+                                        sup.summary
+                                    ),
+                                    payload,
+                                );
+                            }
+                        }
+                    });
                 }
                 Ok(HubEvent::WorldStimulus(ws)) if ws.trajectory_kind == "human_notice" => {
                     let from_id = ws

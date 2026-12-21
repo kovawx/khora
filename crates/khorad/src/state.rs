@@ -720,6 +720,41 @@ impl HubState {
                 "message": "Auto-approved by Khora security policy or space allowlist",
             })),
             ToolExecOutcome::PendingApproval(pending) => {
+                let triage = crate::decision::evaluate_approval_risk(
+                    self,
+                    node_id,
+                    pending.space_id.as_deref(),
+                    tool_id,
+                    &args,
+                )
+                .await;
+                if triage.auto_allow {
+                    let _ = self.resolve_approval(
+                        "jev_decision",
+                        ApprovalDecisionPayload {
+                            approval_id: pending.approval_id.clone(),
+                            decision: ApprovalDecision::AllowOnce,
+                        },
+                    );
+                    return Ok(json!({
+                        "ok": true,
+                        "behavior": "allow",
+                        "decision": "allow_once",
+                        "auto_approved": true,
+                        "approval_id": pending.approval_id,
+                        "tool_id": tool_id,
+                        "updatedInput": args.get("input").cloned().unwrap_or(args),
+                        "message": format!("Auto-approved by Khora decision policy: {}", triage.reason),
+                        "decision_triage": {
+                            "mode": triage.mode,
+                            "used_jev": triage.used_jev,
+                            "risk_label": triage.risk_label,
+                            "risk_score": triage.risk_score,
+                            "safe_probability": triage.safe_probability,
+                        },
+                    }));
+                }
+
                 let (tx, rx) = oneshot::channel::<ApprovalDecision>();
                 if let Ok(mut waiters) = self.approval_waiters.lock() {
                     waiters.insert(pending.approval_id.clone(), tx);

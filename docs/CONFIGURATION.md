@@ -99,7 +99,27 @@ All engine events (`approval_pending`, `agent_notify_human`, `goal_completed`, `
 
 ---
 
-## 4. Docker Compose & Reverse Proxy
+## 4. Generic System One Engine Decision Layer (JEV)
+
+Khora integrates an optional, provider-agnostic **System One** (`POST /v1/systemone`) fast decision cortex (`noul` / `choice` / `score`, `output_tokens = 0`) compatible with Alibaba Bailian `decision-model`, TypeSafe Jev, vLLM, SGLang, and Ollama.
+
+### Optional Bootstrap Environment Variables
+*(All fields can also be configured and tested live in **Console -> Settings -> Engine Decision Brain** via `GET/PUT /v1/world/decision` & `POST /v1/world/decision/test`.)*
+
+| Variable | Default | Description |
+| :--- | :--- | :--- |
+| `KHORA_DECISION_ENDPOINT` | `https://dashscope.aliyuncs.com/compatible-mode/v1/systemone` | Generic `/v1/systemone` endpoint URL. |
+| `KHORA_DECISION_MODEL` | `decision-model` | Decision model identifier. |
+| `KHORA_DECISION_API_KEY` | *(optional)* | Bearer API key (stored masked on `GET`). |
+
+### Supported Approval Automation Modes (`approval_auto_mode`)
+- `advisory_only` *(default)*: Attaches JEV risk score and safety probability to approval prompts; human confirms manually.
+- `auto_allow_low_risk`: Automatically approves strictly low-risk read-only actions when JEV confidence passes; escalates medium/high risk to humans.
+- `auto_allow_all`: **Unattended full-autonomy mode** — auto-allows all pending tool approvals without blocking while preserving JEV risk telemetry in `/v1/world/decision/audit`.
+
+---
+
+## 5. Docker Compose & Reverse Proxy
 
 - `deploy/docker-compose.yml` exposes Console on `:18780` (Nginx reverse-proxying `/v1/*` and WebSockets to `khora-hub:18790`) and Hub directly on `:18790`.
 - `deploy/nginx.conf` sets `client_max_body_size 80m` to support both `/v1/files` (25 MiB max) and `/v1/releases/adapter` binary uploads (64 MiB max).

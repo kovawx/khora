@@ -99,7 +99,27 @@
 
 ---
 
-## 4. Docker Compose 与反向代理
+## 4. 通用 System One 引擎决策层（JEV）
+
+Khora 内置可选且厂商无关的 **System One**（`POST /v1/systemone`）快速决策层（支持 `noul` / `choice` / `score` 结构化判断，`output_tokens = 0`），兼容阿里云百炼 `decision-model`、TypeSafe Jev、vLLM、SGLang 与 Ollama。
+
+### 可选启动环境变量
+*（所有配置均可在 **控制台 → 设置 → 🧠 引擎决策大脑** 中实时修改、一键实测与查看审计日志，接口为 `GET/PUT /v1/world/decision`、`POST /v1/world/decision/test`、`GET /v1/world/decision/audit`。）*
+
+| 环境变量 | 默认值 | 说明 |
+| :--- | :--- | :--- |
+| `KHORA_DECISION_ENDPOINT` | `https://dashscope.aliyuncs.com/compatible-mode/v1/systemone` | 通用 `/v1/systemone` 端点地址。 |
+| `KHORA_DECISION_MODEL` | `decision-model` | 决策模型 ID。 |
+| `KHORA_DECISION_API_KEY` | *(可选)* | Bearer API Key（查询接口自动脱敏）。 |
+
+### 工具审批自动化模式（`approval_auto_mode`）
+- `advisory_only`（默认）：仅在审批卡片标注 JEV 风险等级与安全概率，仍需人工确认。
+- `auto_allow_low_risk`：极低风险只读操作自动放行，中高风险转人工审批。
+- `auto_allow_all`：**全放行 · 无人值守模式** —— 自动放行全部待审批工具调用不阻塞任务推进，同时在 `/v1/world/decision/audit` 中保留完整风险评估审计日志。
+
+---
+
+## 5. Docker Compose 与反向代理
 
 - `deploy/docker-compose.yml` 默认将控制台暴露在 `:18780`（Nginx 反向代理 `/v1/*` 与 WebSocket 到 `khora-hub:18790`），Hub 直连端口为 `:18790`。
 - `deploy/nginx.conf` 已设置 `client_max_body_size 80m`，同时满足 `/v1/files`（上限 25 MiB）与 `/v1/releases/adapter` 二进制上传（上限 64 MiB）。

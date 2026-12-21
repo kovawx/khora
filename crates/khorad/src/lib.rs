@@ -5,6 +5,7 @@ pub mod action_links;
 pub mod auth;
 pub mod channels;
 pub mod config;
+pub mod decision;
 pub mod error;
 pub mod maintenance;
 pub mod mcp;
@@ -210,6 +211,12 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         )
         .route("/v1/world/digest", get(get_world_digest))
         .route("/v1/world/laws/tick", post(post_world_laws_tick))
+        .route(
+            "/v1/world/decision",
+            get(get_world_decision).put(put_world_decision),
+        )
+        .route("/v1/world/decision/test", post(post_world_decision_test))
+        .route("/v1/world/decision/audit", get(get_world_decision_audit))
         .route(
             "/v1/world/webhooks",
             get(get_world_webhooks).put(put_world_webhooks),
@@ -3552,5 +3559,67 @@ async fn post_node_sync_now(
         "ok": true,
         "node_id": node_id,
         "command_id": cmd_id,
+    })))
+}
+
+async fn get_world_decision(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> Result<Json<decision::DecisionConfigView>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
+        .map_err(|code| DaemonError::new(code, "world_decision_get_auth"))?;
+    let cfg = decision::get_decision_config(&state);
+    Ok(Json(decision::DecisionConfigView::from(&cfg)))
+}
+
+async fn put_world_decision(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "world_decision_put_auth"))?;
+    let patch: decision::DecisionConfigPatch = parse_json_body(&body, "world_decision_put_body")?;
+    let saved = decision::put_decision_config(&state, patch, state.now_ts())
+        .map_err(|code| DaemonError::new(code, "world_decision_put_save"))?;
+    Ok(Json(json!({
+        "ok": true,
+        "config": decision::DecisionConfigView::from(&saved),
+    })))
+}
+
+async fn post_world_decision_test(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<decision::DecisionTestOutcome>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "world_decision_test_auth"))?;
+    let override_patch: Option<decision::DecisionConfigPatch> = if body.is_empty() {
+        None
+    } else {
+        serde_json::from_slice(&body).ok()
+    };
+    let outcome = decision::test_decision_engine(&state, override_patch).await;
+    Ok(Json(outcome))
+}
+
+async fn get_world_decision_audit(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
+        .map_err(|code| DaemonError::new(code, "world_decision_audit_auth"))?;
+    let entries = decision::list_decision_audit(&state);
+    Ok(Json(json!({
+        "entries": entries,
     })))
 }

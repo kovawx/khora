@@ -185,6 +185,57 @@ export interface UpgradeDispatchOutcome {
   reason: string;
 }
 
+export type ApprovalAutoMode = 'advisory_only' | 'auto_allow_low_risk' | 'auto_allow_all';
+
+export interface DecisionConfigView {
+  enabled: boolean;
+  endpoint_url: string;
+  model: string;
+  has_api_key: boolean;
+  timeout_ms: number;
+  min_confidence: number;
+  enable_inbound_routing: boolean;
+  enable_handoff_supervision: boolean;
+  enable_approval_triage: boolean;
+  approval_auto_mode: ApprovalAutoMode;
+}
+
+export interface DecisionConfigPatch {
+  enabled?: boolean;
+  endpoint_url?: string;
+  model?: string;
+  api_key?: string;
+  clear_api_key?: boolean;
+  timeout_ms?: number;
+  min_confidence?: number;
+  enable_inbound_routing?: boolean;
+  enable_handoff_supervision?: boolean;
+  enable_approval_triage?: boolean;
+  approval_auto_mode?: ApprovalAutoMode;
+}
+
+export interface DecisionAuditEntry {
+  id: string;
+  ts: number;
+  decision_point: string;
+  model: string;
+  latency_ms: number;
+  used_jev: boolean;
+  fallback_reason?: string | null;
+  summary: string;
+  answers?: Record<string, unknown> | null;
+}
+
+export interface DecisionTestOutcome {
+  ok: boolean;
+  endpoint_url: string;
+  model: string;
+  latency_ms: number;
+  answers?: Record<string, unknown> | null;
+  usage?: Record<string, unknown> | null;
+  error?: string | null;
+}
+
 export class KhoraApiError extends Error {
   public readonly status: number;
   public readonly errCode?: number;
@@ -1309,6 +1360,34 @@ export class KhoraRestClient {
   ): Promise<{ ok: boolean; node_id: string; command_id: string }> {
     return this.request(`/v1/nodes/${encodeURIComponent(nodeId)}/sync-now`, {
       method: 'POST',
+    });
+  }
+
+  async getWorldDecisionConfig(): Promise<DecisionConfigView> {
+    return this.request<DecisionConfigView>('/v1/world/decision', {
+      method: 'GET',
+    });
+  }
+
+  async putWorldDecisionConfig(
+    patch: DecisionConfigPatch,
+  ): Promise<{ ok: boolean; config: DecisionConfigView }> {
+    return this.request('/v1/world/decision', {
+      method: 'PUT',
+      body: JSON.stringify(patch),
+    });
+  }
+
+  async testWorldDecision(override?: DecisionConfigPatch): Promise<DecisionTestOutcome> {
+    return this.request<DecisionTestOutcome>('/v1/world/decision/test', {
+      method: 'POST',
+      body: JSON.stringify(override ?? {}),
+    });
+  }
+
+  async getWorldDecisionAudit(): Promise<{ entries: DecisionAuditEntry[] }> {
+    return this.request<{ entries: DecisionAuditEntry[] }>('/v1/world/decision/audit', {
+      method: 'GET',
     });
   }
 

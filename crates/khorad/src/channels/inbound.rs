@@ -666,7 +666,7 @@ pub async fn execute_inbound_message_with_progress(
             target_node,
             content: msg_text,
         } => {
-            let chosen_node = target_node
+            let explicit_target = target_node
                 .map(|raw| resolve_live_node_id(state, &raw))
                 .filter(|s| !s.is_empty())
                 .or_else(|| {
@@ -675,7 +675,61 @@ pub async fn execute_inbound_message_with_progress(
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(|raw| resolve_live_node_id(state, raw))
-                })
+                });
+
+            let mut jev_picked: Option<String> = None;
+            if explicit_target.is_none()
+                && let Some(route) =
+                    crate::decision::decide_inbound_route(state, &msg_text, msg.attachments.len())
+                        .await
+            {
+                if route.intent == "world_status" && route.intent_confidence >= 0.80 {
+                    return InboundReply {
+                        title: "Khora Status".to_string(),
+                        markdown: build_status_markdown(state, now_ts),
+                        command_kind: "status".to_string(),
+                        authorized: true,
+                    };
+                }
+                if route.intent == "create_goal"
+                    && route.intent_confidence >= 0.85
+                    && !msg_text.trim().is_empty()
+                {
+                    let sid = resolve_engine_space_id(state, msg.explicit_space_id.as_deref(), None);
+                    if let Ok(goal) = state.engine().create_goal(
+                        &actor_id,
+                        CreateGoalBody {
+                            goal_id: None,
+                            space_id: sid.clone(),
+                            objective: msg_text.clone(),
+                            acceptance_criteria: None,
+                            max_retries: Some(2),
+                        },
+                        now_ts,
+                    ) {
+                        let plan_note = match state.engine().plan_goal(&goal.goal_id, None, now_ts) {
+                            Ok((planner, dispatch)) => {
+                                state.forward_handoffs(&[dispatch]);
+                                format!("Auto-planning dispatched to `{planner}`.")
+                            }
+                            Err(_) => "Goal created (add subtasks in Console).".to_string(),
+                        };
+                        return InboundReply {
+                            title: "Khora Goal".to_string(),
+                            markdown: format!(
+                                "Created goal `{}` in `{sid}` (routed by System One).\n- Objective: {msg_text}\n- {plan_note}",
+                                goal.goal_id
+                            ),
+                            command_kind: "goal".to_string(),
+                            authorized: true,
+                        };
+                    }
+                }
+                jev_picked = route.target_node;
+            }
+
+            let chosen_node = explicit_target
+                .or(jev_picked)
                 .or_else(|| pick_default_chat_node(state));
             let space_id = resolve_engine_space_id(
                 state,

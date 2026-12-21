@@ -28,6 +28,9 @@ import {
   KhoraRestClient,
   type AdapterManifestView,
   type AdapterPolicy,
+  type ApprovalAutoMode,
+  type DecisionAuditEntry,
+  type DecisionConfigView,
   type NodeFleetReleaseView,
   type UpgradePolicy,
 } from '../khoraClient';
@@ -278,6 +281,54 @@ export function FlowsView({
   const [pubNotes, setPubNotes] = useState('');
   const [pubAutoDispatch, setPubAutoDispatch] = useState(true);
   const [pubFile, setPubFile] = useState<File | null>(null);
+
+  // Generic System One (JEV) Decision Engine state
+  const [jevCfg, setJevCfg] = useState<DecisionConfigView | null>(null);
+  const [jevEnabled, setJevEnabled] = useState(false);
+  const [jevEndpoint, setJevEndpoint] = useState(
+    'https://dashscope.aliyuncs.com/compatible-mode/v1/systemone',
+  );
+  const [jevModel, setJevModel] = useState('decision-model');
+  const [jevApiKey, setJevApiKey] = useState('');
+  const [jevTimeoutMs, setJevTimeoutMs] = useState('2500');
+  const [jevMinConf, setJevMinConf] = useState('0.55');
+  const [jevInboundRouting, setJevInboundRouting] = useState(true);
+  const [jevHandoffSup, setJevHandoffSup] = useState(true);
+  const [jevApprovalTriage, setJevApprovalTriage] = useState(true);
+  const [jevApprovalMode, setJevApprovalMode] = useState<ApprovalAutoMode>('advisory_only');
+  const [jevAudit, setJevAudit] = useState<DecisionAuditEntry[]>([]);
+  const [jevBusy, setJevBusy] = useState(false);
+  const [jevMsg, setJevMsg] = useState<string | null>(null);
+  const [jevMsgOk, setJevMsgOk] = useState(true);
+
+  const refreshJevState = async () => {
+    if (mode !== 'live' || !hubUrl || !token) return;
+    try {
+      const client = new KhoraRestClient(hubUrl, token);
+      const [cfg, audit] = await Promise.all([
+        client.getWorldDecisionConfig(),
+        client.getWorldDecisionAudit(),
+      ]);
+      setJevCfg(cfg);
+      setJevEnabled(cfg.enabled);
+      setJevEndpoint(cfg.endpoint_url || '');
+      setJevModel(cfg.model || 'decision-model');
+      setJevTimeoutMs(String(cfg.timeout_ms || 2500));
+      setJevMinConf(String(cfg.min_confidence ?? 0.55));
+      setJevInboundRouting(cfg.enable_inbound_routing);
+      setJevHandoffSup(cfg.enable_handoff_supervision);
+      setJevApprovalTriage(cfg.enable_approval_triage);
+      setJevApprovalMode(cfg.approval_auto_mode || 'advisory_only');
+      setJevAudit(audit.entries || []);
+    } catch {
+      // ignore on older hubs
+    }
+  };
+
+  useEffect(() => {
+    if (mode !== 'live' || !hubUrl || !token) return;
+    void refreshJevState();
+  }, [mode, hubUrl, token]);
 
   const refreshFleetManifest = async () => {
     if (mode !== 'live' || !hubUrl || !token) return;
@@ -1528,6 +1579,349 @@ export function FlowsView({
                   + 添加通知/交互渠道
                 </button>
               </div>
+            </section>
+          )}
+
+          {/* Generic System One (JEV) Engine Decision Layer */}
+          {mode === 'live' && hubUrl && token && (
+            <section className="card">
+              <div
+                style={{
+                  display: 'flex',
+                  justifyContent: 'space-between',
+                  alignItems: 'center',
+                  flexWrap: 'wrap',
+                  gap: 8,
+                  marginBottom: 8,
+                }}
+              >
+                <div>
+                  <h3 style={{ margin: 0 }}>
+                    🧠 引擎决策大脑（Generic System One / JEV）
+                  </h3>
+                  <p className="muted" style={{ fontSize: 12, margin: '4px 0 0' }}>
+                    基于标准 <code>POST /v1/systemone</code> 协议（<code>noul / choice / score</code>，零文本生成延迟），兼容阿里云百炼 <code>decision-model</code>、TypeSafe Jev、vLLM、Ollama 等；任何超时或低置信度均自动无感降级。
+                  </p>
+                </div>
+                <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                  <span
+                    className={`badge ${jevCfg?.enabled ? 'tone-emerald' : 'tone-neutral'}`}
+                    style={{ fontSize: 11 }}
+                  >
+                    {jevCfg?.enabled ? '🟢 已启用' : '⚪ 未启用'}
+                  </span>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    disabled={jevBusy}
+                    onClick={() => void refreshJevState()}
+                  >
+                    <RefreshCw size={11} /> 刷新
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-xs"
+                    disabled={jevBusy || !jevEndpoint.trim() || !jevModel.trim()}
+                    onClick={() => {
+                      setJevBusy(true);
+                      const client = new KhoraRestClient(hubUrl, token);
+                      void client
+                        .testWorldDecision({
+                          endpoint_url: jevEndpoint.trim(),
+                          model: jevModel.trim(),
+                          api_key: jevApiKey.trim() || undefined,
+                          timeout_ms: Number.parseInt(jevTimeoutMs, 10) || 2500,
+                        })
+                        .then((res) => {
+                          setJevMsgOk(res.ok);
+                          if (res.ok) {
+                            setJevMsg(
+                              `⚡ System One 连通成功（${res.latency_ms}ms · ${res.model}）：${JSON.stringify(res.answers ?? {}).slice(0, 180)}`,
+                            );
+                          } else {
+                            setJevMsg(`❌ 实测失败：${res.error || 'unknown error'}`);
+                          }
+                          return refreshJevState();
+                        })
+                        .catch((err) => {
+                          setJevMsgOk(false);
+                          setJevMsg(err instanceof Error ? err.message : '测试失败');
+                        })
+                        .finally(() => setJevBusy(false));
+                    }}
+                  >
+                    ⚡ 一键实测
+                  </button>
+                </div>
+              </div>
+
+              {jevMsg && (
+                <div
+                  className="mono"
+                  style={{
+                    fontSize: 11.5,
+                    padding: '6px 10px',
+                    borderRadius: 8,
+                    marginBottom: 8,
+                    wordBreak: 'break-all',
+                    background: jevMsgOk ? 'rgba(16,185,129,0.10)' : 'rgba(244,63,94,0.10)',
+                    border: `1px solid ${jevMsgOk ? 'rgba(16,185,129,0.35)' : 'rgba(244,63,94,0.35)'}`,
+                  }}
+                >
+                  {jevMsg}
+                </div>
+              )}
+
+              <div
+                style={{
+                  display: 'grid',
+                  gridTemplateColumns: 'repeat(auto-fit, minmax(180px, 1fr))',
+                  gap: 8,
+                  padding: 10,
+                  borderRadius: 10,
+                  background: 'var(--bg-surface-subtle)',
+                  border: '1px solid var(--border-subtle)',
+                  marginBottom: 10,
+                }}
+              >
+                <label
+                  className="checkbox-row"
+                  style={{ gridColumn: '1 / -1', fontSize: 12, display: 'flex', alignItems: 'center', gap: 6 }}
+                >
+                  <input
+                    type="checkbox"
+                    checked={jevEnabled}
+                    onChange={(e) => setJevEnabled(e.target.checked)}
+                  />
+                  <strong>启用 Generic System One 引擎决策层（关闭时仍保留下方审批自动模式，路由与监督走确定性规则）</strong>
+                </label>
+
+                <label className="field" style={{ gridColumn: 'span 2' }}>
+                  <span>System One 端点 URL（自动补齐 `/systemone`）</span>
+                  <input
+                    className="input mono"
+                    value={jevEndpoint}
+                    onChange={(e) => setJevEndpoint(e.target.value)}
+                    placeholder="https://dashscope.aliyuncs.com/compatible-mode/v1/systemone"
+                  />
+                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 4 }}>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => {
+                        setJevEndpoint('https://dashscope.aliyuncs.com/compatible-mode/v1/systemone');
+                        setJevModel('decision-model');
+                      }}
+                    >
+                      填入百炼兼容端点
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => {
+                        setJevEndpoint('https://coding.dashscope.aliyuncs.com/v1/systemone');
+                        setJevModel('decision-model');
+                      }}
+                    >
+                      填入百炼 Coding Plan
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-xs"
+                      onClick={() => {
+                        setJevEndpoint('http://127.0.0.1:8000/v1/systemone');
+                        setJevModel('jev-latest');
+                      }}
+                    >
+                      填入本地 /v1/systemone
+                    </button>
+                  </div>
+                </label>
+
+                <label className="field">
+                  <span>决策模型 ID</span>
+                  <input
+                    className="input mono"
+                    value={jevModel}
+                    onChange={(e) => setJevModel(e.target.value)}
+                    placeholder="decision-model"
+                  />
+                </label>
+
+                <label className="field">
+                  <span>API Key {jevCfg?.has_api_key ? '· 已保存' : ''}</span>
+                  <input
+                    type="password"
+                    className="input mono"
+                    value={jevApiKey}
+                    onChange={(e) => setJevApiKey(e.target.value)}
+                    placeholder={jevCfg?.has_api_key ? '留空保持已保存密钥不变' : '填写 Bearer API Key'}
+                  />
+                </label>
+
+                <label className="field">
+                  <span>单次超时上限（ms）</span>
+                  <input
+                    className="input mono"
+                    value={jevTimeoutMs}
+                    onChange={(e) => setJevTimeoutMs(e.target.value)}
+                    placeholder="2500"
+                  />
+                </label>
+
+                <label className="field">
+                  <span>最低采纳置信度（0.10–0.99）</span>
+                  <input
+                    className="input mono"
+                    value={jevMinConf}
+                    onChange={(e) => setJevMinConf(e.target.value)}
+                    placeholder="0.55"
+                  />
+                </label>
+
+                <label className="field" style={{ gridColumn: '1 / -1' }}>
+                  <span>🛡️ 工具审批自动化策略（无人值守核心开关）</span>
+                  <select
+                    className="select"
+                    value={jevApprovalMode}
+                    onChange={(e) => setJevApprovalMode(e.target.value as ApprovalAutoMode)}
+                  >
+                    <option value="advisory_only">
+                      仅标注风险分，仍需人工审批（advisory_only · 最保守）
+                    </option>
+                    <option value="auto_allow_low_risk">
+                      极低风险自动放行，中高风险转人工（auto_allow_low_risk · 平衡）
+                    </option>
+                    <option value="auto_allow_all">
+                      🚀 全放行 · 无人值守模式（auto_allow_all · 自动放行全部审批并保留审计）
+                    </option>
+                  </select>
+                </label>
+
+                <div
+                  style={{
+                    gridColumn: '1 / -1',
+                    display: 'flex',
+                    gap: 14,
+                    flexWrap: 'wrap',
+                    fontSize: 12,
+                  }}
+                >
+                  <label className="checkbox-row" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                    <input
+                      type="checkbox"
+                      checked={jevInboundRouting}
+                      onChange={(e) => setJevInboundRouting(e.target.checked)}
+                    />
+                    <span>1. 入站消息智能路由（未 @节点 自动选最合适 Agent）</span>
+                  </label>
+                  <label className="checkbox-row" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                    <input
+                      type="checkbox"
+                      checked={jevHandoffSup}
+                      onChange={(e) => setJevHandoffSup(e.target.checked)}
+                    />
+                    <span>2. 协作死循环语义监督</span>
+                  </label>
+                  <label className="checkbox-row" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                    <input
+                      type="checkbox"
+                      checked={jevApprovalTriage}
+                      onChange={(e) => setJevApprovalTriage(e.target.checked)}
+                    />
+                    <span>3. 工具审批风险评估</span>
+                  </label>
+                </div>
+
+                <div style={{ gridColumn: '1 / -1', display: 'flex', gap: 8 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    disabled={jevBusy}
+                    onClick={() => {
+                      setJevBusy(true);
+                      const client = new KhoraRestClient(hubUrl, token);
+                      const parsedTimeout = Number.parseInt(jevTimeoutMs, 10);
+                      const parsedConf = Number.parseFloat(jevMinConf);
+                      void client
+                        .putWorldDecisionConfig({
+                          enabled: jevEnabled,
+                          endpoint_url: jevEndpoint.trim(),
+                          model: jevModel.trim(),
+                          api_key: jevApiKey.trim() || undefined,
+                          timeout_ms: Number.isFinite(parsedTimeout) ? parsedTimeout : 2500,
+                          min_confidence: Number.isFinite(parsedConf) ? parsedConf : 0.55,
+                          enable_inbound_routing: jevInboundRouting,
+                          enable_handoff_supervision: jevHandoffSup,
+                          enable_approval_triage: jevApprovalTriage,
+                          approval_auto_mode: jevApprovalMode,
+                        })
+                        .then((res) => {
+                          setJevCfg(res.config);
+                          setJevApiKey('');
+                          setJevMsgOk(true);
+                          setJevMsg(
+                            `✅ 决策引擎配置已保存并热生效（enabled=${res.config.enabled ? 'ON' : 'OFF'} · approval=${res.config.approval_auto_mode}）`,
+                          );
+                        })
+                        .catch((err) => {
+                          setJevMsgOk(false);
+                          setJevMsg(err instanceof Error ? `保存失败：${err.message}` : '保存失败');
+                        })
+                        .finally(() => setJevBusy(false));
+                    }}
+                  >
+                    <Save size={12} /> 保存并热生效
+                  </button>
+                </div>
+              </div>
+
+              <details
+                style={{
+                  padding: '8px 10px',
+                  borderRadius: 10,
+                  background: 'var(--bg-surface-subtle)',
+                  border: '1px solid var(--border-subtle)',
+                }}
+              >
+                <summary style={{ cursor: 'pointer', fontSize: 12, fontWeight: 700 }}>
+                  📋 最近决策审计日志（{jevAudit.length} 条）
+                </summary>
+                <div style={{ marginTop: 8, display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 240, overflowY: 'auto' }}>
+                  {jevAudit.length === 0 ? (
+                    <div className="muted" style={{ fontSize: 11.5 }}>
+                      暂无决策记录，点击「⚡ 一键实测」或触发入站路由/审批后将在此展示。
+                    </div>
+                  ) : (
+                    jevAudit.slice(0, 15).map((entry) => (
+                      <div
+                        key={entry.id}
+                        className="mono"
+                        style={{
+                          fontSize: 11,
+                          padding: '6px 8px',
+                          borderRadius: 6,
+                          background: 'var(--bg-surface)',
+                          border: '1px solid var(--border-subtle)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 2,
+                        }}
+                      >
+                        <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' }}>
+                          <span className={`badge ${entry.used_jev ? 'tone-emerald' : 'tone-amber'}`} style={{ fontSize: 10 }}>
+                            {entry.used_jev ? 'JEV' : 'FALLBACK'}
+                          </span>
+                          <strong>{entry.decision_point}</strong>
+                          <span className="muted">{entry.latency_ms}ms</span>
+                          <span className="muted">{new Date(entry.ts * 1000).toLocaleTimeString()}</span>
+                        </div>
+                        <div>{entry.summary}</div>
+                      </div>
+                    ))
+                  )}
+                </div>
+              </details>
             </section>
           )}
 
