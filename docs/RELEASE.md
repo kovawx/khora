@@ -55,7 +55,11 @@ Pushing any `v*` tag triggers [`.github/workflows/release.yml`](../.github/workf
 2. **Version Injection & Self-Check**:
    - Injects `KHORA_ADAPTER_VERSION_OVERRIDE` (tag without leading `v`) into `khora-adapter`.
    - Executes `khora-adapter --self-check` on every platform to verify protocol and version integrity before publishing.
-3. **Published GitHub Release Assets**:
+3. **Docker Images (GitHub Container Registry — GHCR)**:
+   - `ghcr.io/<owner>/khora-hub:<version>` (`linux/amd64`, plus `:dev` for dev snapshots or `:latest` for stable releases)
+   - `ghcr.io/<owner>/khora-console:<version>` (`linux/amd64`, `linux/arm64`, plus `:dev` / `:latest`)
+4. **Published GitHub Release Assets**:
    - Standalone `khora-adapter-<target>[.exe]` binaries
    - Full platform archives `khora-<version>-<target>.tar.gz` / `.zip` (`khorad`, `khora-adapter`, `khora-cli`, `khora-node`)
+   - Ready-to-run `docker-compose.release.yml`
    - `SHA256SUMS.txt` and `adapter-manifest.json`

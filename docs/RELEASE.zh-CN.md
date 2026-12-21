@@ -55,7 +55,11 @@ git push origin v0.1.0
 2. **版本注入与 CI 自检**：
    - 自动将 Tag 版本号（去除前缀 `v`）通过 `KHORA_ADAPTER_VERSION_OVERRIDE` 注入 `khora-adapter`。
    - 在每个平台 Runner 上直接执行 `khora-adapter --self-check` 验证协议版本与产物完整性。
-3. **自动归档至 GitHub Release**：
+3. **Docker 容器镜像（自动发布至 GHCR）**：
+   - `ghcr.io/<owner>/khora-hub:<version>`（`linux/amd64`，同时附带 `:dev` 或正式版 `:latest` 标签）
+   - `ghcr.io/<owner>/khora-console:<version>`（`linux/amd64` / `linux/arm64`，同时附带 `:dev` 或正式版 `:latest` 标签）
+4. **自动归档至 GitHub Release**：
    - 独立 `khora-adapter-<target>[.exe]`
    - 完整平台套件包 `khora-<version>-<target>.tar.gz` / `.zip`（含 `khorad`、`khora-adapter`、`khora-cli`、`khora-node`）
+   - 开箱即用的 `docker-compose.release.yml`
    - `SHA256SUMS.txt` 与 `adapter-manifest.json`
