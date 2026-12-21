@@ -108,6 +108,7 @@ cd apps/khora-console && npm ci && npm run dev
 ## Documentation
 
 - **Configuration & Deployment Guide**: [docs/CONFIGURATION.md](docs/CONFIGURATION.md) | [简体中文配置指南](docs/CONFIGURATION.zh-CN.md)
+- **Release & Tagging Policy**: [docs/RELEASE.md](docs/RELEASE.md) | [发版与 Tag 规范](docs/RELEASE.zh-CN.md)
 - **JavaScript / TypeScript SDK**: [sdk/khora-sdk/README.md](sdk/khora-sdk/README.md) | [SDK 中文说明](sdk/khora-sdk/README.zh-CN.md)
 - **Example Blueprints**: [blueprints/](blueprints/)
 

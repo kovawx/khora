@@ -1,0 +1,226 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.0.1-dev.202612211456 or v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  resolve-meta:
+    name: Resolve Release Metadata
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: meta
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          VERSION="${TAG#v}"
+          if [[ "${VERSION}" == *-* ]]; then
+            PRERELEASE="true"
+          else
+            PRERELEASE="false"
+          fi
+          SHORT_SHA="$(git rev-parse --short=7 HEAD)"
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "short_sha=${SHORT_SHA}" >> "$GITHUB_OUTPUT"
+          echo "Resolved tag=${TAG} version=${VERSION} prerelease=${PRERELEASE} sha=${SHORT_SHA}"
+
+  build-binaries:
+    name: Build (${{ matrix.target }})
+    needs: resolve-meta
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-gnu
+            ext: ""
+          - os: macos-latest
+            target: aarch64-apple-darwin
+            ext: ""
+          - os: windows-latest
+            target: x86_64-pc-windows-msvc
+            ext: ".exe"
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build Release Binaries
+        shell: bash
+        env:
+          KHORA_ADAPTER_VERSION_OVERRIDE: ${{ needs.resolve-meta.outputs.version }}
+        run: |
+          cargo build --release --locked --target "${{ matrix.target }}" \
+            --bin khora-adapter --bin khorad --bin khora-cli --bin khora-node
+
+      - name: Self-Check khora-adapter
+        shell: bash
+        run: |
+          BIN="target/${{ matrix.target }}/release/khora-adapter${{ matrix.ext }}"
+          OUT="$("${BIN}" --self-check)"
+          echo "self-check: ${OUT}"
+          echo "${OUT}" | grep -q '"ok":true'
+          echo "${OUT}" | grep -q '"version":"${{ needs.resolve-meta.outputs.version }}"'
+
+      - name: Package Artifacts & SHA-256
+        shell: bash
+        run: |
+          mkdir -p release-out
+          TARGET="${{ matrix.target }}"
+          EXT="${{ matrix.ext }}"
+          VER="${{ needs.resolve-meta.outputs.version }}"
+          REL="target/${TARGET}/release"
+
+          # Standalone adapter binary (direct input for Khora Hub /v1/releases/adapter)
+          ADAPTER_ASSET="khora-adapter-${TARGET}${EXT}"
+          cp "${REL}/khora-adapter${EXT}" "release-out/${ADAPTER_ASSET}"
+
+          # Full platform suite archive
+          STAGE="stage-${TARGET}"
+          mkdir -p "${STAGE}"
+          cp "${REL}/khora-adapter${EXT}" "${REL}/khorad${EXT}" "${REL}/khora-cli${EXT}" "${REL}/khora-node${EXT}" LICENSE README.md "${STAGE}/"
+          if [ "${EXT}" = ".exe" ]; then
+            ARCHIVE="khora-${VER}-${TARGET}.zip"
+            (cd "${STAGE}" && 7z a -tzip "../release-out/${ARCHIVE}" .)
+          else
+            ARCHIVE="khora-${VER}-${TARGET}.tar.gz"
+            tar -czf "release-out/${ARCHIVE}" -C "${STAGE}" .
+          fi
+
+          calc_sha() {
+            if command -v sha256sum >/dev/null 2>&1; then
+              sha256sum "$1" | awk '{print $1}'
+            else
+              shasum -a 256 "$1" | awk '{print $1}'
+            fi
+          }
+
+          ADAPTER_SHA="$(calc_sha "release-out/${ADAPTER_ASSET}")"
+          ARCHIVE_SHA="$(calc_sha "release-out/${ARCHIVE}")"
+          printf "%s  %s\n%s  %s\n" "${ADAPTER_SHA}" "${ADAPTER_ASSET}" "${ARCHIVE_SHA}" "${ARCHIVE}" > "release-out/SHA256-${TARGET}.txt"
+          printf '{"target_triple":"%s","filename":"%s","sha256":"%s"}\n' "${TARGET}" "${ADAPTER_ASSET}" "${ADAPTER_SHA}" > "release-out/meta-${TARGET}.json"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: release-out/*
+
+  publish-release:
+    name: Publish GitHub Release & Optional Hub Push
+    needs: [resolve-meta, build-binaries]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: downloaded-artifacts
+          merge-multiple: true
+
+      - name: Assemble Manifest & Combined Checksums
+        shell: bash
+        run: |
+          mkdir -p publish
+          cp downloaded-artifacts/khora-adapter-* publish/
+          cp downloaded-artifacts/khora-*.tar.gz publish/ 2>/dev/null || true
+          cp downloaded-artifacts/khora-*.zip publish/ 2>/dev/null || true
+          cat downloaded-artifacts/SHA256-*.txt | sort -k2 > publish/SHA256SUMS.txt
+
+          python3 - <<'PY'
+          import glob, json, os
+
+          tag = os.environ["REL_TAG"]
+          version = os.environ["REL_VERSION"]
+          prerelease = os.environ["REL_PRERELEASE"] == "true"
+          commit = os.environ["REL_SHA"]
+          repo = os.environ["GITHUB_REPOSITORY"]
+
+          targets = []
+          for p in sorted(glob.glob("downloaded-artifacts/meta-*.json")):
+              with open(p, "r", encoding="utf-8") as f:
+                  item = json.load(f)
+              item["download_url"] = f"https://github.com/{repo}/releases/download/{tag}/{item['filename']}"
+              targets.append(item)
+
+          manifest = {
+              "tag": tag,
+              "version": version,
+              "commit": commit,
+              "prerelease": prerelease,
+              "targets": targets,
+          }
+          with open("publish/adapter-manifest.json", "w", encoding="utf-8") as f:
+              json.dump(manifest, f, indent=2)
+              f.write("\n")
+          PY
+          cat publish/adapter-manifest.json
+        env:
+          REL_TAG: ${{ needs.resolve-meta.outputs.tag }}
+          REL_VERSION: ${{ needs.resolve-meta.outputs.version }}
+          REL_PRERELEASE: ${{ needs.resolve-meta.outputs.prerelease }}
+          REL_SHA: ${{ needs.resolve-meta.outputs.short_sha }}
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.resolve-meta.outputs.tag }}
+          name: Khora ${{ needs.resolve-meta.outputs.tag }}
+          prerelease: ${{ needs.resolve-meta.outputs.prerelease == 'true' }}
+          generate_release_notes: true
+          files: publish/*
+
+      - name: Optional Auto-Upload Adapter Releases to Private Hub
+        if: ${{ secrets.KHORA_HUB_URL != '' && secrets.KHORA_ADMIN_TOKEN != '' }}
+        shell: bash
+        env:
+          HUB_URL: ${{ secrets.KHORA_HUB_URL }}
+          ADMIN_TOKEN: ${{ secrets.KHORA_ADMIN_TOKEN }}
+          REL_VERSION: ${{ needs.resolve-meta.outputs.version }}
+          REL_SHA: ${{ needs.resolve-meta.outputs.short_sha }}
+          REL_TAG: ${{ needs.resolve-meta.outputs.tag }}
+        run: |
+          set -euo pipefail
+          BASE="${HUB_URL%/}"
+          for meta in downloaded-artifacts/meta-*.json; do
+            TARGET="$(python3 -c "import json; print(json.load(open('${meta}'))['target_triple'])")"
+            FILE="$(python3 -c "import json; print(json.load(open('${meta}'))['filename'])")"
+            echo "Uploading ${FILE} (${TARGET}) -> ${BASE}/v1/releases/adapter"
+            curl -fsS -X POST \
+              -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+              -H "Content-Type: application/octet-stream" \
+              --data-binary "@publish/${FILE}" \
+              "${BASE}/v1/releases/adapter?version=${REL_VERSION}&target=${TARGET}&filename=${FILE}&source_commit=${REL_SHA}&notes=github_release_${REL_TAG}&auto_dispatch=true"
+            echo ""
+          done

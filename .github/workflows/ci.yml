@@ -1,0 +1,58 @@
+name: CI
+
+on:
+  push:
+    branches: [main, develop]
+  pull_request:
+    branches: [main, develop]
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-check:
+    name: Rust Purity & Unit Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Zero-CJK Purity Gate (crates/**/*.rs)
+        run: |
+          if grep -rnP '[\x{4E00}-\x{9FFF}]' crates/ --include='*.rs'; then
+            echo "::error::Raw CJK characters detected in crates/**/*.rs"
+            exit 1
+          fi
+          echo "ZERO_CJK_OK"
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Run Core & Daemon Unit Tests
+        run: |
+          cargo test --locked -p khora-proto -p khora-memory -p khora-core -p khorad -p khora-adapter --lib
+
+      - name: Run Daemon E2E Smoke Tests
+        run: |
+          cargo test --locked -p khorad --test hub_e2e --test mcp_e2e
+
+  console-and-sdk:
+    name: Console Build & SDK Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: apps/khora-console/package-lock.json
+
+      - name: Build Web Console
+        working-directory: apps/khora-console
+        run: |
+          npm ci
+          npm run build
+
+      - name: Test @khora/sdk
+        working-directory: sdk/khora-sdk
+        run: npm test
