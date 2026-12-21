@@ -143,6 +143,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/v1/nodes/{node_id}/turns/{turn_id}/recover",
             post(post_recover_stalled_turn),
         )
+        .route(
+            "/v1/nodes/{node_id}/turns/{turn_id}/recovery-result",
+            post(post_confirm_stalled_turn_recovery),
+        )
         .route("/v1/nodes/{node_id}/reconcile", post(post_node_reconcile))
         .route(
             "/v1/nodes/{node_id}/security-boundary",
@@ -925,14 +929,30 @@ async fn post_client_input(
         .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
         .map_err(|code| DaemonError::new(code, "client_input_auth"))?;
 
-    let req: ClientInputPayload = parse_json_body(&body, "client_input_body")?;
-    let dispatch = state
-        .submit_and_dispatch(&principal.id, req)
+    let raw: Value = parse_json_body(&body, "client_input_body")?;
+    let header_idem = headers
+        .get("idempotency-key")
+        .or_else(|| headers.get("x-idempotency-key"))
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let body_idem = raw
+        .get("idempotency_key")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let idem_key = header_idem.or(body_idem);
+    let req: ClientInputPayload = serde_json::from_value(raw)
+        .map_err(|_| DaemonError::new(ErrCode::InvalidPayload, "client_input_body"))?;
+    let out = state
+        .submit_and_dispatch_idempotent(&principal.id, req, idem_key.as_deref())
         .map_err(|code| DaemonError::new(code, "client_input_dispatch"))?;
     Ok(Json(AckPayload {
-        turn_id: Some(dispatch.payload.turn_id),
-        node_id: Some(dispatch.target_node_id),
-        space_id: Some(dispatch.payload.space_id),
+        turn_id: Some(out.turn_id),
+        node_id: out.node_id,
+        space_id: out.space_id,
         status_code: 0,
     }))
 }
@@ -3762,6 +3782,41 @@ async fn post_recover_stalled_turn(
     })))
 }
 
+async fn post_confirm_stalled_turn_recovery(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path((node_id, turn_id)): Path<(String, String)>,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    let principal = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Node, TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "confirm_recovery_auth"))?;
+    if principal.role == TokenRole::Node && principal.id != node_id {
+        return Err(DaemonError::new(
+            ErrCode::PermissionDenied,
+            "confirm_recovery_self_only",
+        ));
+    }
+    let mut conf: khora_core::TurnRecoveryConfirmation =
+        parse_json_body(&body, "confirm_recovery_body")?;
+    if conf.target_turn_id.trim().is_empty() {
+        conf.target_turn_id = turn_id.clone();
+    } else if conf.target_turn_id.trim() != turn_id {
+        return Err(DaemonError::new(
+            ErrCode::InvalidPayload,
+            "confirm_recovery_turn_mismatch",
+        ));
+    }
+    let (result, dispatched_count) = state
+        .confirm_stalled_turn_recovery(&principal.id, &node_id, &conf, state.now_ts())
+        .map_err(|code| DaemonError::new(code, "confirm_recovery_exec"))?;
+    Ok(Json(json!({
+        "result": result,
+        "dispatched_count": dispatched_count,
+    })))
+}
+
 async fn get_reliability_recovery_audit(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
@@ -3858,6 +3913,7 @@ async fn post_effect_execute(
         .reserve_side_effect(&reserve_req, now_ts)
         .map_err(|code| DaemonError::new(code, "effect_reserve"))?;
 
+    let disposition_code = outcome.disposition_code();
     match outcome {
         khora_core::SideEffectReserveOutcome::ProceedExecute { .. } => {
             if req.mode.as_deref() == Some("unknown_freeze") {
@@ -3871,7 +3927,7 @@ async fn post_effect_execute(
                     .map_err(|code| DaemonError::new(code, "effect_unknown_freeze"))?;
                 Ok(Json(json!({
                     "executed": false,
-                    "disposition": "frozen_pending_human_verification",
+                    "disposition_code": khora_core::SideEffectDispositionCode::FrozenPendingHumanVerification,
                     "record": frozen,
                 })))
             } else {
@@ -3886,26 +3942,26 @@ async fn post_effect_execute(
                     .map_err(|code| DaemonError::new(code, "effect_commit"))?;
                 Ok(Json(json!({
                     "executed": true,
-                    "disposition": "committed",
+                    "disposition_code": disposition_code,
                     "record": committed,
                 })))
             }
         }
         khora_core::SideEffectReserveOutcome::ReplayedCommitted { record } => Ok(Json(json!({
             "executed": false,
-            "disposition": "replayed_committed",
+            "disposition_code": disposition_code,
             "record": record,
         }))),
         khora_core::SideEffectReserveOutcome::FrozenPendingHumanVerification { record } => {
             Ok(Json(json!({
                 "executed": false,
-                "disposition": "frozen_pending_human_verification",
+                "disposition_code": disposition_code,
                 "record": record,
             })))
         }
         khora_core::SideEffectReserveOutcome::InFlightConflict { record } => Ok(Json(json!({
             "executed": false,
-            "disposition": "in_flight_conflict",
+            "disposition_code": disposition_code,
             "record": record,
         }))),
     }
@@ -3997,7 +4053,7 @@ struct SecurityAuditQuery {
     #[serde(default)]
     actor_id: Option<String>,
     #[serde(default)]
-    decision: Option<String>,
+    decision_code: Option<u8>,
     #[serde(default)]
     limit: Option<usize>,
 }
@@ -4011,9 +4067,16 @@ async fn get_security_audit(
         .tokens()
         .authorize(&headers, &[TokenRole::Admin])
         .map_err(|code| DaemonError::new(code, "security_audit_auth"))?;
+    let dec_filter = match query.decision_code {
+        Some(raw) => Some(
+            khora_core::SecurityDecisionCode::try_from(raw)
+                .map_err(|code| DaemonError::new(code, "security_audit_decision_code"))?,
+        ),
+        None => None,
+    };
     let entries = state.engine().list_security_audit(
         query.actor_id.as_deref(),
-        query.decision.as_deref(),
+        dec_filter,
         query.limit.unwrap_or(100),
     );
     Ok(Json(json!({ "entries": entries })))

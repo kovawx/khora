@@ -14,23 +14,27 @@ pub mod tools;
 
 pub use event_bus::{DEFAULT_EVENT_BUS_CAPACITY, EventBus, HubEvent};
 pub use execution::{
-    ExecutionActivityKind, ExecutionDecisionBasis, ExecutionStallAlert, ExecutionTelemetry,
-    ExecutionTracker, NodeExecutionView, RECOVERY_AUDIT_EXT_KEY, RELIABILITY_EXT_NS,
-    RecoveryActionOutcome, StallPolicyConfig, TurnExecutionView, TurnOutcome, TurnOutcomeRecord,
-    TurnRecoveryAuditRecord, TurnRecoveryResult, classify_command_label,
+    ExecutionActivityKind, ExecutionDecisionBasis, ExecutionRuleCode, ExecutionStallAlert,
+    ExecutionTelemetry, ExecutionTracker, NodeExecutionView, PROTOCOL_CAP_TARGETED_TURN_RECOVERY,
+    PendingTurnRecovery, RECOVERY_AUDIT_EXT_KEY, RELIABILITY_EXT_NS, RecoveryActionOutcome,
+    RecoveryConfirmationCode, StallPolicyConfig, TurnExecutionView, TurnOutcome,
+    TurnOutcomeRecord, TurnRecoveryAuditRecord, TurnRecoveryConfirmation, TurnRecoveryResult,
+    classify_command_label,
 };
 pub use flow_router::FlowRouter;
 pub use reliability::{
-    DISPATCH_KEYS_EXT_KEY, IN_FLIGHT_TURNS_EXT_KEY, NodeReconcileReport, NodeReconcileRequest,
-    PersistedInFlightTurn, ReliabilityLedger, RetrySafety, SIDE_EFFECTS_EXT_NS,
-    SIDE_EFFECTS_LEDGER_KEY, SideEffectHumanResolution, SideEffectRecord,
-    SideEffectReserveOutcome, SideEffectReserveRequest, SideEffectStatus, TURN_RECEIPTS_EXT_KEY,
-    TurnReceipt,
+    DISPATCH_KEYS_EXT_KEY, IN_FLIGHT_TURNS_EXT_KEY, IdempotentDispatchOutcome, NodeReconcileReport,
+    NodeReconcileRequest, PersistedInFlightTurn, ReliabilityLedger, RetrySafety,
+    SIDE_EFFECTS_EXT_NS, SIDE_EFFECTS_LEDGER_KEY, SideEffectDispositionCode,
+    SideEffectHumanResolution, SideEffectRecord, SideEffectReserveOutcome,
+    SideEffectReserveRequest, SideEffectStatus, TURN_RECEIPTS_EXT_KEY, TURN_SEQ_EXT_KEY,
+    TurnReceipt, parse_turn_seq_from_id,
 };
 pub use security_boundary::{
-    ModelBoundaryVerdict, SECURITY_AUDIT_EXT_KEY, SECURITY_AUDIT_EXT_NS,
+    AuditActorRoleCode, ModelBoundaryVerdict, SECURITY_AUDIT_EXT_KEY, SECURITY_AUDIT_EXT_NS,
     SECURITY_BOUNDARY_EXT_NS, SecurityAuditEntry, SecurityBoundaryManager, SecurityBoundaryPolicy,
-    check_explicit_deny, redact_inline_secrets, sanitize_audit_value,
+    SecurityDecisionCode, SecurityExecResultCode, ToolAuthorizationLevel, check_explicit_deny,
+    redact_inline_secrets, sanitize_audit_value,
 };
 pub use hub::{
     ApprovalResolutionOutcome, DEFAULT_HEARTBEAT_INTERVAL_SEC, DEFAULT_HISTORY_TOKEN_BUDGET,

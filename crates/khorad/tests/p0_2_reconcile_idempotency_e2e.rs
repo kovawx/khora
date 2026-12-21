@@ -13,8 +13,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use khora_core::{
-    HubEngine, NodeReconcileRequest, RetrySafety, SideEffectHumanResolution,
-    SideEffectReserveOutcome, SideEffectReserveRequest, SideEffectStatus,
+    HubEngine, NodeReconcileRequest, RetrySafety, SideEffectDispositionCode,
+    SideEffectHumanResolution, SideEffectReserveOutcome, SideEffectReserveRequest,
+    SideEffectStatus,
 };
 use khora_proto::{
     ClientInputPayload, Envelope, ErrCode, GovPolicy, NodeKind, OpCode, PROTOCOL_VERSION,
@@ -417,6 +418,37 @@ async fn p0_2_fencing_lost_ack_hub_restart_reconcile_and_cross_node_side_effect_
     assert_eq!(ack_inflight.op, OpCode::Ack);
     assert_eq!(ack_inflight.p["turn_id"], json!(tid_inflight));
     drop(ws_after_restart);
+
+    // Post-restart new turn MUST allocate a distinct turn ID (> tid1 and > tid_inflight) and
+    // complete cleanly without being swallowed by historical tid1 receipt!
+    let next_post_restart = engine2
+        .submit_client_input(
+            "admin_0",
+            ClientInputPayload {
+                space_id: "sp_ops".to_string(),
+                target_node_id: Some("n_win".to_string()),
+                input_type: 0,
+                content: "distinct post-restart job".to_string(),
+            },
+            now_ts + 51,
+        )
+        .expect("post-restart new dispatch");
+    assert_ne!(next_post_restart.payload.turn_id, tid1);
+    assert_ne!(next_post_restart.payload.turn_id, tid_inflight);
+    let mut next_done = done_payload.clone();
+    next_done.turn_id = next_post_restart.payload.turn_id.clone();
+    next_done.output = "distinct post-restart work done".to_string();
+    engine2
+        .handle_turn_done_with_flows("n_win", next_done, now_ts + 52)
+        .expect("post-restart turn done");
+    assert!(
+        engine2
+            .nodes()
+            .get_active_turn("n_win", &next_post_restart.payload.turn_id)
+            .is_err(),
+        "post-restart turn completion must settle and clear active_turns"
+    );
+
     server2.abort();
 
     // === Part 3: Cross-Node Side-Effect Idempotency ("副作用已完成、回执未送达") + Unknown Freeze ===
@@ -576,7 +608,7 @@ async fn p0_2_fencing_lost_ack_hub_restart_reconcile_and_cross_node_side_effect_
             "operation": "external_irreversible_publish",
             "space_id": "sp_ops",
             "payload": { "target": "prod-cdn", "release": "2.0" },
-            "safety": "non_idempotent_unknown_freeze",
+            "safety": RetrySafety::NonIdempotentUnknownFreeze as u8,
             "mode": "unknown_freeze",
             "freeze_reason": "socket_reset_before_http_response"
         })),
@@ -585,8 +617,8 @@ async fn p0_2_fencing_lost_ack_hub_restart_reconcile_and_cross_node_side_effect_
     assert_eq!(st, StatusCode::OK);
     assert_eq!(f1["executed"], json!(false));
     assert_eq!(
-        f1["disposition"],
-        json!("frozen_pending_human_verification")
+        f1["disposition_code"],
+        json!(SideEffectDispositionCode::FrozenPendingHumanVerification as u8)
     );
 
     // Retry on n_win AND failover to n_mac MUST BOTH refuse blind replay!
@@ -601,15 +633,15 @@ async fn p0_2_fencing_lost_ack_hub_restart_reconcile_and_cross_node_side_effect_
                 "operation": "external_irreversible_publish",
                 "space_id": "sp_ops",
                 "payload": { "target": "prod-cdn", "release": "2.0" },
-                "safety": "non_idempotent_unknown_freeze"
+                "safety": RetrySafety::NonIdempotentUnknownFreeze as u8
             })),
         )
         .await;
         assert_eq!(st, StatusCode::OK);
         assert_eq!(replay["executed"], json!(false));
         assert_eq!(
-            replay["disposition"],
-            json!("frozen_pending_human_verification")
+            replay["disposition_code"],
+            json!(SideEffectDispositionCode::FrozenPendingHumanVerification as u8)
         );
     }
 
@@ -620,14 +652,14 @@ async fn p0_2_fencing_lost_ack_hub_restart_reconcile_and_cross_node_side_effect_
         "/v1/effects/wire:transfer-77/resolve",
         "adm_p02",
         Some(json!({
-            "resolution": "confirm_not_applied_allow_retry"
+            "resolution": SideEffectHumanResolution::ConfirmNotAppliedAllowRetry as u8
         })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(
         res_val["record"]["status"],
-        json!("human_confirmed_not_applied")
+        json!(SideEffectStatus::HumanConfirmedNotApplied as u8)
     );
 
     // Now n_mac can execute cleanly ONCE!
@@ -641,14 +673,17 @@ async fn p0_2_fencing_lost_ack_hub_restart_reconcile_and_cross_node_side_effect_
             "operation": "external_irreversible_publish",
             "space_id": "sp_ops",
             "payload": { "target": "prod-cdn", "release": "2.0" },
-            "safety": "non_idempotent_unknown_freeze",
+            "safety": RetrySafety::NonIdempotentUnknownFreeze as u8,
             "external_ref": "cdn_200_ok"
         })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ok_exec["executed"], json!(true));
-    assert_eq!(ok_exec["record"]["status"], json!("committed"));
+    assert_eq!(
+        ok_exec["record"]["status"],
+        json!(SideEffectStatus::Committed as u8)
+    );
     assert_eq!(ok_exec["record"]["business_executions"], json!(1));
     assert_eq!(
         engine3.get_side_effect("wire:transfer-77").unwrap().status,
@@ -656,4 +691,340 @@ async fn p0_2_fencing_lost_ack_hub_restart_reconcile_and_cross_node_side_effect_
     );
     let _ = ErrCode::PermissionDenied;
     let _ = SideEffectHumanResolution::ConfirmCommitted;
+}
+
+async fn mcp_call_p02(
+    base_url: &str,
+    token: &str,
+    tool_name: &str,
+    args: Value,
+) -> (StatusCode, Value) {
+    http_json(
+        base_url,
+        "POST",
+        "/v1/mcp",
+        token,
+        Some(json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": tool_name,
+                "arguments": args
+            }
+        })),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn p0_2_real_entrypoints_idempotency_concurrency_cross_node_and_restart() {
+    let tmp = TempDirGuard::new("khora_p02_real_entries");
+    let db_path = tmp.path().join("hub_entries.db");
+    let (host1, engine1, state1, server1) = spawn_live_hub(&db_path).await;
+    let app1 = format!("http://{host1}");
+
+    let (mut ws_win, _) = connect_and_register(&host1, "n_win", "win_p02", Vec::new()).await;
+    let (_ws_mac, _) = connect_and_register(&host1, "n_mac", "mac_p02", Vec::new()).await;
+
+    // 1. Real HTTP POST /v1/input with Idempotency-Key header: concurrent duplicate calls produce strictly ONE turn & ONE op=202!
+    let client = reqwest::Client::new();
+    let url = format!("{app1}/v1/input");
+    let body = json!({
+        "space_id": "sp_ops",
+        "target_node_id": "n_win",
+        "input_type": 0,
+        "content": "idempotent http input"
+    });
+    let req_a = client
+        .post(&url)
+        .bearer_auth("adm_p02")
+        .header("Idempotency-Key", "http-input-key-1")
+        .json(&body)
+        .send();
+    let req_b = client
+        .post(&url)
+        .bearer_auth("adm_p02")
+        .header("Idempotency-Key", "http-input-key-1")
+        .json(&body)
+        .send();
+    let (resp_a, resp_b) = tokio::join!(req_a, req_b);
+    let resp_a = resp_a.expect("resp_a");
+    let resp_b = resp_b.expect("resp_b");
+    assert_eq!(resp_a.status(), StatusCode::OK);
+    assert_eq!(resp_b.status(), StatusCode::OK);
+    let ack_a: Value = resp_a.json().await.expect("json a");
+    let ack_b: Value = resp_b.json().await.expect("json b");
+    assert_eq!(ack_a["turn_id"], ack_b["turn_id"]);
+    let http_turn_id = ack_a["turn_id"].as_str().expect("tid").to_string();
+
+    // Only ONE op=202 TurnDispatch frame delivered to n_win!
+    let disp1 = tokio::time::timeout(Duration::from_secs(2), ws_win.next())
+        .await
+        .expect("disp1")
+        .expect("stream")
+        .expect("frame");
+    let disp_env: Envelope = match disp1 {
+        Message::Text(t) => serde_json::from_str(&t).unwrap(),
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(disp_env.op, OpCode::TurnDispatch);
+    assert_eq!(disp_env.p["turn_id"], json!(http_turn_id));
+    let extra = tokio::time::timeout(Duration::from_millis(120), ws_win.next()).await;
+    assert!(
+        extra.is_err(),
+        "duplicate HTTP /v1/input must NOT send a second op=202"
+    );
+
+    // 2. Real WS Client op=201 ClientInput with idempotency_key -> deduplicated!
+    let ws_client_url = format!("ws://{host1}/v1/ws/client?token=adm_p02");
+    let (mut ws_cli, _) = tokio_tungstenite::connect_async(&ws_client_url)
+        .await
+        .expect("ws client");
+    for seq in [1_u64, 2_u64] {
+        let env = Envelope {
+            v: PROTOCOL_VERSION,
+            op: OpCode::ClientInput,
+            seq,
+            ref_seq: None,
+            ts: state1.now_ts(),
+            p: json!({
+                "space_id": "sp_ops",
+                "target_node_id": "n_mac",
+                "input_type": 0,
+                "content": "idempotent ws input",
+                "idempotency_key": "ws-input-key-1"
+            }),
+        };
+        ws_cli
+            .send(Message::Text(serde_json::to_string(&env).unwrap().into()))
+            .await
+            .expect("send ws input");
+    }
+    let mut ws_tids = Vec::new();
+    while ws_tids.len() < 2 {
+        let m = tokio::time::timeout(Duration::from_secs(2), ws_cli.next())
+            .await
+            .expect("ws ack")
+            .expect("stream")
+            .expect("frame");
+        if let Message::Text(t) = m {
+            let e: Envelope = serde_json::from_str(&t).unwrap();
+            if e.op == OpCode::Ack {
+                ws_tids.push(e.p["turn_id"].as_str().unwrap().to_string());
+            }
+        }
+    }
+    assert_eq!(ws_tids[0], ws_tids[1]);
+
+    // 3. Real MCP /v1/mcp khora_space_post: concurrent same-node + cross-node retry -> strictly 1 space event!
+    let post_args = json!({
+        "space_id": "sp_ops",
+        "content": "mcp once across concurrency and nodes",
+        "idempotency_key": "mcp-post-key-1"
+    });
+    let (r1, r2) = tokio::join!(
+        mcp_call_p02(&app1, "win_p02", "khora_space_post", post_args.clone()),
+        mcp_call_p02(&app1, "win_p02", "khora_space_post", post_args.clone()),
+    );
+    assert_eq!(r1.0, StatusCode::OK);
+    assert_eq!(r2.0, StatusCode::OK);
+    assert_eq!(r1.1["result"]["isError"], json!(false));
+    assert_eq!(r2.1["result"]["isError"], json!(false));
+    assert_eq!(
+        r1.1["result"]["structuredContent"]["event_id"],
+        r2.1["result"]["structuredContent"]["event_id"]
+    );
+    // Cross-node retry from n_mac with same idempotency_key
+    let (st_mac, r_mac) =
+        mcp_call_p02(&app1, "mac_p02", "khora_space_post", post_args.clone()).await;
+    assert_eq!(st_mac, StatusCode::OK);
+    assert_eq!(r_mac["result"]["isError"], json!(false));
+    assert_eq!(
+        r_mac["result"]["structuredContent"]["idempotent_replay"],
+        json!(true)
+    );
+    assert_eq!(
+        r_mac["result"]["structuredContent"]["event_id"],
+        r1.1["result"]["structuredContent"]["event_id"]
+    );
+
+    // 4. Real MCP /v1/mcp khora_speak with idempotency_key -> strictly 1 event!
+    let speak_args = json!({
+        "space_id": "sp_ops",
+        "content": "mcp speak once",
+        "expect_reply": false,
+        "idempotency_key": "mcp-speak-key-1"
+    });
+    let (_, sp1) = mcp_call_p02(&app1, "win_p02", "khora_speak", speak_args.clone()).await;
+    let (_, sp2) = mcp_call_p02(&app1, "mac_p02", "khora_speak", speak_args.clone()).await;
+    assert_eq!(sp1["result"]["isError"], json!(false));
+    assert_eq!(sp2["result"]["isError"], json!(false));
+    assert_eq!(
+        sp1["result"]["structuredContent"]["event_id"],
+        sp2["result"]["structuredContent"]["event_id"]
+    );
+    assert_eq!(
+        sp2["result"]["structuredContent"]["idempotent_replay"],
+        json!(true)
+    );
+
+    // 5. Restart Hub on same SQLite DB -> replay of BOTH HTTP /v1/input and MCP khora_space_post still deduplicated!
+    drop(ws_win);
+    drop(ws_cli);
+    server1.abort();
+    drop(state1);
+    drop(engine1);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let (host2, engine2, _state2, server2) = spawn_live_hub(&db_path).await;
+    let app2 = format!("http://{host2}");
+    let (_ws_win2, _) = connect_and_register(&host2, "n_win", "win_p02", Vec::new()).await;
+
+    let resp_after_restart = client
+        .post(format!("{app2}/v1/input"))
+        .bearer_auth("adm_p02")
+        .header("Idempotency-Key", "http-input-key-1")
+        .json(&body)
+        .send()
+        .await
+        .expect("post after restart");
+    assert_eq!(resp_after_restart.status(), StatusCode::OK);
+    let ack_after_restart: Value = resp_after_restart.json().await.expect("json");
+    assert_eq!(ack_after_restart["turn_id"], json!(http_turn_id));
+
+    let (_, r_post_restart) = mcp_call_p02(&app2, "win_p02", "khora_space_post", post_args).await;
+    assert_eq!(r_post_restart["result"]["isError"], json!(false));
+    assert_eq!(
+        r_post_restart["result"]["structuredContent"]["idempotent_replay"],
+        json!(true)
+    );
+
+    let post_count = engine2
+        .poll_space_events("n_win", TokenRole::Node, "sp_ops", None, 50)
+        .expect("poll")
+        .into_iter()
+        .filter(|e| e.payload.get("delta") == Some(&json!("mcp once across concurrency and nodes")))
+        .count();
+    assert_eq!(
+        post_count, 1,
+        "MCP khora_space_post must persist strictly 1 event across concurrency, node switch, and restart"
+    );
+
+    let speak_count = engine2
+        .poll_space_events("n_win", TokenRole::Node, "sp_ops", None, 50)
+        .expect("poll")
+        .into_iter()
+        .filter(|e| e.payload.get("delta") == Some(&json!("mcp speak once")))
+        .count();
+    assert_eq!(
+        speak_count, 1,
+        "MCP khora_speak must persist strictly 1 event"
+    );
+
+    server2.abort();
+}
+
+#[tokio::test]
+async fn p0_2_storage_write_failure_fault_injection_propagates_error_and_rolls_back() {
+    let tmp = TempDirGuard::new("khora_p02_fault_inj");
+    let db_path = tmp.path().join("hub_fault.db");
+    let (host, engine, _state, server) = spawn_live_hub(&db_path).await;
+    let (_ws, _) = connect_and_register(&host, "n_win", "win_p02", Vec::new()).await;
+    let now_ts = 1_797_950_000_i64;
+
+    // Reserve a key normally first so we can also test commit_side_effect write failure
+    let req_ok = SideEffectReserveRequest {
+        idempotency_key: "fault-commit-key".to_string(),
+        operation: "simulated_publish".to_string(),
+        node_id: "n_win".to_string(),
+        turn_id: None,
+        space_id: Some("sp_ops".to_string()),
+        payload: json!({ "v": 1 }),
+        safety: RetrySafety::NonIdempotentUnknownFreeze,
+    };
+    assert!(matches!(
+        engine
+            .reserve_side_effect(&req_ok, now_ts)
+            .expect("reserve"),
+        SideEffectReserveOutcome::ProceedExecute { .. }
+    ));
+
+    // Inject persistent storage write failure!
+    engine.set_ext_write_fault_injection(true);
+
+    // 1. reserve_side_effect must FAIL (not silently succeed) and roll back in-memory ledger!
+    let req_fail = SideEffectReserveRequest {
+        idempotency_key: "fault-reserve-key".to_string(),
+        operation: "simulated_publish".to_string(),
+        node_id: "n_win".to_string(),
+        turn_id: None,
+        space_id: Some("sp_ops".to_string()),
+        payload: json!({ "v": 2 }),
+        safety: RetrySafety::NonIdempotentUnknownFreeze,
+    };
+    assert_eq!(
+        engine.reserve_side_effect(&req_fail, now_ts + 1),
+        Err(ErrCode::InternalError)
+    );
+    assert!(
+        engine.get_side_effect("fault-reserve-key").is_none(),
+        "failed reserve must roll back in-memory ledger"
+    );
+
+    // 2. commit_side_effect must FAIL and NOT falsely mark in-memory record Committed!
+    assert_eq!(
+        engine.commit_side_effect(
+            "fault-commit-key",
+            Some("ext_1".to_string()),
+            json!({}),
+            now_ts + 2
+        ),
+        Err(ErrCode::InternalError)
+    );
+    assert_eq!(
+        engine.get_side_effect("fault-commit-key").unwrap().status,
+        SideEffectStatus::InFlight,
+        "failed commit must roll back status to InFlight"
+    );
+
+    // 3. submit_client_input_idempotent must FAIL and NOT leave orphaned active turn!
+    assert_eq!(
+        engine.submit_client_input_idempotent(
+            "admin_0",
+            ClientInputPayload {
+                space_id: "sp_ops".to_string(),
+                target_node_id: Some("n_win".to_string()),
+                input_type: 0,
+                content: "should fail on storage error".to_string(),
+            },
+            "fault-disp-key",
+            now_ts + 3,
+        ),
+        Err(ErrCode::InternalError)
+    );
+    assert!(
+        engine
+            .nodes()
+            .get_node("n_win")
+            .unwrap()
+            .unwrap()
+            .active_turns
+            .is_empty(),
+        "failed persistence must not leave active turn"
+    );
+
+    // Clear fault injection -> normal commit succeeds cleanly!
+    engine.set_ext_write_fault_injection(false);
+    let committed = engine
+        .commit_side_effect(
+            "fault-commit-key",
+            Some("ext_1".to_string()),
+            json!({ "ok": true }),
+            now_ts + 10,
+        )
+        .expect("commit succeeds once storage recovers");
+    assert_eq!(committed.status, SideEffectStatus::Committed);
+
+    server.abort();
 }

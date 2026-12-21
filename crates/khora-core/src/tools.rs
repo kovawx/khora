@@ -170,7 +170,11 @@ impl ApprovalGate {
     ) -> Result<(), ErrCode> {
         let mut state = self.write_state()?;
         state.space_allowlist.insert(
-            (node_id.to_string(), space_id.to_string(), tool_id.to_string()),
+            (
+                node_id.to_string(),
+                space_id.to_string(),
+                tool_id.to_string(),
+            ),
             expires_at,
         );
         Ok(())

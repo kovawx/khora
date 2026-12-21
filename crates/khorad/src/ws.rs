@@ -195,6 +195,12 @@ fn process_node_frame(
                 .get("in_flight_turn_ids")
                 .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok())
                 .unwrap_or_default();
+            let recovery_protocol_version = env
+                .p
+                .get("recovery_protocol_version")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|v| u8::try_from(v).ok())
+                .unwrap_or(0);
             let req: RegisterPayload = match serde_json::from_value(env.p) {
                 Ok(v) => v,
                 Err(err) => {
@@ -207,6 +213,9 @@ fn process_node_frame(
             let node_id = req.node_id.clone();
             match state.engine().handle_node_register(req, now_ts) {
                 Ok(welcome) => {
+                    state
+                        .engine()
+                        .set_node_recovery_protocol_version(&node_id, recovery_protocol_version);
                     let epoch = state
                         .engine()
                         .next_node_session_epoch(&node_id)
@@ -470,6 +479,45 @@ fn process_node_frame(
                 Err(err) => Err(err),
             }
         }
+        OpCode::NodeControl => {
+            let Some(active_id) = bound_node_id.as_deref() else {
+                return Some(state.build_error_envelope(Some(env.seq), ErrCode::PermissionDenied));
+            };
+            if !state.is_active_node_conn(active_id, conn_id) {
+                return Some(state.build_error_envelope(Some(env.seq), ErrCode::PermissionDenied));
+            }
+            let action = env
+                .p
+                .get("action")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            if action != "recover_turn_result" {
+                return Some(state.build_error_envelope(Some(env.seq), ErrCode::InvalidPayload));
+            }
+            let conf: khora_core::TurnRecoveryConfirmation = match serde_json::from_value(env.p) {
+                Ok(v) => v,
+                Err(err) => {
+                    tracing::warn!(op = 107, error = %err, "ws_node_recovery_confirm_parse_failed");
+                    return Some(
+                        state.build_error_envelope(Some(env.seq), ErrCode::InvalidPayload),
+                    );
+                }
+            };
+            let tid = conf.target_turn_id.clone();
+            match state.confirm_stalled_turn_recovery(active_id, active_id, &conf, now_ts) {
+                Ok(_) => state.build_envelope(
+                    OpCode::Ack,
+                    Some(env.seq),
+                    &AckPayload {
+                        turn_id: Some(tid),
+                        node_id: Some(active_id.to_string()),
+                        space_id: None,
+                        status_code: 0,
+                    },
+                ),
+                Err(err) => Err(err),
+            }
+        }
         OpCode::Ack => return None,
         OpCode::MemSearchReq => {
             let Some(active_id) = bound_node_id.as_deref() else {
@@ -687,6 +735,13 @@ fn process_client_frame(state: &Arc<HubState>, principal: &Principal, raw: &str)
     let now_ts = state.now_ts();
     let result = match env.op {
         OpCode::ClientInput => {
+            let idem_key = env
+                .p
+                .get("idempotency_key")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             let input: ClientInputPayload = match serde_json::from_value(env.p) {
                 Ok(v) => v,
                 Err(err) => {
@@ -695,15 +750,15 @@ fn process_client_frame(state: &Arc<HubState>, principal: &Principal, raw: &str)
                 }
             };
             state
-                .submit_and_dispatch(&principal.id, input)
-                .and_then(|dispatch| {
+                .submit_and_dispatch_idempotent(&principal.id, input, idem_key.as_deref())
+                .and_then(|out| {
                     state.build_envelope(
                         OpCode::Ack,
                         Some(env.seq),
                         &AckPayload {
-                            turn_id: Some(dispatch.payload.turn_id),
-                            node_id: Some(dispatch.target_node_id),
-                            space_id: Some(dispatch.payload.space_id),
+                            turn_id: Some(out.turn_id),
+                            node_id: out.node_id,
+                            space_id: out.space_id,
                             status_code: 0,
                         },
                     )

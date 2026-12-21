@@ -1,61 +1,254 @@
 //! P0-1 Execution State Classification & Evidence-Based Stuck-Turn Recovery.
 //!
 //! Platform- and provider-agnostic diagnostics allowing operators and watchdogs to distinguish:
-//! - `model_waiting` (LLM reasoning / waiting for model output)
-//! - `command_executing` (short/general command execution with active child process)
-//! - `build_testing` (long-running compile / test command, even when silent for >40m)
-//! - `approval_waiting` (paused waiting for human/policy approval)
-//! - `sleep_waking` (within post-sleep wake grace window)
-//! - `telemetry_lost` (missing or stale telemetry — insufficient evidence to auto-recover)
-//! - `truly_stalled` (sufficient positive evidence that a turn is stuck, e.g., command exited
-//!   with code 0 and 0 active child processes, yet turn never terminated past declared window)
+//! - `Idle` (0)
+//! - `ModelWaiting` (1)
+//! - `CommandExecuting` (2)
+//! - `BuildTesting` (3) — long-running compile/test command, even when silent for >40m
+//! - `ApprovalWaiting` (4)
+//! - `SleepWaking` (5) — within post-sleep wake grace window
+//! - `TelemetryLost` (6) — missing or stale process/heartbeat telemetry (insufficient evidence)
+//! - `TrulyStalled` (7) — sufficient positive evidence that a turn is stuck
 //!
 //! Hard invariants:
-//! 1. Command exit code (`command_exit_code`) and turn outcome (`turn_outcome`) are ALWAYS stored
+//! 1. Pure numeric enum wire serialization (`#[repr(u8)]` / `#[repr(u16)]`), zero presentation strings.
+//! 2. Command exit code (`command_exit_code`) and turn outcome (`turn_outcome`) are ALWAYS stored
 //!    and reported separately — a hung turn after exit code 0 is NEVER misclassified as a test failure.
-//! 2. Within a declared stall window, at most ONE alert is emitted per stalled turn.
-//! 3. Auto-recovery ONLY targets the specific stuck `turn_id` when evidence is sufficient AND
-//!    no fresh progress arrived right before recovery AND recovery attempts are within limit.
-//! 4. Silent long builds, approval waits, sleep/wake grace, telemetry loss, and last-moment new
-//!    progress produce ZERO false kills; insufficient evidence or exhausted attempts escalate to human.
+//! 3. Process telemetry freshness is tracked independently of plain heartbeats; a plain heartbeat
+//!    NEVER refreshes stale process evidence.
+//! 4. Fresh forward progress (`progress_seq` advance or `TurnChunk`) restarts the silence window.
+//! 5. Targeted turn recovery is strictly two-phase: Hub requests `recover_turn` with explicit
+//!    `target_turn_id` + `recovery_request_id` + `expected_progress_seq` ONLY to a connected,
+//!    capable node, and NEVER releases occupancy or unlocks downstream until the node explicitly
+//!    confirms `RecoveryConfirmationCode::TargetStopped`. Disconnected/legacy/failed/unknown cases
+//!    escalate to human without releasing occupancy.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use khora_proto::{ErrCode, LifecycleState, PhaseCode, ReasonCode};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 use crate::node_registry::{NodeRecord, PendingTurn};
 
 pub const RELIABILITY_EXT_NS: &str = "khora.reliability";
 pub const RECOVERY_AUDIT_EXT_KEY: &str = "turn_recovery_audit";
+/// `NodeContract.protocol_caps` bit advertising support for targeted single-turn recovery
+/// (`op=107 action="recover_turn"` with explicit `target_turn_id` + `recover_turn_result` confirmation).
+pub const PROTOCOL_CAP_TARGETED_TURN_RECOVERY: u64 = 1 << 0;
 const MAX_RECOVERY_AUDIT_ENTRIES: usize = 200;
 
-/// Operator-visible fine-grained execution classification for a node or active turn.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ExecutionActivityKind {
-    Idle,
-    ModelWaiting,
-    CommandExecuting,
-    BuildTesting,
-    ApprovalWaiting,
-    SleepWaking,
-    TelemetryLost,
-    TrulyStalled,
+macro_rules! impl_numeric_enum_u8 {
+    ($ty:ident { $($variant:ident = $val:expr),+ $(,)? }) => {
+        impl TryFrom<u8> for $ty {
+            type Error = ErrCode;
+            fn try_from(v: u8) -> Result<Self, Self::Error> {
+                match v {
+                    $($val => Ok(Self::$variant),)+
+                    _ => Err(ErrCode::InvalidPayload),
+                }
+            }
+        }
+
+        impl Serialize for $ty {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                serializer.serialize_u8(*self as u8)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let raw = u8::deserialize(deserializer)?;
+                Self::try_from(raw)
+                    .map_err(|_| serde::de::Error::custom(format!("invalid numeric code {raw}")))
+            }
+        }
+    };
 }
 
-/// Turn-level conclusion, strictly decoupled from any command's process exit code.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum TurnOutcome {
-    Running,
-    Completed,
-    Failed,
-    RecoveredFromStall,
-    EscalatedToHuman,
-    Cancelled,
+macro_rules! impl_numeric_enum_u16 {
+    ($ty:ident { $($variant:ident = $val:expr),+ $(,)? }) => {
+        impl TryFrom<u16> for $ty {
+            type Error = ErrCode;
+            fn try_from(v: u16) -> Result<Self, Self::Error> {
+                match v {
+                    $($val => Ok(Self::$variant),)+
+                    _ => Err(ErrCode::InvalidPayload),
+                }
+            }
+        }
+
+        impl Serialize for $ty {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                serializer.serialize_u16(*self as u16)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let raw = u16::deserialize(deserializer)?;
+                Self::try_from(raw)
+                    .map_err(|_| serde::de::Error::custom(format!("invalid numeric code {raw}")))
+            }
+        }
+    };
 }
+
+/// Pure-numeric fine-grained execution classification for a node or active turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ExecutionActivityKind {
+    Idle = 0,
+    ModelWaiting = 1,
+    CommandExecuting = 2,
+    BuildTesting = 3,
+    ApprovalWaiting = 4,
+    SleepWaking = 5,
+    TelemetryLost = 6,
+    TrulyStalled = 7,
+}
+
+impl_numeric_enum_u8!(ExecutionActivityKind {
+    Idle = 0,
+    ModelWaiting = 1,
+    CommandExecuting = 2,
+    BuildTesting = 3,
+    ApprovalWaiting = 4,
+    SleepWaking = 5,
+    TelemetryLost = 6,
+    TrulyStalled = 7,
+});
+
+/// Pure-numeric turn-level conclusion, strictly decoupled from any command's process exit code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum TurnOutcome {
+    Running = 0,
+    Completed = 1,
+    Failed = 2,
+    RecoveredFromStall = 3,
+    EscalatedToHuman = 4,
+    Cancelled = 5,
+    RecoveryPendingConfirmation = 6,
+}
+
+impl_numeric_enum_u8!(TurnOutcome {
+    Running = 0,
+    Completed = 1,
+    Failed = 2,
+    RecoveredFromStall = 3,
+    EscalatedToHuman = 4,
+    Cancelled = 5,
+    RecoveryPendingConfirmation = 6,
+});
+
+/// Pure-numeric rule code explaining why a turn received its classification or outcome.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u16)]
+pub enum ExecutionRuleCode {
+    ModelWaitingActive = 100,
+    ReportedCommandExecuting = 101,
+    ReportedBuildTesting = 102,
+    ActiveCommandChildProcess = 110,
+    ActiveBuildOrTestChildProcess = 111,
+    PostCommandSettling = 120,
+    FreshProgressResetSilenceWindow = 121,
+    ApprovalPending = 200,
+    SleepWakeGrace = 201,
+    TelemetryStaleOrLost = 300,
+    ProcessTelemetryStaleAfterPlainHeartbeat = 301,
+    PostCommandExitZeroChildrenHung = 400,
+    ExplicitStalledZeroChildren = 401,
+    LongSilenceInsufficientEvidence = 402,
+    TurnDoneReceived = 500,
+    RecoveryConfirmedTargetStopped = 501,
+}
+
+impl_numeric_enum_u16!(ExecutionRuleCode {
+    ModelWaitingActive = 100,
+    ReportedCommandExecuting = 101,
+    ReportedBuildTesting = 102,
+    ActiveCommandChildProcess = 110,
+    ActiveBuildOrTestChildProcess = 111,
+    PostCommandSettling = 120,
+    FreshProgressResetSilenceWindow = 121,
+    ApprovalPending = 200,
+    SleepWakeGrace = 201,
+    TelemetryStaleOrLost = 300,
+    ProcessTelemetryStaleAfterPlainHeartbeat = 301,
+    PostCommandExitZeroChildrenHung = 400,
+    ExplicitStalledZeroChildren = 401,
+    LongSilenceInsufficientEvidence = 402,
+    TurnDoneReceived = 500,
+    RecoveryConfirmedTargetStopped = 501,
+});
+
+/// Pure-numeric outcome of evaluating, requesting, or confirming targeted stuck-turn recovery.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum RecoveryActionOutcome {
+    RecoveredTargetTurn = 1,
+    RequestedPendingConfirmation = 2,
+    AbortedNewProgress = 3,
+    BlockedNotStalled = 4,
+    EscalatedInsufficientEvidence = 5,
+    EscalatedAttemptLimitReached = 6,
+    EscalatedNodeUnavailable = 7,
+    EscalatedNodeUnsupported = 8,
+    EscalatedDeliveryFailed = 9,
+    EscalatedConfirmTimeout = 10,
+    EscalatedUnknownState = 11,
+    TargetAlreadyFinished = 12,
+}
+
+impl_numeric_enum_u8!(RecoveryActionOutcome {
+    RecoveredTargetTurn = 1,
+    RequestedPendingConfirmation = 2,
+    AbortedNewProgress = 3,
+    BlockedNotStalled = 4,
+    EscalatedInsufficientEvidence = 5,
+    EscalatedAttemptLimitReached = 6,
+    EscalatedNodeUnavailable = 7,
+    EscalatedNodeUnsupported = 8,
+    EscalatedDeliveryFailed = 9,
+    EscalatedConfirmTimeout = 10,
+    EscalatedUnknownState = 11,
+    TargetAlreadyFinished = 12,
+});
+
+/// Pure-numeric explicit confirmation code returned by an execution node after handling
+/// `op=107 action="recover_turn"` (NEVER inferred from a generic `op=900` ACK).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum RecoveryConfirmationCode {
+    TargetStopped = 1,
+    AbortedNewProgress = 2,
+    TargetAlreadyFinished = 3,
+    TargetNotFoundOrUnknown = 4,
+    UnsupportedAction = 5,
+    StopFailed = 6,
+}
+
+impl_numeric_enum_u8!(RecoveryConfirmationCode {
+    TargetStopped = 1,
+    AbortedNewProgress = 2,
+    TargetAlreadyFinished = 3,
+    TargetNotFoundOrUnknown = 4,
+    UnsupportedAction = 5,
+    StopFailed = 6,
+});
 
 /// Optional execution telemetry sample sent by a node via `op=103` (`execution` field)
 /// or `POST /v1/nodes/{node_id}/telemetry`.
@@ -74,7 +267,7 @@ pub struct ExecutionTelemetry {
     /// Unix timestamp (sec) when the most recent command exited.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_command_finished_at: Option<i64>,
-    /// Optional short sanitized label of the running or last command (e.g., `"cargo test"`).
+    /// Optional short sanitized label of the running or last command.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub command_label: Option<String>,
     /// Monotonically increasing progress counter incremented on genuine forward progress.
@@ -92,13 +285,13 @@ pub struct ExecutionTelemetry {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StallPolicyConfig {
     /// Post-command silence window (sec) after a command exits with 0 active child processes
-    /// before declaring `truly_stalled`.
+    /// before declaring `TrulyStalled`.
     pub post_command_stall_sec: u64,
     /// General model/turn silence threshold (sec) used for human alerting when no child process is active.
     pub generic_stall_alert_sec: u64,
-    /// Maximum age (sec) of node heartbeat/telemetry before declaring `telemetry_lost`.
+    /// Maximum age (sec) of node heartbeat or process telemetry before declaring `TelemetryLost`.
     pub telemetry_stale_sec: u64,
-    /// Post-sleep wake grace window (sec) during which turns are classified `sleep_waking` (never killed).
+    /// Post-sleep wake grace window (sec) during which turns are classified `SleepWaking` (never killed).
     pub wake_grace_sec: u64,
     /// Maximum automatic recoveries allowed per turn before escalating to human.
     pub max_recovery_attempts_per_turn: u32,
@@ -106,6 +299,14 @@ pub struct StallPolicyConfig {
     pub max_recovery_attempts_per_node: u32,
     /// Sliding window (sec) for per-node recovery rate limiting.
     pub node_recovery_window_sec: u64,
+    /// Maximum seconds to wait for explicit node confirmation of a `recover_turn` request before
+    /// escalating to human (occupancy remains held until explicit confirmation or manual override).
+    #[serde(default = "default_recovery_confirm_timeout_sec")]
+    pub recovery_confirm_timeout_sec: u64,
+}
+
+const fn default_recovery_confirm_timeout_sec() -> u64 {
+    60
 }
 
 impl Default for StallPolicyConfig {
@@ -118,19 +319,26 @@ impl Default for StallPolicyConfig {
             max_recovery_attempts_per_turn: 2,
             max_recovery_attempts_per_node: 5,
             node_recovery_window_sec: 3_600,
+            recovery_confirm_timeout_sec: default_recovery_confirm_timeout_sec(),
         }
     }
 }
 
-/// Structured evidence explaining WHY a turn/node received its current classification.
+/// Structured, numeric-coded evidence explaining WHY a turn/node received its classification.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExecutionDecisionBasis {
     pub lifecycle_state: u8,
     pub reason_code: u16,
     pub last_activity_ts: i64,
+    pub last_heartbeat_ts: i64,
     pub last_telemetry_ts: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_process_telemetry_ts: Option<i64>,
     pub silence_sec: i64,
+    pub heartbeat_age_sec: i64,
     pub telemetry_age_sec: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub process_telemetry_age_sec: Option<i64>,
     pub active_child_processes: Option<u32>,
     pub last_command_exit_code: Option<i32>,
     pub last_command_finished_at: Option<i64>,
@@ -139,11 +347,10 @@ pub struct ExecutionDecisionBasis {
     pub within_wake_grace: bool,
     pub progress_seq: u64,
     pub sufficient_evidence_for_recovery: bool,
-    pub rule_matched: String,
-    pub explanation: String,
+    pub rule_code: ExecutionRuleCode,
 }
 
-/// Diagnostic snapshot for a single active (or recently terminated) turn.
+/// Diagnostic snapshot for a single active turn.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnExecutionView {
     pub node_id: String,
@@ -155,6 +362,7 @@ pub struct TurnExecutionView {
     pub command_label: Option<String>,
     pub turn_outcome: TurnOutcome,
     pub recovery_attempts: u32,
+    pub pending_recovery_request_id: Option<String>,
     pub escalated_to_human: bool,
     pub alert_emitted: bool,
     pub decision_basis: ExecutionDecisionBasis,
@@ -167,6 +375,7 @@ pub struct NodeExecutionView {
     pub lifecycle_state: LifecycleState,
     pub reason_code: ReasonCode,
     pub activity: ExecutionActivityKind,
+    pub supports_targeted_recovery: bool,
     pub last_activity_ts: i64,
     pub last_heartbeat_ts: i64,
     pub last_telemetry_ts: i64,
@@ -187,22 +396,41 @@ pub struct TurnOutcomeRecord {
     pub status_code: Option<u16>,
     pub recovery_attempts: u32,
     pub escalated_to_human: bool,
-    pub decision_rule: String,
+    pub decision_rule_code: ExecutionRuleCode,
     pub recorded_at: i64,
 }
 
-/// Outcome of attempting targeted stuck-turn recovery on a specific `turn_id`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum RecoveryActionOutcome {
-    RecoveredTargetTurn,
-    AbortedNewProgress,
-    BlockedNotStalled,
-    EscalatedInsufficientEvidence,
-    EscalatedAttemptLimitReached,
+/// Pending targeted recovery awaiting explicit node confirmation (`RecoveryConfirmationCode::TargetStopped`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PendingTurnRecovery {
+    pub recovery_request_id: String,
+    pub actor_id: String,
+    pub node_id: String,
+    pub turn_id: String,
+    pub space_id: String,
+    pub expected_progress_seq: u64,
+    pub reset_subtask: bool,
+    pub command_exit_code: Option<i32>,
+    pub command_label: Option<String>,
+    pub decision_rule_code: ExecutionRuleCode,
+    pub requested_at: i64,
 }
 
-/// Persisted audit record for every recovery evaluation or action.
+/// Explicit recovery confirmation reported by the execution node to Hub.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnRecoveryConfirmation {
+    pub recovery_request_id: String,
+    pub target_turn_id: String,
+    pub result_code: RecoveryConfirmationCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_progress_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_child_processes: Option<u32>,
+}
+
+/// Persisted audit record for every recovery evaluation, request, or confirmation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnRecoveryAuditRecord {
     pub audit_id: String,
@@ -210,6 +438,8 @@ pub struct TurnRecoveryAuditRecord {
     pub actor_id: String,
     pub node_id: String,
     pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_request_id: Option<String>,
     pub activity: ExecutionActivityKind,
     pub outcome: RecoveryActionOutcome,
     pub command_exit_code: Option<i32>,
@@ -217,13 +447,17 @@ pub struct TurnRecoveryAuditRecord {
     pub recovery_attempt_number: u32,
     pub escalated_to_human: bool,
     pub decision_basis: ExecutionDecisionBasis,
-    pub note: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
 }
 
-/// Result of a targeted single-turn recovery check/execution.
+/// Result of a targeted single-turn recovery request or confirmation.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TurnRecoveryResult {
     pub recovered: bool,
+    pub pending_confirmation: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_request_id: Option<String>,
     pub outcome: RecoveryActionOutcome,
     pub node_id: String,
     pub turn_id: String,
@@ -256,9 +490,12 @@ struct TurnTelemetryState {
     command_label: Option<String>,
     progress_seq: u64,
     last_progress_ts: i64,
-    last_telemetry_ts: i64,
+    /// Timestamp of the last execution/process telemetry sample for this turn.
+    /// NEVER refreshed by plain `HeartbeatPayload`!
+    last_process_telemetry_ts: Option<i64>,
     last_wake_ts: Option<i64>,
     recovery_attempts: u32,
+    pending_recovery: Option<PendingTurnRecovery>,
     escalated_to_human: bool,
     alerted: bool,
 }
@@ -268,18 +505,22 @@ struct ExecutionTrackerState {
     policy: StallPolicyConfig,
     /// Per `(node_id, turn_id)` live telemetry & progress tracking.
     turns: HashMap<(String, String), TurnTelemetryState>,
-    /// Per `node_id` latest wake timestamp and latest telemetry timestamp.
+    /// Per `node_id` latest wake timestamp, plain heartbeat timestamp, and process telemetry timestamp.
     node_wake_ts: HashMap<String, i64>,
-    node_telemetry_ts: HashMap<String, i64>,
-    /// Per `node_id` timestamps of executed auto-recoveries (for sliding-window rate limit).
+    node_heartbeat_ts: HashMap<String, i64>,
+    node_process_telemetry_ts: HashMap<String, i64>,
+    /// Per `node_id` advertised recovery protocol version (`>= 1` supports targeted turn recovery).
+    node_recovery_protocol_version: HashMap<String, u8>,
+    /// Per `node_id` timestamps of confirmed auto-recoveries (for sliding-window rate limit).
     node_recovery_history: HashMap<String, Vec<i64>>,
-    /// Alerted `(turn_id, window_tag)` keys ensuring single alert per declared window.
+    /// Alerted `turn_id` keys ensuring single alert per declared stall window.
     alerted_turns: HashSet<String>,
     /// Preserved terminal/recovered turn outcomes (decoupling command_exit_code from turn_outcome).
     outcomes: HashMap<String, TurnOutcomeRecord>,
     /// Append-only (bounded) recovery audit log.
     audit_log: Vec<TurnRecoveryAuditRecord>,
     audit_seq: u64,
+    request_seq: u64,
 }
 
 /// Thread-safe execution diagnostics & stuck-turn recovery tracker owned by `HubEngine`.
@@ -315,6 +556,38 @@ impl ExecutionTracker {
         Ok(())
     }
 
+    /// Records the targeted recovery protocol version advertised by a node on `op=101 NodeRegister`.
+    pub fn set_node_recovery_protocol_version(&self, node_id: &str, version: u8) {
+        if let Ok(mut state) = self.write_state() {
+            if version == 0 {
+                state.node_recovery_protocol_version.remove(node_id);
+            } else {
+                state
+                    .node_recovery_protocol_version
+                    .insert(node_id.to_string(), version);
+            }
+        }
+    }
+
+    /// Returns `true` if `rec` advertises targeted turn recovery support either via
+    /// `NodeContract.protocol_caps & PROTOCOL_CAP_TARGETED_TURN_RECOVERY` or via
+    /// `recovery_protocol_version >= 1` during `op=101` registration.
+    #[must_use]
+    pub fn node_supports_targeted_recovery(&self, rec: &NodeRecord) -> bool {
+        if (rec.meta.contract.protocol_caps & PROTOCOL_CAP_TARGETED_TURN_RECOVERY) != 0 {
+            return true;
+        }
+        self.inner
+            .read()
+            .ok()
+            .and_then(|g| {
+                g.node_recovery_protocol_version
+                    .get(&rec.meta.node_id)
+                    .copied()
+            })
+            .is_some_and(|v| v >= 1)
+    }
+
     /// Hydrates persisted recovery audit records from storage on startup.
     pub fn hydrate_audit_log(&self, records: Vec<TurnRecoveryAuditRecord>) {
         if let Ok(mut state) = self.write_state() {
@@ -334,12 +607,17 @@ impl ExecutionTracker {
             entry.reported_activity = Some(ExecutionActivityKind::ModelWaiting);
             entry.progress_seq = entry.progress_seq.max(1);
             entry.last_progress_ts = now_ts;
-            entry.last_telemetry_ts = now_ts;
-            state.node_telemetry_ts.insert(node_id.to_string(), now_ts);
+            entry.pending_recovery = None;
+            state
+                .node_heartbeat_ts
+                .entry(node_id.to_string())
+                .and_modify(|ts| *ts = (*ts).max(now_ts))
+                .or_insert(now_ts);
         }
     }
 
     /// Records a streaming `TurnChunk` as fresh forward progress and refines inferred activity.
+    /// Restarts the silence window without refreshing stale process-child telemetry.
     pub fn on_turn_chunk(
         &self,
         node_id: &str,
@@ -355,7 +633,6 @@ impl ExecutionTracker {
                 .or_default();
             entry.progress_seq = entry.progress_seq.saturating_add(1);
             entry.last_progress_ts = entry.last_progress_ts.max(now_ts);
-            entry.last_telemetry_ts = entry.last_telemetry_ts.max(now_ts);
             if phase_code == PhaseCode::ToolExec {
                 let inferred = classify_command_label(delta);
                 if entry.reported_activity.is_none()
@@ -371,11 +648,11 @@ impl ExecutionTracker {
             {
                 entry.reported_activity = Some(ExecutionActivityKind::ModelWaiting);
             }
-            // Clear stale alert flag once genuine new progress arrives.
+            // Fresh progress invalidates prior stall alert and any unconfirmed recovery request.
             entry.alerted = false;
             state.alerted_turns.remove(turn_id);
             state
-                .node_telemetry_ts
+                .node_heartbeat_ts
                 .entry(node_id.to_string())
                 .and_modify(|ts| *ts = (*ts).max(now_ts))
                 .or_insert(now_ts);
@@ -391,42 +668,50 @@ impl ExecutionTracker {
                 .and_modify(|ts| *ts = (*ts).max(wake_ts))
                 .or_insert(wake_ts);
             state
-                .node_telemetry_ts
+                .node_heartbeat_ts
                 .entry(node_id.to_string())
                 .and_modify(|ts| *ts = (*ts).max(wake_ts))
                 .or_insert(wake_ts);
         }
     }
 
-    /// Records heartbeat receipt (keeps telemetry fresh even for legacy nodes without `execution`).
+    /// Records heartbeat receipt. Plain heartbeats ONLY update `node_heartbeat_ts` and MUST NEVER
+    /// refresh per-turn `last_process_telemetry_ts` (preventing stale process evidence reuse).
     pub fn on_heartbeat(&self, node_id: &str, telemetry: Option<&ExecutionTelemetry>, now_ts: i64) {
-        if let Some(tel) = telemetry {
-            self.ingest_telemetry(node_id, tel, now_ts);
-            return;
-        }
         if let Ok(mut state) = self.write_state() {
             state
-                .node_telemetry_ts
+                .node_heartbeat_ts
                 .entry(node_id.to_string())
                 .and_modify(|ts| *ts = (*ts).max(now_ts))
                 .or_insert(now_ts);
-            for ((nid, _), tstate) in &mut state.turns {
-                if nid == node_id {
-                    tstate.last_telemetry_ts = tstate.last_telemetry_ts.max(now_ts);
-                }
-            }
+        }
+        if let Some(tel) = telemetry {
+            let _ = self.ingest_telemetry(node_id, tel, now_ts);
         }
     }
 
-    /// Ingests structured [`ExecutionTelemetry`] reported by a node or operator probe.
-    pub fn ingest_telemetry(&self, node_id: &str, tel: &ExecutionTelemetry, now_ts: i64) {
+    /// Ingests structured [`ExecutionTelemetry`] reported by a node.
+    /// Returns `true` when genuine new forward progress occurred (restarting the silence window).
+    pub fn ingest_telemetry(&self, node_id: &str, tel: &ExecutionTelemetry, now_ts: i64) -> bool {
         let sample_ts = tel.reported_at.unwrap_or(now_ts);
+        let has_process_evidence = tel.active_child_processes.is_some()
+            || tel.last_command_exit_code.is_some()
+            || tel.last_command_finished_at.is_some();
+        let mut advanced_progress = false;
+
         if let Ok(mut state) = self.write_state() {
             state
-                .node_telemetry_ts
+                .node_heartbeat_ts
                 .entry(node_id.to_string())
                 .and_modify(|ts| *ts = (*ts).max(sample_ts))
                 .or_insert(sample_ts);
+            if has_process_evidence {
+                state
+                    .node_process_telemetry_ts
+                    .entry(node_id.to_string())
+                    .and_modify(|ts| *ts = (*ts).max(sample_ts))
+                    .or_insert(sample_ts);
+            }
             if let Some(w_ts) = tel.last_wake_ts {
                 state
                     .node_wake_ts
@@ -442,7 +727,15 @@ impl ExecutionTracker {
                         .entry((node_id.to_string(), tid_clean.to_string()))
                         .or_default();
                     let prev_seq = entry.progress_seq;
-                    entry.last_telemetry_ts = entry.last_telemetry_ts.max(sample_ts);
+                    let prev_cmd_fin = entry.last_command_finished_at;
+
+                    if has_process_evidence {
+                        entry.last_process_telemetry_ts = Some(
+                            entry
+                                .last_process_telemetry_ts
+                                .map_or(sample_ts, |p| p.max(sample_ts)),
+                        );
+                    }
                     if let Some(act) = tel.activity {
                         entry.reported_activity = Some(act);
                     }
@@ -468,13 +761,26 @@ impl ExecutionTracker {
                         && seq > prev_seq
                     {
                         entry.progress_seq = seq;
-                        entry.last_progress_ts = entry.last_progress_ts.max(sample_ts);
-                        entry.alerted = false;
-                        state.alerted_turns.remove(tid_clean);
+                        let is_initial_past_cmd_report =
+                            tel.last_command_finished_at.is_some_and(|cmd_fin| {
+                                prev_cmd_fin != Some(cmd_fin) && cmd_fin < sample_ts
+                            });
+                        if is_initial_past_cmd_report {
+                            if let Some(cmd_fin) = tel.last_command_finished_at {
+                                entry.last_progress_ts = entry.last_progress_ts.max(cmd_fin);
+                            }
+                        } else {
+                            // Genuine new forward progress restarts the silence window!
+                            entry.last_progress_ts = entry.last_progress_ts.max(sample_ts);
+                            entry.alerted = false;
+                            state.alerted_turns.remove(tid_clean);
+                            advanced_progress = true;
+                        }
                     }
                 }
             }
         }
+        advanced_progress
     }
 
     /// Records normal completion of a turn while preserving `command_exit_code` independently.
@@ -509,7 +815,7 @@ impl ExecutionTracker {
                     status_code: Some(status_code),
                     recovery_attempts: prev.recovery_attempts,
                     escalated_to_human: prev.escalated_to_human,
-                    decision_rule: "turn_done_received".to_string(),
+                    decision_rule_code: ExecutionRuleCode::TurnDoneReceived,
                     recorded_at: now_ts,
                 },
             );
@@ -523,6 +829,20 @@ impl ExecutionTracker {
             .read()
             .ok()
             .and_then(|g| g.outcomes.get(turn_id).cloned())
+    }
+
+    /// Returns active pending recovery for `(node_id, turn_id)`, if any.
+    #[must_use]
+    pub fn get_pending_recovery(
+        &self,
+        node_id: &str,
+        turn_id: &str,
+    ) -> Option<PendingTurnRecovery> {
+        self.inner.read().ok().and_then(|g| {
+            g.turns
+                .get(&(node_id.to_string(), turn_id.to_string()))
+                .and_then(|t| t.pending_recovery.clone())
+        })
     }
 
     /// Returns recent recovery audit records (newest first).
@@ -587,11 +907,24 @@ impl ExecutionTracker {
             }
         };
 
-        let last_telemetry_ts = state
-            .node_telemetry_ts
+        let last_heartbeat_ts = state
+            .node_heartbeat_ts
             .get(&rec.meta.node_id)
             .copied()
-            .unwrap_or(rec.last_heartbeat_ts);
+            .unwrap_or(rec.last_heartbeat_ts)
+            .max(rec.last_heartbeat_ts);
+        let last_telemetry_ts = state
+            .node_process_telemetry_ts
+            .get(&rec.meta.node_id)
+            .copied()
+            .unwrap_or(last_heartbeat_ts);
+
+        let supports_targeted_recovery =
+            (rec.meta.contract.protocol_caps & PROTOCOL_CAP_TARGETED_TURN_RECOVERY) != 0
+                || state
+                    .node_recovery_protocol_version
+                    .get(&rec.meta.node_id)
+                    .is_some_and(|&v| v >= 1);
 
         let mut recent_outcomes: Vec<TurnOutcomeRecord> = state
             .outcomes
@@ -607,8 +940,9 @@ impl ExecutionTracker {
             lifecycle_state: rec.meta.lifecycle_state,
             reason_code: rec.meta.reason_code,
             activity: node_activity,
+            supports_targeted_recovery,
             last_activity_ts: rec.last_activity_ts,
-            last_heartbeat_ts: rec.last_heartbeat_ts,
+            last_heartbeat_ts,
             last_telemetry_ts,
             active_turns,
             recent_turn_outcomes: recent_outcomes,
@@ -650,7 +984,6 @@ impl ExecutionTracker {
                     continue;
                 }
                 if !state.alerted_turns.insert(turn.turn_id.clone()) {
-                    // Already alerted once within this stall window.
                     continue;
                 }
                 if let Some(tstate) = state
@@ -680,22 +1013,34 @@ impl ExecutionTracker {
         Ok(alerts)
     }
 
-    /// Evaluates whether a specific `turn_id` on `node_id` may be safely recovered RIGHT NOW.
+    /// Phase 1 of two-phase targeted recovery: validates evidence, fresh progress, attempt limits,
+    /// live node connection, and targeted-recovery capability.
     ///
-    /// Performs an atomic last-moment check against `expected_progress_seq` (if supplied) AND
-    /// live telemetry/approval/wake/child-process evidence. Always appends an audit entry.
-    /// Returns `(should_execute_recovery, TurnRecoveryResult, updated_audit_log)`.
+    /// NEVER marks `recovered = true` and NEVER releases occupancy! When all preconditions hold,
+    /// registers a [`PendingTurnRecovery`] and returns `outcome = RequestedPendingConfirmation`
+    /// so the caller delivers `op=107 action="recover_turn"` with explicit `target_turn_id` and
+    /// waits for explicit `RecoveryConfirmationCode::TargetStopped`.
     #[allow(clippy::too_many_arguments)]
-    pub fn evaluate_and_record_recovery(
+    pub fn begin_recovery_request(
         &self,
         actor_id: &str,
         rec: &NodeRecord,
         turn: &PendingTurn,
         has_pending_approval: bool,
         expected_progress_seq: Option<u64>,
+        node_connected: bool,
+        node_supports_recovery: bool,
+        reset_subtask: bool,
         note: Option<&str>,
         now_ts: i64,
-    ) -> Result<(bool, TurnRecoveryResult, Vec<TurnRecoveryAuditRecord>), ErrCode> {
+    ) -> Result<
+        (
+            Option<PendingTurnRecovery>,
+            TurnRecoveryResult,
+            Vec<TurnRecoveryAuditRecord>,
+        ),
+        ErrCode,
+    > {
         let mut state = self.write_state()?;
         let view = classify_turn_inner(&state, rec, turn, has_pending_approval, now_ts);
         let key = (rec.meta.node_id.clone(), turn.turn_id.clone());
@@ -712,18 +1057,17 @@ impl ExecutionTracker {
             })
             .unwrap_or(0);
 
-        // 1. Abort immediately if fresh progress arrived right before recovery!
         let fresh_progress = expected_progress_seq.is_some_and(|exp| current_seq > exp);
-        let (should_recover, outcome, turn_outcome, escalated, reason_note) = if fresh_progress {
+        let mut pending_out = None;
+        let (outcome, turn_outcome, escalated, req_id_opt, audit_note) = if fresh_progress {
             (
-                false,
                 RecoveryActionOutcome::AbortedNewProgress,
                 TurnOutcome::Running,
                 false,
-                format!(
-                    "new_progress_observed_before_recovery(prev_seq={}, current_seq={current_seq})",
-                    expected_progress_seq.unwrap_or(0)
-                ),
+                None,
+                note.map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
             )
         } else if matches!(
             view.activity,
@@ -735,28 +1079,26 @@ impl ExecutionTracker {
                 | ExecutionActivityKind::Idle
         ) {
             (
-                false,
                 RecoveryActionOutcome::BlockedNotStalled,
                 TurnOutcome::Running,
                 false,
-                format!(
-                    "zero_false_kill_guard: activity={:?} rule={}",
-                    view.activity, view.decision_basis.rule_matched
-                ),
+                None,
+                note.map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
             )
         } else if !view.decision_basis.sufficient_evidence_for_recovery {
             if let Some(t) = state.turns.get_mut(&key) {
                 t.escalated_to_human = true;
             }
             (
-                false,
                 RecoveryActionOutcome::EscalatedInsufficientEvidence,
                 TurnOutcome::EscalatedToHuman,
                 true,
-                format!(
-                    "insufficient_evidence_escalated_to_human: {}",
-                    view.decision_basis.explanation
-                ),
+                None,
+                note.map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
             )
         } else if prev_attempts >= state.policy.max_recovery_attempts_per_turn
             || recent_node_recoveries >= state.policy.max_recovery_attempts_per_node
@@ -765,50 +1107,67 @@ impl ExecutionTracker {
                 t.escalated_to_human = true;
             }
             (
-                false,
                 RecoveryActionOutcome::EscalatedAttemptLimitReached,
                 TurnOutcome::EscalatedToHuman,
                 true,
-                format!(
-                    "recovery_limit_reached(turn_attempts={prev_attempts}/{}, node_recent={recent_node_recoveries}/{})",
-                    state.policy.max_recovery_attempts_per_turn,
-                    state.policy.max_recovery_attempts_per_node
-                ),
-            )
-        } else {
-            let attempt_no = prev_attempts.saturating_add(1);
-            let t = state.turns.entry(key.clone()).or_default();
-            t.recovery_attempts = attempt_no;
-            let hist = state
-                .node_recovery_history
-                .entry(rec.meta.node_id.clone())
-                .or_default();
-            hist.retain(|&ts| now_ts.saturating_sub(ts) <= window_i64);
-            hist.push(now_ts);
-            state.alerted_turns.remove(&turn.turn_id);
-            let outcome_rec = TurnOutcomeRecord {
-                turn_id: turn.turn_id.clone(),
-                node_id: rec.meta.node_id.clone(),
-                space_id: turn.space_id.clone(),
-                command_exit_code: view.command_exit_code,
-                command_label: view.command_label.clone(),
-                turn_outcome: TurnOutcome::RecoveredFromStall,
-                status_code: None,
-                recovery_attempts: attempt_no,
-                escalated_to_human: false,
-                decision_rule: view.decision_basis.rule_matched.clone(),
-                recorded_at: now_ts,
-            };
-            state.outcomes.insert(turn.turn_id.clone(), outcome_rec);
-            (
-                true,
-                RecoveryActionOutcome::RecoveredTargetTurn,
-                TurnOutcome::RecoveredFromStall,
-                false,
+                None,
                 note.map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .unwrap_or("recovered_target_stalled_turn_with_sufficient_evidence")
-                    .to_string(),
+                    .map(str::to_string),
+            )
+        } else if !node_connected {
+            if let Some(t) = state.turns.get_mut(&key) {
+                t.escalated_to_human = true;
+            }
+            (
+                RecoveryActionOutcome::EscalatedNodeUnavailable,
+                TurnOutcome::EscalatedToHuman,
+                true,
+                None,
+                note.map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            )
+        } else if !node_supports_recovery {
+            if let Some(t) = state.turns.get_mut(&key) {
+                t.escalated_to_human = true;
+            }
+            (
+                RecoveryActionOutcome::EscalatedNodeUnsupported,
+                TurnOutcome::EscalatedToHuman,
+                true,
+                None,
+                note.map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+            )
+        } else {
+            state.request_seq = state.request_seq.saturating_add(1);
+            let req_id = format!("rreq_{}_{}", now_ts, state.request_seq);
+            let pending = PendingTurnRecovery {
+                recovery_request_id: req_id.clone(),
+                actor_id: actor_id.to_string(),
+                node_id: rec.meta.node_id.clone(),
+                turn_id: turn.turn_id.clone(),
+                space_id: turn.space_id.clone(),
+                expected_progress_seq: expected_progress_seq.unwrap_or(current_seq),
+                reset_subtask,
+                command_exit_code: view.command_exit_code,
+                command_label: view.command_label.clone(),
+                decision_rule_code: view.decision_basis.rule_code,
+                requested_at: now_ts,
+            };
+            let t = state.turns.entry(key.clone()).or_default();
+            t.pending_recovery = Some(pending.clone());
+            pending_out = Some(pending);
+            (
+                RecoveryActionOutcome::RequestedPendingConfirmation,
+                TurnOutcome::RecoveryPendingConfirmation,
+                false,
+                Some(req_id),
+                note.map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
             )
         };
 
@@ -816,12 +1175,6 @@ impl ExecutionTracker {
             .turns
             .get(&key)
             .map_or(prev_attempts, |t| t.recovery_attempts);
-        if should_recover {
-            // Retain recovery attempt count only if turn is retried under same ID, otherwise remove live entry?
-            // Keeping recovery_attempts in a tiny map? Wait: if same turn_id is ever re-observed, keeping
-            // `recovery_attempts` allows enforcing per-turn attempt limits across retries!
-        }
-
         state.audit_seq = state.audit_seq.saturating_add(1);
         let audit = TurnRecoveryAuditRecord {
             audit_id: format!("rec_{}_{}", now_ts, state.audit_seq),
@@ -829,6 +1182,7 @@ impl ExecutionTracker {
             actor_id: actor_id.to_string(),
             node_id: rec.meta.node_id.clone(),
             turn_id: turn.turn_id.clone(),
+            recovery_request_id: req_id_opt.clone(),
             activity: view.activity,
             outcome,
             command_exit_code: view.command_exit_code,
@@ -836,16 +1190,18 @@ impl ExecutionTracker {
             recovery_attempt_number: attempt_num,
             escalated_to_human: escalated,
             decision_basis: view.decision_basis,
-            note: reason_note,
+            note: audit_note,
         };
         state.audit_log.insert(0, audit.clone());
         state.audit_log.truncate(MAX_RECOVERY_AUDIT_ENTRIES);
         let audit_snapshot = state.audit_log.clone();
 
         Ok((
-            should_recover,
+            pending_out.clone(),
             TurnRecoveryResult {
-                recovered: should_recover,
+                recovered: false,
+                pending_confirmation: pending_out.is_some(),
+                recovery_request_id: req_id_opt,
                 outcome,
                 node_id: rec.meta.node_id.clone(),
                 turn_id: turn.turn_id.clone(),
@@ -856,6 +1212,341 @@ impl ExecutionTracker {
             },
             audit_snapshot,
         ))
+    }
+
+    /// Rolls back a pending recovery request when WS delivery of `op=107 recover_turn` fails,
+    /// escalating to human while keeping occupancy held.
+    #[allow(clippy::too_many_arguments)]
+    pub fn mark_recovery_delivery_failed(
+        &self,
+        actor_id: &str,
+        rec: &NodeRecord,
+        turn: &PendingTurn,
+        has_pending_approval: bool,
+        recovery_request_id: &str,
+        now_ts: i64,
+    ) -> Result<(TurnRecoveryResult, Vec<TurnRecoveryAuditRecord>), ErrCode> {
+        let mut state = self.write_state()?;
+        let view = classify_turn_inner(&state, rec, turn, has_pending_approval, now_ts);
+        let key = (rec.meta.node_id.clone(), turn.turn_id.clone());
+        let attempt_num = if let Some(t) = state.turns.get_mut(&key) {
+            if t.pending_recovery
+                .as_ref()
+                .is_some_and(|p| p.recovery_request_id == recovery_request_id)
+            {
+                t.pending_recovery = None;
+            }
+            t.escalated_to_human = true;
+            t.recovery_attempts
+        } else {
+            0
+        };
+        state.audit_seq = state.audit_seq.saturating_add(1);
+        let audit = TurnRecoveryAuditRecord {
+            audit_id: format!("rec_{}_{}", now_ts, state.audit_seq),
+            ts: now_ts,
+            actor_id: actor_id.to_string(),
+            node_id: rec.meta.node_id.clone(),
+            turn_id: turn.turn_id.clone(),
+            recovery_request_id: Some(recovery_request_id.to_string()),
+            activity: view.activity,
+            outcome: RecoveryActionOutcome::EscalatedDeliveryFailed,
+            command_exit_code: view.command_exit_code,
+            turn_outcome: TurnOutcome::EscalatedToHuman,
+            recovery_attempt_number: attempt_num,
+            escalated_to_human: true,
+            decision_basis: view.decision_basis,
+            note: None,
+        };
+        state.audit_log.insert(0, audit.clone());
+        state.audit_log.truncate(MAX_RECOVERY_AUDIT_ENTRIES);
+        let snapshot = state.audit_log.clone();
+        Ok((
+            TurnRecoveryResult {
+                recovered: false,
+                pending_confirmation: false,
+                recovery_request_id: Some(recovery_request_id.to_string()),
+                outcome: RecoveryActionOutcome::EscalatedDeliveryFailed,
+                node_id: rec.meta.node_id.clone(),
+                turn_id: turn.turn_id.clone(),
+                command_exit_code: view.command_exit_code,
+                turn_outcome: TurnOutcome::EscalatedToHuman,
+                escalated_to_human: true,
+                audit,
+            },
+            snapshot,
+        ))
+    }
+
+    /// Phase 2 of two-phase targeted recovery: processes an explicit node confirmation for a
+    /// pending `recover_turn` request.
+    ///
+    /// Returns `(should_release_target_turn, reset_subtask, TurnRecoveryResult, audit_snapshot)`.
+    /// ONLY returns `should_release_target_turn = true` when `result_code == TargetStopped` AND
+    /// `recovery_request_id` matches AND no newer `progress_seq` invalidated the request.
+    #[allow(clippy::too_many_arguments)]
+    pub fn confirm_recovery_result(
+        &self,
+        actor_id: &str,
+        rec: &NodeRecord,
+        turn: &PendingTurn,
+        has_pending_approval: bool,
+        conf: &TurnRecoveryConfirmation,
+        now_ts: i64,
+    ) -> Result<(bool, bool, TurnRecoveryResult, Vec<TurnRecoveryAuditRecord>), ErrCode> {
+        if conf.target_turn_id.trim() != turn.turn_id {
+            return Err(ErrCode::InvalidPayload);
+        }
+        let mut state = self.write_state()?;
+        let key = (rec.meta.node_id.clone(), turn.turn_id.clone());
+        let pending = state
+            .turns
+            .get(&key)
+            .and_then(|t| t.pending_recovery.clone())
+            .ok_or(ErrCode::InvalidPayload)?;
+        if pending.recovery_request_id != conf.recovery_request_id {
+            return Err(ErrCode::InvalidPayload);
+        }
+
+        // Update observed telemetry from node confirmation if supplied.
+        if let Some(t) = state.turns.get_mut(&key) {
+            if conf.command_exit_code.is_some() {
+                t.last_command_exit_code = conf.command_exit_code;
+            }
+            if conf.active_child_processes.is_some() {
+                t.active_child_processes = conf.active_child_processes;
+            }
+            t.pending_recovery = None;
+        }
+
+        let view = classify_turn_inner(&state, rec, turn, has_pending_approval, now_ts);
+        let current_seq = state.turns.get(&key).map_or(0, |t| t.progress_seq);
+        let prev_attempts = state.turns.get(&key).map_or(0, |t| t.recovery_attempts);
+        let window_i64 = i64::try_from(state.policy.node_recovery_window_sec).unwrap_or(i64::MAX);
+        let final_cmd_exit = conf
+            .command_exit_code
+            .or(pending.command_exit_code)
+            .or(view.command_exit_code);
+        let hub_or_node_saw_new_progress = current_seq > pending.expected_progress_seq
+            || conf
+                .observed_progress_seq
+                .is_some_and(|obs| obs > pending.expected_progress_seq);
+
+        let (should_release, outcome, turn_outcome, escalated) = match conf.result_code {
+            RecoveryConfirmationCode::TargetStopped => {
+                if hub_or_node_saw_new_progress {
+                    if let Some(obs) = conf.observed_progress_seq
+                        && let Some(t) = state.turns.get_mut(&key)
+                        && obs > t.progress_seq
+                    {
+                        t.progress_seq = obs;
+                        t.last_progress_ts = t.last_progress_ts.max(now_ts);
+                    }
+                    (
+                        false,
+                        RecoveryActionOutcome::AbortedNewProgress,
+                        TurnOutcome::Running,
+                        false,
+                    )
+                } else {
+                    let attempt_no = prev_attempts.saturating_add(1);
+                    let t = state.turns.entry(key.clone()).or_default();
+                    t.recovery_attempts = attempt_no;
+                    t.escalated_to_human = false;
+                    let hist = state
+                        .node_recovery_history
+                        .entry(rec.meta.node_id.clone())
+                        .or_default();
+                    hist.retain(|&ts| now_ts.saturating_sub(ts) <= window_i64);
+                    hist.push(now_ts);
+                    state.alerted_turns.remove(&turn.turn_id);
+                    state.outcomes.insert(
+                        turn.turn_id.clone(),
+                        TurnOutcomeRecord {
+                            turn_id: turn.turn_id.clone(),
+                            node_id: rec.meta.node_id.clone(),
+                            space_id: turn.space_id.clone(),
+                            command_exit_code: final_cmd_exit,
+                            command_label: pending.command_label.clone().or(view.command_label),
+                            turn_outcome: TurnOutcome::RecoveredFromStall,
+                            status_code: None,
+                            recovery_attempts: attempt_no,
+                            escalated_to_human: false,
+                            decision_rule_code: ExecutionRuleCode::RecoveryConfirmedTargetStopped,
+                            recorded_at: now_ts,
+                        },
+                    );
+                    (
+                        true,
+                        RecoveryActionOutcome::RecoveredTargetTurn,
+                        TurnOutcome::RecoveredFromStall,
+                        false,
+                    )
+                }
+            }
+            RecoveryConfirmationCode::AbortedNewProgress => {
+                if let Some(obs) = conf.observed_progress_seq
+                    && let Some(t) = state.turns.get_mut(&key)
+                    && obs > t.progress_seq
+                {
+                    t.progress_seq = obs;
+                    t.last_progress_ts = t.last_progress_ts.max(now_ts);
+                    t.alerted = false;
+                    state.alerted_turns.remove(&turn.turn_id);
+                }
+                (
+                    false,
+                    RecoveryActionOutcome::AbortedNewProgress,
+                    TurnOutcome::Running,
+                    false,
+                )
+            }
+            RecoveryConfirmationCode::TargetAlreadyFinished => (
+                false,
+                RecoveryActionOutcome::TargetAlreadyFinished,
+                TurnOutcome::Running,
+                false,
+            ),
+            RecoveryConfirmationCode::UnsupportedAction => {
+                if let Some(t) = state.turns.get_mut(&key) {
+                    t.escalated_to_human = true;
+                }
+                (
+                    false,
+                    RecoveryActionOutcome::EscalatedNodeUnsupported,
+                    TurnOutcome::EscalatedToHuman,
+                    true,
+                )
+            }
+            RecoveryConfirmationCode::TargetNotFoundOrUnknown
+            | RecoveryConfirmationCode::StopFailed => {
+                if let Some(t) = state.turns.get_mut(&key) {
+                    t.escalated_to_human = true;
+                }
+                (
+                    false,
+                    RecoveryActionOutcome::EscalatedUnknownState,
+                    TurnOutcome::EscalatedToHuman,
+                    true,
+                )
+            }
+        };
+
+        let attempt_num = state
+            .turns
+            .get(&key)
+            .map_or(prev_attempts, |t| t.recovery_attempts);
+        state.audit_seq = state.audit_seq.saturating_add(1);
+        let audit = TurnRecoveryAuditRecord {
+            audit_id: format!("rec_{}_{}", now_ts, state.audit_seq),
+            ts: now_ts,
+            actor_id: actor_id.to_string(),
+            node_id: rec.meta.node_id.clone(),
+            turn_id: turn.turn_id.clone(),
+            recovery_request_id: Some(conf.recovery_request_id.clone()),
+            activity: view.activity,
+            outcome,
+            command_exit_code: final_cmd_exit,
+            turn_outcome,
+            recovery_attempt_number: attempt_num,
+            escalated_to_human: escalated,
+            decision_basis: view.decision_basis,
+            note: None,
+        };
+        state.audit_log.insert(0, audit.clone());
+        state.audit_log.truncate(MAX_RECOVERY_AUDIT_ENTRIES);
+        let audit_snapshot = state.audit_log.clone();
+
+        Ok((
+            should_release,
+            pending.reset_subtask,
+            TurnRecoveryResult {
+                recovered: should_release,
+                pending_confirmation: false,
+                recovery_request_id: Some(conf.recovery_request_id.clone()),
+                outcome,
+                node_id: rec.meta.node_id.clone(),
+                turn_id: turn.turn_id.clone(),
+                command_exit_code: final_cmd_exit,
+                turn_outcome,
+                escalated_to_human: escalated,
+                audit,
+            },
+            audit_snapshot,
+        ))
+    }
+
+    /// Expires pending recovery requests that have exceeded `recovery_confirm_timeout_sec` without
+    /// explicit node confirmation, escalating to human while keeping occupancy held.
+    pub fn expire_timed_out_recoveries(
+        &self,
+        records: &[NodeRecord],
+        pending_approval_nodes: &HashSet<String>,
+        pending_approval_turns: &HashSet<String>,
+        now_ts: i64,
+    ) -> Result<(Vec<TurnRecoveryResult>, Vec<TurnRecoveryAuditRecord>), ErrCode> {
+        let mut state = self.write_state()?;
+        let timeout_i64 =
+            i64::try_from(state.policy.recovery_confirm_timeout_sec).unwrap_or(i64::MAX);
+        let mut expired = Vec::new();
+
+        for rec in records {
+            let node_ap = pending_approval_nodes.contains(&rec.meta.node_id);
+            for turn in &rec.active_turns {
+                let key = (rec.meta.node_id.clone(), turn.turn_id.clone());
+                let timed_out_req = state
+                    .turns
+                    .get(&key)
+                    .and_then(|t| t.pending_recovery.as_ref())
+                    .filter(|p| now_ts.saturating_sub(p.requested_at) >= timeout_i64)
+                    .cloned();
+                let Some(pending) = timed_out_req else {
+                    continue;
+                };
+                let has_ap = node_ap || pending_approval_turns.contains(&turn.turn_id);
+                let view = classify_turn_inner(&state, rec, turn, has_ap, now_ts);
+                let attempt_num = if let Some(t) = state.turns.get_mut(&key) {
+                    t.pending_recovery = None;
+                    t.escalated_to_human = true;
+                    t.recovery_attempts
+                } else {
+                    0
+                };
+                state.audit_seq = state.audit_seq.saturating_add(1);
+                let audit = TurnRecoveryAuditRecord {
+                    audit_id: format!("rec_{}_{}", now_ts, state.audit_seq),
+                    ts: now_ts,
+                    actor_id: "watchdog".to_string(),
+                    node_id: rec.meta.node_id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    recovery_request_id: Some(pending.recovery_request_id.clone()),
+                    activity: view.activity,
+                    outcome: RecoveryActionOutcome::EscalatedConfirmTimeout,
+                    command_exit_code: view.command_exit_code,
+                    turn_outcome: TurnOutcome::EscalatedToHuman,
+                    recovery_attempt_number: attempt_num,
+                    escalated_to_human: true,
+                    decision_basis: view.decision_basis,
+                    note: None,
+                };
+                state.audit_log.insert(0, audit.clone());
+                state.audit_log.truncate(MAX_RECOVERY_AUDIT_ENTRIES);
+                expired.push(TurnRecoveryResult {
+                    recovered: false,
+                    pending_confirmation: false,
+                    recovery_request_id: Some(pending.recovery_request_id),
+                    outcome: RecoveryActionOutcome::EscalatedConfirmTimeout,
+                    node_id: rec.meta.node_id.clone(),
+                    turn_id: turn.turn_id.clone(),
+                    command_exit_code: view.command_exit_code,
+                    turn_outcome: TurnOutcome::EscalatedToHuman,
+                    escalated_to_human: true,
+                    audit,
+                });
+            }
+        }
+        let snapshot = state.audit_log.clone();
+        Ok((expired, snapshot))
     }
 }
 
@@ -870,18 +1561,26 @@ fn classify_turn_inner(
     let key = (rec.meta.node_id.clone(), turn.turn_id.clone());
     let tstate = state.turns.get(&key);
 
+    // Per-turn activity timestamp (never masked by sibling turns on the same node).
     let last_activity_ts = tstate
         .map(|t| t.last_progress_ts)
         .unwrap_or(turn.created_at)
-        .max(rec.last_activity_ts.min(now_ts))
         .max(turn.created_at);
-    let last_telemetry_ts = tstate
-        .map(|t| t.last_telemetry_ts)
+    let last_heartbeat_ts = state
+        .node_heartbeat_ts
+        .get(&rec.meta.node_id)
+        .copied()
         .unwrap_or(rec.last_heartbeat_ts)
         .max(rec.last_heartbeat_ts)
         .max(turn.created_at);
+    let last_process_telemetry_ts = tstate.and_then(|t| t.last_process_telemetry_ts);
+    let last_telemetry_ts = last_process_telemetry_ts.unwrap_or(last_heartbeat_ts);
+
     let silence_sec = now_ts.saturating_sub(last_activity_ts).max(0);
+    let heartbeat_age_sec = now_ts.saturating_sub(last_heartbeat_ts).max(0);
     let telemetry_age_sec = now_ts.saturating_sub(last_telemetry_ts).max(0);
+    let process_telemetry_age_sec =
+        last_process_telemetry_ts.map(|ts| now_ts.saturating_sub(ts).max(0));
 
     let wake_ts = tstate
         .and_then(|t| t.last_wake_ts)
@@ -904,9 +1603,14 @@ fn classify_turn_inner(
     let cmd_exit = tstate.and_then(|t| t.last_command_exit_code);
     let cmd_finished_at = tstate.and_then(|t| t.last_command_finished_at);
     let cmd_label = tstate.and_then(|t| t.command_label.clone());
-    let post_cmd_silence = cmd_finished_at.map(|fin| now_ts.saturating_sub(fin).max(0));
+    let raw_post_cmd_silence = cmd_finished_at.map(|fin| now_ts.saturating_sub(fin).max(0));
+    // Fresh progress after command finish restarts the effective silence window.
+    let effective_post_cmd_silence = raw_post_cmd_silence.map(|ps| ps.min(silence_sec));
     let progress_seq = tstate.map_or(0, |t| t.progress_seq);
     let recovery_attempts = tstate.map_or(0, |t| t.recovery_attempts);
+    let pending_req_id = tstate
+        .and_then(|t| t.pending_recovery.as_ref())
+        .map(|p| p.recovery_request_id.clone());
     let escalated = tstate.is_some_and(|t| t.escalated_to_human);
     let alerted = tstate.is_some_and(|t| t.alerted) || state.alerted_turns.contains(&turn.turn_id);
 
@@ -914,12 +1618,14 @@ fn classify_turn_inner(
     let post_cmd_stall_i64 = i64::try_from(policy.post_command_stall_sec).unwrap_or(i64::MAX);
     let generic_stall_i64 = i64::try_from(policy.generic_stall_alert_sec).unwrap_or(i64::MAX);
 
-    let (activity, sufficient_evidence, rule_matched, explanation) = if approval_waiting {
+    let process_telemetry_stale =
+        process_telemetry_age_sec.is_some_and(|age| age > telemetry_stale_i64);
+
+    let (activity, sufficient_evidence, rule_code) = if approval_waiting {
         (
             ExecutionActivityKind::ApprovalWaiting,
             false,
-            "approval_pending",
-            "Turn is waiting on human/policy approval; zero auto-kill.".to_string(),
+            ExecutionRuleCode::ApprovalPending,
         )
     } else if within_wake_grace
         || tstate
@@ -929,17 +1635,20 @@ fn classify_turn_inner(
         (
             ExecutionActivityKind::SleepWaking,
             false,
-            "sleep_wake_grace",
-            "Node is within post-sleep wake grace window; zero auto-kill.".to_string(),
+            ExecutionRuleCode::SleepWakeGrace,
         )
-    } else if telemetry_age_sec > telemetry_stale_i64 {
+    } else if heartbeat_age_sec > telemetry_stale_i64 && telemetry_age_sec > telemetry_stale_i64 {
         (
             ExecutionActivityKind::TelemetryLost,
             false,
-            "telemetry_stale_or_lost",
-            format!(
-                "Telemetry age {telemetry_age_sec}s exceeds stale threshold {telemetry_stale_i64}s; evidence insufficient for auto-kill, escalate to human."
-            ),
+            ExecutionRuleCode::TelemetryStaleOrLost,
+        )
+    } else if process_telemetry_stale {
+        // Plain heartbeat MUST NEVER refresh stale process/child-process telemetry!
+        (
+            ExecutionActivityKind::TelemetryLost,
+            false,
+            ExecutionRuleCode::ProcessTelemetryStaleAfterPlainHeartbeat,
         )
     } else if active_children.is_some_and(|n| n > 0) {
         let reported = tstate.and_then(|t| t.reported_activity);
@@ -951,50 +1660,43 @@ fn classify_turn_inner(
             (
                 ExecutionActivityKind::BuildTesting,
                 false,
-                "active_build_or_test_child_process",
-                format!(
-                    "Silent or active build/test still running with {} live child process(es); zero false kill.",
-                    active_children.unwrap_or(1)
-                ),
+                ExecutionRuleCode::ActiveBuildOrTestChildProcess,
             )
         } else {
             (
                 ExecutionActivityKind::CommandExecuting,
                 false,
-                "active_command_child_process",
-                format!(
-                    "Command still running with {} live child process(es); zero false kill.",
-                    active_children.unwrap_or(1)
-                ),
+                ExecutionRuleCode::ActiveCommandChildProcess,
             )
         }
-    } else if let (Some(exit_code), Some(0), Some(post_sil)) =
-        (cmd_exit, active_children, post_cmd_silence)
-    {
-        if post_sil >= post_cmd_stall_i64 {
+    } else if let (Some(_exit_code), Some(0), Some(eff_post_sil), Some(raw_post_sil)) = (
+        cmd_exit,
+        active_children,
+        effective_post_cmd_silence,
+        raw_post_cmd_silence,
+    ) {
+        if eff_post_sil >= post_cmd_stall_i64 && last_process_telemetry_ts.is_some() {
             (
                 ExecutionActivityKind::TrulyStalled,
                 true,
-                "post_command_exit_zero_children_hung",
-                format!(
-                    "Command finished with exit_code={exit_code} {post_sil}s ago and active_child_processes=0 with fresh telemetry ({telemetry_age_sec}s), yet turn did not terminate (threshold={post_cmd_stall_i64}s). Sufficient evidence to recover target turn only."
-                ),
+                ExecutionRuleCode::PostCommandExitZeroChildrenHung,
+            )
+        } else if raw_post_sil >= post_cmd_stall_i64 && silence_sec < post_cmd_stall_i64 {
+            (
+                ExecutionActivityKind::ModelWaiting,
+                false,
+                ExecutionRuleCode::FreshProgressResetSilenceWindow,
             )
         } else {
             (
                 ExecutionActivityKind::ModelWaiting,
                 false,
-                "post_command_settling",
-                format!(
-                    "Command exited ({exit_code}) {post_sil}s ago; waiting for model/turn finalization (threshold={post_cmd_stall_i64}s)."
-                ),
+                ExecutionRuleCode::PostCommandSettling,
             )
         }
     } else if silence_sec >= generic_stall_i64 {
-        // Long silence without positive proof of post-command completion: report TrulyStalled
-        // only when active_child_processes is explicitly 0 AND reported_activity is TrulyStalled,
-        // otherwise evidence is insufficient (escalate to human rather than risking false kill).
-        let explicit_zero_children = active_children == Some(0);
+        let explicit_zero_children =
+            active_children == Some(0) && last_process_telemetry_ts.is_some();
         if explicit_zero_children
             && tstate
                 .and_then(|t| t.reported_activity)
@@ -1003,19 +1705,13 @@ fn classify_turn_inner(
             (
                 ExecutionActivityKind::TrulyStalled,
                 true,
-                "explicit_stalled_zero_children",
-                format!(
-                    "Turn silent for {silence_sec}s with active_child_processes=0 and stalled telemetry."
-                ),
+                ExecutionRuleCode::ExplicitStalledZeroChildren,
             )
         } else {
             (
                 ExecutionActivityKind::TrulyStalled,
                 false,
-                "long_silence_insufficient_evidence",
-                format!(
-                    "Turn silent for {silence_sec}s (>= {generic_stall_i64}s) without completed-command proof (active_child_processes={active_children:?}); escalate to human instead of blind kill."
-                ),
+                ExecutionRuleCode::LongSilenceInsufficientEvidence,
             )
         }
     } else {
@@ -1023,22 +1719,27 @@ fn classify_turn_inner(
             Some(ExecutionActivityKind::BuildTesting) => (
                 ExecutionActivityKind::BuildTesting,
                 false,
-                "reported_build_testing",
-                "Build/test activity reported within healthy telemetry window.".to_string(),
+                ExecutionRuleCode::ReportedBuildTesting,
             ),
             Some(ExecutionActivityKind::CommandExecuting) => (
                 ExecutionActivityKind::CommandExecuting,
                 false,
-                "reported_command_executing",
-                "Command execution reported within healthy telemetry window.".to_string(),
+                ExecutionRuleCode::ReportedCommandExecuting,
             ),
             _ => (
                 ExecutionActivityKind::ModelWaiting,
                 false,
-                "model_waiting_active",
-                format!("Waiting on model/turn completion (silent {silence_sec}s)."),
+                ExecutionRuleCode::ModelWaitingActive,
             ),
         }
+    };
+
+    let turn_outcome = if pending_req_id.is_some() {
+        TurnOutcome::RecoveryPendingConfirmation
+    } else if escalated {
+        TurnOutcome::EscalatedToHuman
+    } else {
+        TurnOutcome::Running
     };
 
     TurnExecutionView {
@@ -1049,31 +1750,31 @@ fn classify_turn_inner(
         last_activity_ts,
         command_exit_code: cmd_exit,
         command_label: cmd_label,
-        turn_outcome: if escalated {
-            TurnOutcome::EscalatedToHuman
-        } else {
-            TurnOutcome::Running
-        },
+        turn_outcome,
         recovery_attempts,
+        pending_recovery_request_id: pending_req_id,
         escalated_to_human: escalated,
         alert_emitted: alerted,
         decision_basis: ExecutionDecisionBasis {
             lifecycle_state: rec.meta.lifecycle_state as u8,
             reason_code: rec.meta.reason_code as u16,
             last_activity_ts,
+            last_heartbeat_ts,
             last_telemetry_ts,
+            last_process_telemetry_ts,
             silence_sec,
+            heartbeat_age_sec,
             telemetry_age_sec,
+            process_telemetry_age_sec,
             active_child_processes: active_children,
             last_command_exit_code: cmd_exit,
             last_command_finished_at: cmd_finished_at,
-            post_command_silence_sec: post_cmd_silence,
+            post_command_silence_sec: effective_post_cmd_silence,
             pending_approval: approval_waiting,
             within_wake_grace,
             progress_seq,
             sufficient_evidence_for_recovery: sufficient_evidence,
-            rule_matched: rule_matched.to_string(),
-            explanation,
+            rule_code,
         },
     }
 }
@@ -1148,7 +1849,7 @@ mod tests {
                 contract: NodeContract {
                     cap_codes: Vec::new(),
                     effective_ctx_tokens: 32_000,
-                    protocol_caps: 0,
+                    protocol_caps: PROTOCOL_CAP_TARGETED_TURN_RECOVERY,
                     allowed_tools: Vec::new(),
                     approval_required_tools: Vec::new(),
                     idle_sleep_sec: 900,
@@ -1174,7 +1875,28 @@ mod tests {
     }
 
     #[test]
-    fn distinguishes_all_execution_states_with_zero_false_kills() -> Result<(), ErrCode> {
+    fn numeric_enums_serialize_as_pure_integers() -> Result<(), ErrCode> {
+        let act = serde_json::to_string(&ExecutionActivityKind::TrulyStalled)
+            .map_err(|_| ErrCode::InternalError)?;
+        assert_eq!(act, "7");
+        let out = serde_json::to_string(&TurnOutcome::RecoveredFromStall)
+            .map_err(|_| ErrCode::InternalError)?;
+        assert_eq!(out, "3");
+        let rule = serde_json::to_string(&ExecutionRuleCode::PostCommandExitZeroChildrenHung)
+            .map_err(|_| ErrCode::InternalError)?;
+        assert_eq!(rule, "400");
+        let rec_out = serde_json::to_string(&RecoveryActionOutcome::RequestedPendingConfirmation)
+            .map_err(|_| ErrCode::InternalError)?;
+        assert_eq!(rec_out, "2");
+        let conf = serde_json::to_string(&RecoveryConfirmationCode::TargetStopped)
+            .map_err(|_| ErrCode::InternalError)?;
+        assert_eq!(conf, "1");
+        Ok(())
+    }
+
+    #[test]
+    fn distinguishes_states_enforces_stale_process_fresh_progress_and_two_phase_confirm()
+    -> Result<(), ErrCode> {
         let tracker = ExecutionTracker::new();
         let (mut rec, turn) = sample_node_and_turn("n_worker", "t_100", 1_000);
         tracker.on_turn_dispatched("n_worker", "t_100", 1_000);
@@ -1184,7 +1906,7 @@ mod tests {
         assert_eq!(v1.activity, ExecutionActivityKind::ModelWaiting);
         assert!(!v1.decision_basis.sufficient_evidence_for_recovery);
 
-        // 2. Silent long build (>40 min = 2500s silent, active child process = 1, fresh heartbeat)
+        // 2. Silent long build (>40 min = 2500s silent, active child process = 1, fresh telemetry)
         tracker.ingest_telemetry(
             "n_worker",
             &ExecutionTelemetry {
@@ -1201,41 +1923,19 @@ mod tests {
         let v_build = tracker.classify_turn(&rec, &turn, false, 3_500)?;
         assert_eq!(v_build.activity, ExecutionActivityKind::BuildTesting);
         assert!(!v_build.decision_basis.sufficient_evidence_for_recovery);
-        let (should_rec, res_build, _) = tracker
-            .evaluate_and_record_recovery("watchdog", &rec, &turn, false, None, None, 3_500)?;
-        assert!(!should_rec);
-        assert_eq!(res_build.outcome, RecoveryActionOutcome::BlockedNotStalled);
 
-        // 3. Approval waiting -> zero false kill
-        let v_ap = tracker.classify_turn(&rec, &turn, true, 3_510)?;
-        assert_eq!(v_ap.activity, ExecutionActivityKind::ApprovalWaiting);
-        let (should_rec, res_ap, _) = tracker
-            .evaluate_and_record_recovery("watchdog", &rec, &turn, true, None, None, 3_510)?;
-        assert!(!should_rec);
-        assert_eq!(res_ap.outcome, RecoveryActionOutcome::BlockedNotStalled);
-
-        // 4. Sleep / wake grace -> zero false kill
-        tracker.on_node_wake("n_worker", 3_520);
-        let v_wake = tracker.classify_turn(&rec, &turn, false, 3_550)?;
-        assert_eq!(v_wake.activity, ExecutionActivityKind::SleepWaking);
-        let (should_rec, _, _) = tracker
-            .evaluate_and_record_recovery("watchdog", &rec, &turn, false, None, None, 3_550)?;
-        assert!(!should_rec);
-
-        // 5. Telemetry lost -> insufficient evidence, escalate to human, zero false kill
-        let v_lost = tracker.classify_turn(&rec, &turn, false, 3_900)?;
-        assert_eq!(v_lost.activity, ExecutionActivityKind::TelemetryLost);
-        assert!(!v_lost.decision_basis.sufficient_evidence_for_recovery);
-        let (should_rec, res_lost, _) = tracker
-            .evaluate_and_record_recovery("watchdog", &rec, &turn, false, None, None, 3_900)?;
-        assert!(!should_rec);
+        // 3. Plain heartbeat MUST NOT refresh stale process telemetry!
+        tracker.on_heartbeat("n_worker", None, 3_700);
+        rec.last_heartbeat_ts = 3_700;
+        let v_stale = tracker.classify_turn(&rec, &turn, false, 3_701)?;
+        assert_eq!(v_stale.activity, ExecutionActivityKind::TelemetryLost);
         assert_eq!(
-            res_lost.outcome,
-            RecoveryActionOutcome::EscalatedInsufficientEvidence
+            v_stale.decision_basis.rule_code,
+            ExecutionRuleCode::ProcessTelemetryStaleAfterPlainHeartbeat
         );
-        assert!(res_lost.escalated_to_human);
+        assert!(!v_stale.decision_basis.sufficient_evidence_for_recovery);
 
-        // 6. Command exited 0, 0 active children, fresh telemetry, past post_command_stall_sec -> TrulyStalled
+        // 4. Command exited 0, 0 active children, fresh telemetry -> TrulyStalled
         tracker.ingest_telemetry(
             "n_worker",
             &ExecutionTelemetry {
@@ -1255,49 +1955,106 @@ mod tests {
         let v_stalled = tracker.classify_turn(&rec, &turn, false, 4_210)?;
         assert_eq!(v_stalled.activity, ExecutionActivityKind::TrulyStalled);
         assert!(v_stalled.decision_basis.sufficient_evidence_for_recovery);
-        assert_eq!(v_stalled.command_exit_code, Some(0));
 
-        // 6a. Single alert within declared window
-        let empty = HashSet::new();
-        let alerts_first = tracker.evaluate_stall_alerts(&[rec.clone()], &empty, &empty, 4_210)?;
-        assert_eq!(alerts_first.len(), 1);
-        let alerts_second = tracker.evaluate_stall_alerts(&[rec.clone()], &empty, &empty, 4_220)?;
-        assert_eq!(alerts_second.len(), 0);
-
-        // 6b. Last-moment new progress aborts recovery with zero false kill
-        tracker.on_turn_chunk(
+        // 5. Fresh progress restarts silence window!
+        tracker.ingest_telemetry(
             "n_worker",
-            "t_100",
-            PhaseCode::OutputDelta,
-            "finalizing...",
-            4_225,
+            &ExecutionTelemetry {
+                turn_id: Some("t_100".to_string()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                progress_seq: Some(6),
+                reported_at: Some(4_220),
+                ..Default::default()
+            },
+            4_220,
         );
-        let (should_rec, res_abort, _) = tracker.evaluate_and_record_recovery(
-            "watchdog",
-            &rec,
-            &turn,
-            false,
-            Some(5), // progress_seq moved to 6
-            None,
-            4_226,
-        )?;
-        assert!(!should_rec);
-        assert_eq!(res_abort.outcome, RecoveryActionOutcome::AbortedNewProgress);
+        let v_after_prog = tracker.classify_turn(&rec, &turn, false, 4_221)?;
+        assert_eq!(v_after_prog.activity, ExecutionActivityKind::ModelWaiting);
+        assert!(!v_after_prog.decision_basis.sufficient_evidence_for_recovery);
+        assert_eq!(
+            v_after_prog.decision_basis.rule_code,
+            ExecutionRuleCode::FreshProgressResetSilenceWindow
+        );
 
-        // 6c. Recovery succeeds when evidence is sufficient and progress_seq unchanged, preserving exit_code=0 separately
-        let (should_rec, res_ok, _) = tracker.evaluate_and_record_recovery(
+        // 6. After going silent again past post_command_stall_sec (180s) with fresh process evidence:
+        tracker.ingest_telemetry(
+            "n_worker",
+            &ExecutionTelemetry {
+                turn_id: Some("t_100".to_string()),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(4_000),
+                reported_at: Some(4_410),
+                ..Default::default()
+            },
+            4_410,
+        );
+        rec.last_heartbeat_ts = 4_410;
+
+        // 6a. Disconnected node -> EscalatedNodeUnavailable, recovered=false!
+        let (pend_off, res_off, _) = tracker.begin_recovery_request(
             "watchdog",
             &rec,
             &turn,
             false,
             Some(6),
-            Some("post-verify hang"),
-            4_230,
+            false,
+            true,
+            true,
+            None,
+            4_415,
         )?;
-        assert!(should_rec);
-        assert_eq!(res_ok.outcome, RecoveryActionOutcome::RecoveredTargetTurn);
-        assert_eq!(res_ok.command_exit_code, Some(0));
-        assert_eq!(res_ok.turn_outcome, TurnOutcome::RecoveredFromStall);
+        assert!(pend_off.is_none());
+        assert!(!res_off.recovered);
+        assert!(res_off.escalated_to_human);
+        assert_eq!(
+            res_off.outcome,
+            RecoveryActionOutcome::EscalatedNodeUnavailable
+        );
+
+        // 6b. Connected capable node -> Phase 1 returns RequestedPendingConfirmation (recovered=false!)
+        let (pend_ok, res_req, _) = tracker.begin_recovery_request(
+            "watchdog",
+            &rec,
+            &turn,
+            false,
+            Some(6),
+            true,
+            true,
+            true,
+            None,
+            4_416,
+        )?;
+        let pending = pend_ok.ok_or(ErrCode::InternalError)?;
+        assert!(!res_req.recovered);
+        assert!(res_req.pending_confirmation);
+        assert_eq!(
+            res_req.outcome,
+            RecoveryActionOutcome::RequestedPendingConfirmation
+        );
+
+        // 6c. Phase 2 explicit node confirmation TargetStopped -> recovered=true, exit_code=0 preserved!
+        let (should_release, reset_subtask, res_done, _) = tracker.confirm_recovery_result(
+            "n_worker",
+            &rec,
+            &turn,
+            false,
+            &TurnRecoveryConfirmation {
+                recovery_request_id: pending.recovery_request_id,
+                target_turn_id: "t_100".to_string(),
+                result_code: RecoveryConfirmationCode::TargetStopped,
+                observed_progress_seq: Some(6),
+                command_exit_code: Some(0),
+                active_child_processes: Some(0),
+            },
+            4_418,
+        )?;
+        assert!(should_release);
+        assert!(reset_subtask);
+        assert!(res_done.recovered);
+        assert_eq!(res_done.outcome, RecoveryActionOutcome::RecoveredTargetTurn);
+        assert_eq!(res_done.command_exit_code, Some(0));
+        assert_eq!(res_done.turn_outcome, TurnOutcome::RecoveredFromStall);
         Ok(())
     }
 }

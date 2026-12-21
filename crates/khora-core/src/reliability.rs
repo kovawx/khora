@@ -7,7 +7,8 @@
 //!    restarts so replayed `TurnDone` frames after ack loss return idempotent `op=900 Ack` without
 //!    double-counting usage, cost, events, or downstream flows.
 //! 3. **In-Flight Turn Persistence & Reconciliation**: active dispatches are persisted so Hub
-//!    restart + node reconnect can reconcile running vs completed vs missing vs frozen turns.
+//!    restart + node reconnect can reconcile running vs completed vs missing vs frozen turns, and
+//!    turn sequence numbers remain strictly monotonic across restarts.
 //! 4. **Duplicate Dispatch Guard**: idempotency keys on dispatches prevent duplicate turns.
 //! 5. **Cross-Node Side-Effect Ledger (`SideEffectLedger`)**:
 //!    - Reproduces & prevents double-execution when "side-effect completed, ack/receipt lost":
@@ -21,7 +22,7 @@ use std::collections::HashMap;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use khora_proto::{ErrCode, UsageStats, compute_stable_hash_hex};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 pub const SIDE_EFFECTS_EXT_NS: &str = "khora.side_effects";
@@ -29,10 +30,45 @@ pub const SIDE_EFFECTS_LEDGER_KEY: &str = "ledger";
 pub const TURN_RECEIPTS_EXT_KEY: &str = "turn_receipts";
 pub const IN_FLIGHT_TURNS_EXT_KEY: &str = "in_flight_turns";
 pub const DISPATCH_KEYS_EXT_KEY: &str = "dispatch_keys";
+pub const TURN_SEQ_EXT_KEY: &str = "turn_seq_counter";
 
 const MAX_TURN_RECEIPTS: usize = 2_000;
 const MAX_SIDE_EFFECT_RECORDS: usize = 2_000;
 const MAX_DISPATCH_KEYS: usize = 2_000;
+
+macro_rules! impl_numeric_enum_u8 {
+    ($ty:ident { $($variant:ident = $val:expr),+ $(,)? }) => {
+        impl TryFrom<u8> for $ty {
+            type Error = ErrCode;
+            fn try_from(v: u8) -> Result<Self, Self::Error> {
+                match v {
+                    $($val => Ok(Self::$variant),)+
+                    _ => Err(ErrCode::InvalidPayload),
+                }
+            }
+        }
+
+        impl Serialize for $ty {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                serializer.serialize_u8(*self as u8)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let raw = u8::deserialize(deserializer)?;
+                Self::try_from(raw)
+                    .map_err(|_| serde::de::Error::custom(format!("invalid numeric code {raw}")))
+            }
+        }
+    };
+}
 
 /// Persistent record of a committed `op=204 TurnDone` enabling idempotent ACK replay after
 /// disconnect, late-starting proxy, or Hub restart.
@@ -66,27 +102,56 @@ pub struct PersistedInFlightTurn {
     pub linked_side_effect_key: Option<String>,
 }
 
-/// Retry safety classification for a side-effecting business operation.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// Pure-numeric retry safety classification for a side-effecting business operation.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum RetrySafety {
     /// Safe to retry when previously failed before confirmation (e.g., idempotent upsert).
     #[default]
-    Idempotent,
+    Idempotent = 0,
     /// Cannot safely auto-replay when execution outcome is unknown (e.g., external publish/transfer);
     /// must freeze and escalate for human verification.
-    NonIdempotentUnknownFreeze,
+    NonIdempotentUnknownFreeze = 1,
 }
 
-/// Lifecycle state of an entry in the cross-node [`SideEffectLedger`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+impl_numeric_enum_u8!(RetrySafety {
+    Idempotent = 0,
+    NonIdempotentUnknownFreeze = 1,
+});
+
+/// Pure-numeric lifecycle state of an entry in the cross-node [`SideEffectLedger`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum SideEffectStatus {
-    InFlight,
-    Committed,
-    UnknownFrozen,
-    HumanConfirmedNotApplied,
+    InFlight = 0,
+    Committed = 1,
+    UnknownFrozen = 2,
+    HumanConfirmedNotApplied = 3,
 }
+
+impl_numeric_enum_u8!(SideEffectStatus {
+    InFlight = 0,
+    Committed = 1,
+    UnknownFrozen = 2,
+    HumanConfirmedNotApplied = 3,
+});
+
+/// Pure-numeric disposition code returned when reserving a side-effect key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SideEffectDispositionCode {
+    ProceedExecute = 0,
+    ReplayedCommitted = 1,
+    FrozenPendingHumanVerification = 2,
+    InFlightConflict = 3,
+}
+
+impl_numeric_enum_u8!(SideEffectDispositionCode {
+    ProceedExecute = 0,
+    ReplayedCommitted = 1,
+    FrozenPendingHumanVerification = 2,
+    InFlightConflict = 3,
+});
 
 /// Persistent ledger record for a single logical business side effect across all nodes.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -134,8 +199,7 @@ pub struct SideEffectReserveRequest {
 }
 
 /// Outcome of reserving a side-effect key before running the underlying operation.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-#[serde(tag = "disposition", rename_all = "snake_case")]
+#[derive(Debug, Clone, PartialEq)]
 pub enum SideEffectReserveOutcome {
     /// Caller holds exclusive reservation to execute the side effect once.
     ProceedExecute { record: SideEffectRecord },
@@ -147,14 +211,43 @@ pub enum SideEffectReserveOutcome {
     InFlightConflict { record: SideEffectRecord },
 }
 
-/// Operator decision to unfreeze an `UnknownFrozen` side effect after manual verification.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
+impl SideEffectReserveOutcome {
+    #[must_use]
+    pub const fn disposition_code(&self) -> SideEffectDispositionCode {
+        match self {
+            Self::ProceedExecute { .. } => SideEffectDispositionCode::ProceedExecute,
+            Self::ReplayedCommitted { .. } => SideEffectDispositionCode::ReplayedCommitted,
+            Self::FrozenPendingHumanVerification { .. } => {
+                SideEffectDispositionCode::FrozenPendingHumanVerification
+            }
+            Self::InFlightConflict { .. } => SideEffectDispositionCode::InFlightConflict,
+        }
+    }
+}
+
+/// Pure-numeric operator decision to unfreeze an `UnknownFrozen` side effect after manual verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
 pub enum SideEffectHumanResolution {
     /// Human verified the external target ALREADY applied the effect.
-    ConfirmCommitted,
+    ConfirmCommitted = 1,
     /// Human verified the external target did NOT apply the effect; safe to retry once.
-    ConfirmNotAppliedAllowRetry,
+    ConfirmNotAppliedAllowRetry = 2,
+}
+
+impl_numeric_enum_u8!(SideEffectHumanResolution {
+    ConfirmCommitted = 1,
+    ConfirmNotAppliedAllowRetry = 2,
+});
+
+/// Result of an idempotent client-input dispatch (`POST /v1/input` or WS `op=201`).
+#[derive(Debug, Clone)]
+pub struct IdempotentDispatchOutcome<T> {
+    pub dispatch: Option<T>,
+    pub turn_id: String,
+    pub node_id: Option<String>,
+    pub space_id: Option<String>,
+    pub idempotent_replay: bool,
 }
 
 /// Request payload for `POST /v1/nodes/{node_id}/reconcile`.
@@ -191,6 +284,19 @@ struct ReliabilityState {
     dispatch_keys: HashMap<String, String>,
     /// Cross-node side-effect ledger keyed by `idempotency_key`.
     side_effects: HashMap<String, SideEffectRecord>,
+}
+
+/// Parses numeric sequence suffix from turn IDs like `"t_42"` or `"ext_17"`.
+#[must_use]
+pub fn parse_turn_seq_from_id(turn_id: &str) -> Option<u64> {
+    let trimmed = turn_id.trim();
+    if let Some(num) = trimmed.strip_prefix("t_") {
+        return num.parse::<u64>().ok();
+    }
+    if let Some(num) = trimmed.strip_prefix("ext_") {
+        return num.parse::<u64>().ok();
+    }
+    None
 }
 
 /// Thread-safe reconciliation & idempotency ledger owned by `HubEngine`.
@@ -238,6 +344,89 @@ impl ReliabilityLedger {
         }
     }
 
+    /// Returns the maximum numeric turn sequence present across receipts, in-flight turns, and
+    /// dispatch keys so restarted Hubs never reuse a historical or active turn ID.
+    #[must_use]
+    pub fn max_recorded_turn_seq(&self) -> u64 {
+        let Ok(state) = self.read_state() else {
+            return 0;
+        };
+        let mut max_seq = 0_u64;
+        for tid in state.turn_receipts.keys() {
+            if let Some(n) = parse_turn_seq_from_id(tid) {
+                max_seq = max_seq.max(n);
+            }
+        }
+        for tid in state.in_flight_turns.keys() {
+            if let Some(n) = parse_turn_seq_from_id(tid) {
+                max_seq = max_seq.max(n);
+            }
+        }
+        for tid in state.dispatch_keys.values() {
+            if let Some(n) = parse_turn_seq_from_id(tid) {
+                max_seq = max_seq.max(n);
+            }
+        }
+        max_seq
+    }
+
+    /// Snapshot helpers for transactional rollback when SQLite persistence fails.
+    #[must_use]
+    pub fn snapshot_side_effects(&self) -> Vec<SideEffectRecord> {
+        self.inner
+            .read()
+            .map(|g| g.side_effects.values().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn restore_side_effects(&self, records: Vec<SideEffectRecord>) {
+        if let Ok(mut state) = self.write_state() {
+            state.side_effects = records
+                .into_iter()
+                .map(|r| (r.idempotency_key.clone(), r))
+                .collect();
+        }
+    }
+
+    #[must_use]
+    pub fn snapshot_turns_and_receipts(
+        &self,
+    ) -> (
+        Vec<TurnReceipt>,
+        Vec<PersistedInFlightTurn>,
+        HashMap<String, String>,
+    ) {
+        self.inner
+            .read()
+            .map(|g| {
+                (
+                    g.turn_receipts.values().cloned().collect(),
+                    g.in_flight_turns.values().cloned().collect(),
+                    g.dispatch_keys.clone(),
+                )
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn restore_turns_and_receipts(
+        &self,
+        receipts: Vec<TurnReceipt>,
+        in_flight: Vec<PersistedInFlightTurn>,
+        dispatch_keys: HashMap<String, String>,
+    ) {
+        if let Ok(mut state) = self.write_state() {
+            state.turn_receipts = receipts
+                .into_iter()
+                .map(|r| (r.turn_id.clone(), r))
+                .collect();
+            state.in_flight_turns = in_flight
+                .into_iter()
+                .map(|t| (t.turn_id.clone(), t))
+                .collect();
+            state.dispatch_keys = dispatch_keys;
+        }
+    }
+
     /// Advances and returns the monotonic fencing epoch for `node_id` on new connection registration.
     pub fn next_node_epoch(&self, node_id: &str) -> Result<u64, ErrCode> {
         let mut state = self.write_state()?;
@@ -263,6 +452,23 @@ impl ReliabilityLedger {
             .read()
             .ok()
             .and_then(|g| g.dispatch_keys.get(dispatch_key).cloned())
+    }
+
+    /// Looks up `(turn_id, node_id, space_id)` for an already-recorded `dispatch_key`.
+    #[must_use]
+    pub fn lookup_dispatch_metadata(
+        &self,
+        dispatch_key: &str,
+    ) -> Option<(String, Option<String>, Option<String>)> {
+        let state = self.read_state().ok()?;
+        let tid = state.dispatch_keys.get(dispatch_key)?.clone();
+        if let Some(inf) = state.in_flight_turns.get(&tid) {
+            return Some((tid, Some(inf.node_id.clone()), Some(inf.space_id.clone())));
+        }
+        if let Some(rec) = state.turn_receipts.get(&tid) {
+            return Some((tid, Some(rec.node_id.clone()), Some(rec.space_id.clone())));
+        }
+        Some((tid, None, None))
     }
 
     /// Records a newly dispatched turn in the in-flight table (and optional idempotency key).
@@ -376,11 +582,6 @@ impl ReliabilityLedger {
     }
 
     /// Atomically reserves a cross-node side-effect idempotency key before invoking the target.
-    ///
-    /// - If already `Committed` (on ANY node) with matching payload hash -> `ReplayedCommitted` (zero duplicate execution!).
-    /// - If `UnknownFrozen` -> `FrozenPendingHumanVerification` (refuses blind replay on same or other node!).
-    /// - If `InFlight` -> `InFlightConflict` (single active executor guard for this effect!).
-    /// - If payload hash differs for an existing key -> `Err(ErrCode::InvalidPayload)`.
     pub fn reserve_side_effect(
         &self,
         req: &SideEffectReserveRequest,
@@ -492,11 +693,6 @@ impl ReliabilityLedger {
     }
 
     /// Marks an `InFlight` side effect whose transport/confirmation failed with unknown outcome.
-    ///
-    /// - If `safety == RetrySafety::NonIdempotentUnknownFreeze`: transitions to `UnknownFrozen` so
-    ///   NO node can blindly replay it until human verification.
-    /// - If `safety == RetrySafety::Idempotent`: removes the in-flight reservation so a safe retry
-    ///   can proceed cleanly.
     pub fn mark_side_effect_unknown(
         &self,
         idempotency_key: &str,
@@ -607,6 +803,31 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn reliability_enums_serialize_as_pure_integers() -> Result<(), ErrCode> {
+        assert_eq!(
+            serde_json::to_string(&RetrySafety::NonIdempotentUnknownFreeze)
+                .map_err(|_| ErrCode::InternalError)?,
+            "1"
+        );
+        assert_eq!(
+            serde_json::to_string(&SideEffectStatus::UnknownFrozen)
+                .map_err(|_| ErrCode::InternalError)?,
+            "2"
+        );
+        assert_eq!(
+            serde_json::to_string(&SideEffectDispositionCode::ReplayedCommitted)
+                .map_err(|_| ErrCode::InternalError)?,
+            "1"
+        );
+        assert_eq!(
+            serde_json::to_string(&SideEffectHumanResolution::ConfirmNotAppliedAllowRetry)
+                .map_err(|_| ErrCode::InternalError)?,
+            "2"
+        );
+        Ok(())
+    }
+
+    #[test]
     fn side_effect_commit_replays_once_across_retry_and_node_switch() -> Result<(), ErrCode> {
         let ledger = ReliabilityLedger::new();
         let req_node_a = SideEffectReserveRequest {
@@ -619,7 +840,6 @@ mod tests {
             safety: RetrySafety::NonIdempotentUnknownFreeze,
         };
 
-        // Initial attempt on n_win executes business effect once, then ACK to caller is lost.
         let (out1, _) = ledger.reserve_side_effect(&req_node_a, 1_000)?;
         assert!(matches!(
             out1,
@@ -633,7 +853,6 @@ mod tests {
         )?;
         assert_eq!(committed.business_executions, 1);
 
-        // Retry on same node n_win -> ReplayedCommitted, business_executions stays 1!
         let (out2, _) = ledger.reserve_side_effect(&req_node_a, 1_005)?;
         assert!(matches!(
             out2,
@@ -643,7 +862,6 @@ mod tests {
                     && record.external_ref.as_deref() == Some("ext_pub_001")
         ));
 
-        // Switch node to n_mac -> ReplayedCommitted, business_executions STILL 1!
         let mut req_node_b = req_node_a.clone();
         req_node_b.node_id = "n_mac".to_string();
         req_node_b.turn_id = Some("t_2".to_string());
@@ -657,7 +875,6 @@ mod tests {
                     && record.last_attempt_node_id == "n_mac"
         ));
 
-        // Payload mismatch on same key is rejected!
         let mut bad_payload = req_node_b;
         bad_payload.payload = json!({ "artifact": "pkg-v2" });
         assert_eq!(
@@ -687,7 +904,6 @@ mod tests {
             SideEffectReserveOutcome::ProceedExecute { .. }
         ));
 
-        // Transport drops before target confirms -> freeze!
         let (frozen, _) = ledger.mark_side_effect_unknown(
             "msg:broadcast-42",
             "upstream_timeout_outcome_unknown",
@@ -698,7 +914,6 @@ mod tests {
             Some(SideEffectStatus::UnknownFrozen)
         );
 
-        // Retry on same node AND failover to another node MUST BOTH be frozen!
         let (retry_same, _) = ledger.reserve_side_effect(&req, 2_015)?;
         assert!(matches!(
             retry_same,
@@ -712,7 +927,6 @@ mod tests {
             SideEffectReserveOutcome::FrozenPendingHumanVerification { .. }
         ));
 
-        // Human verifies it was NOT applied -> now safe to retry once!
         let (resolved, _) = ledger.resolve_frozen_side_effect(
             "msg:broadcast-42",
             "human_admin",

@@ -836,14 +836,25 @@ impl HubState {
                             if let Ok(mut waiters) = self.approval_waiters.lock() {
                                 waiters.remove(&pending.approval_id);
                             }
+                            let timeout_now = self.now_ts();
+                            let denied_or_expired = self
+                                .engine
+                                .security_boundary_manager()
+                                .is_explicitly_denied(node_id, tool_id, &args)
+                                .is_some()
+                                || self
+                                    .engine
+                                    .security_boundary_manager()
+                                    .is_grant_expired(node_id, timeout_now);
                             let timeout_dec = self
                                 .engine
                                 .get_node_security_policy(node_id)
                                 .map(|p| match p.approval_timeout_action {
                                     ApprovalTimeoutAction::AutoAllowAllowlisted
-                                        if p.tool_allowlist
-                                            .iter()
-                                            .any(|t| t.trim().eq_ignore_ascii_case(tool_id)) =>
+                                        if !denied_or_expired
+                                            && p.tool_allowlist
+                                                .iter()
+                                                .any(|t| t.trim().eq_ignore_ascii_case(tool_id)) =>
                                     {
                                         ApprovalDecision::AllowOnce
                                     }
@@ -892,15 +903,35 @@ impl HubState {
         }
     }
 
-    /// Submits a client `op=201` input through `HubEngine` and delivers `op=202` to the live node.
-    pub fn submit_and_dispatch(
+    /// Submits a client `op=201` input with optional `idempotency_key` deduplication and delivers
+    /// `op=202` to the live node ONLY on initial execution (never duplicating turns on retry).
+    pub fn submit_and_dispatch_idempotent(
         &self,
         from_id: &str,
         input: ClientInputPayload,
-    ) -> Result<DispatchInstruction, ErrCode> {
+        dispatch_key: Option<&str>,
+    ) -> Result<khora_core::IdempotentDispatchOutcome<DispatchInstruction>, ErrCode> {
         let now_ts = self.now_ts();
-        let dispatch = self.engine.submit_client_input(from_id, input, now_ts)?;
-        if let Err(err) = self.send_dispatch(&dispatch) {
+        let out = if let Some(key) = dispatch_key.map(str::trim).filter(|s| !s.is_empty()) {
+            self.engine
+                .submit_client_input_idempotent_with_meta(from_id, input, key, now_ts)?
+        } else {
+            let disp = self.engine.submit_client_input(from_id, input, now_ts)?;
+            let tid = disp.payload.turn_id.clone();
+            let nid = disp.target_node_id.clone();
+            let sid = disp.payload.space_id.clone();
+            khora_core::IdempotentDispatchOutcome {
+                dispatch: Some(disp),
+                turn_id: tid,
+                node_id: Some(nid),
+                space_id: Some(sid),
+                idempotent_replay: false,
+            }
+        };
+
+        if let Some(ref dispatch) = out.dispatch
+            && let Err(err) = self.send_dispatch(dispatch)
+        {
             tracing::warn!(
                 node_id = %dispatch.target_node_id,
                 turn_id = %dispatch.payload.turn_id,
@@ -920,7 +951,18 @@ impl HubState {
             }
             return Err(err);
         }
-        Ok(dispatch)
+        Ok(out)
+    }
+
+    /// Submits a client `op=201` input through `HubEngine` and delivers `op=202` to the live node.
+    pub fn submit_and_dispatch(
+        &self,
+        from_id: &str,
+        input: ClientInputPayload,
+    ) -> Result<DispatchInstruction, ErrCode> {
+        self.submit_and_dispatch_idempotent(from_id, input, None)?
+            .dispatch
+            .ok_or(ErrCode::InternalError)
     }
 
     /// Attempts to forward any auto-handed-off turns to live peer nodes.
@@ -1340,9 +1382,11 @@ impl HubState {
         Ok((cancelled_ids, dispatched))
     }
 
-    /// P0-1 targeted single-turn recovery: recovers ONLY `turn_id` when evidence is sufficient
-    /// and no fresh progress arrived, sends targeted `op=107` (`action="recover_turn"`) to the
-    /// live node if connected, and forwards any newly unlocked dispatches.
+    /// Phase 1 of P0-1 targeted single-turn recovery: validates evidence, live connection, and
+    /// targeted-recovery capability, then delivers `op=107` (`action="recover_turn"`, explicit
+    /// `target_turn_id`, `recovery_request_id`, `expected_progress_seq` — NEVER abusing
+    /// `source_commit`). Occupancy is NOT released until explicit Phase 2 node confirmation
+    /// (`confirm_stalled_turn_recovery`).
     #[allow(clippy::too_many_arguments)]
     pub fn recover_stalled_turn(
         &self,
@@ -1354,38 +1398,101 @@ impl HubState {
         reset_subtask: bool,
         now_ts: i64,
     ) -> Result<(khora_core::TurnRecoveryResult, usize), ErrCode> {
-        let (result, dispatches) = self.engine.recover_stalled_turn(
+        let connected = self.is_node_connected(node_id);
+        let (pending_opt, result) = self.engine.request_stalled_turn_recovery(
             actor_id,
             node_id,
             turn_id,
             expected_progress_seq,
             note,
             reset_subtask,
+            connected,
             now_ts,
         )?;
-        if result.recovered {
-            let ctrl = NodeControlPayload {
-                node_id: node_id.to_string(),
-                command_id: format!("recover:{turn_id}"),
-                action: "recover_turn".to_string(),
-                target_version: None,
-                download_path: None,
-                sha256: None,
-                source_commit: Some(turn_id.to_string()),
-                allow_source_build: false,
-                force: false,
-                adapter_policy: None,
-            };
-            let _ = self.send_node_control(&ctrl);
-        } else if result.escalated_to_human {
+        if let Some(pending) = pending_opt {
+            let ctrl_payload = json!({
+                "node_id": node_id,
+                "command_id": format!("recover:{}:{}", turn_id, pending.recovery_request_id),
+                "action": "recover_turn",
+                "target_turn_id": turn_id,
+                "recovery_request_id": pending.recovery_request_id,
+                "expected_progress_seq": pending.expected_progress_seq,
+                "allow_source_build": false,
+                "force": false,
+            });
+            if self
+                .send_node_envelope(node_id, OpCode::NodeControl, &ctrl_payload)
+                .is_err()
+            {
+                let failed = self.engine.mark_recovery_delivery_failed(
+                    actor_id,
+                    node_id,
+                    turn_id,
+                    &pending.recovery_request_id,
+                    now_ts,
+                )?;
+                self.emit_webhook_event(
+                    "agent_notify_human",
+                    format!("Turn {turn_id} on {node_id} recovery delivery failed"),
+                    format!("outcome={}", failed.outcome as u8),
+                    json!({
+                        "kind": "turn_recovery_escalated",
+                        "node_id": node_id,
+                        "turn_id": turn_id,
+                        "outcome": failed.outcome,
+                        "command_exit_code": failed.command_exit_code,
+                        "decision_basis": failed.audit.decision_basis,
+                    }),
+                );
+                return Ok((failed, 0));
+            }
+            return Ok((result, 0));
+        }
+
+        if result.escalated_to_human {
             self.emit_webhook_event(
                 "agent_notify_human",
                 format!("Turn {turn_id} on {node_id} escalated to human verification"),
-                result.audit.note.clone(),
+                format!("outcome={}", result.outcome as u8),
                 json!({
                     "kind": "turn_recovery_escalated",
                     "node_id": node_id,
                     "turn_id": turn_id,
+                    "outcome": result.outcome,
+                    "command_exit_code": result.command_exit_code,
+                    "decision_basis": result.audit.decision_basis,
+                }),
+            );
+        }
+        Ok((result, 0))
+    }
+
+    /// Phase 2 of P0-1 targeted single-turn recovery: processes explicit node confirmation
+    /// (`RecoveryConfirmationCode::TargetStopped`, `AbortedNewProgress`, etc.) and releases
+    /// occupancy + unlocks downstream ONLY on confirmed `TargetStopped`.
+    pub fn confirm_stalled_turn_recovery(
+        &self,
+        actor_id: &str,
+        node_id: &str,
+        conf: &khora_core::TurnRecoveryConfirmation,
+        now_ts: i64,
+    ) -> Result<(khora_core::TurnRecoveryResult, usize), ErrCode> {
+        let (result, dispatches) = self
+            .engine
+            .confirm_stalled_turn_recovery(actor_id, node_id, conf, now_ts)?;
+        if result.escalated_to_human {
+            self.emit_webhook_event(
+                "agent_notify_human",
+                format!(
+                    "Turn {} on {node_id} recovery unconfirmed; escalated to human",
+                    conf.target_turn_id
+                ),
+                format!("outcome={}", result.outcome as u8),
+                json!({
+                    "kind": "turn_recovery_escalated",
+                    "node_id": node_id,
+                    "turn_id": conf.target_turn_id,
+                    "recovery_request_id": conf.recovery_request_id,
                     "outcome": result.outcome,
                     "command_exit_code": result.command_exit_code,
                     "decision_basis": result.audit.decision_basis,
@@ -1406,10 +1513,10 @@ impl HubState {
             self.emit_webhook_event(
                 "agent_notify_human",
                 format!(
-                    "Execution alert: {} turn {} ({:?})",
-                    alert.node_id, alert.turn_id, alert.activity
+                    "Execution alert: {} turn {} (activity={})",
+                    alert.node_id, alert.turn_id, alert.activity as u8
                 ),
-                alert.decision_basis.explanation.clone(),
+                format!("rule_code={}", alert.decision_basis.rule_code as u16),
                 json!({
                     "kind": "execution_stall_alert",
                     "node_id": alert.node_id,

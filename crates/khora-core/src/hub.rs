@@ -37,20 +37,22 @@ use serde_json::{Value, json};
 use crate::event_bus::EventBus;
 use crate::execution::{
     ExecutionStallAlert, ExecutionTelemetry, ExecutionTracker, NodeExecutionView,
-    RECOVERY_AUDIT_EXT_KEY, RELIABILITY_EXT_NS, StallPolicyConfig, TurnOutcomeRecord,
-    TurnRecoveryAuditRecord, TurnRecoveryResult,
+    PendingTurnRecovery, RECOVERY_AUDIT_EXT_KEY, RELIABILITY_EXT_NS, StallPolicyConfig,
+    TurnOutcomeRecord, TurnRecoveryAuditRecord, TurnRecoveryConfirmation, TurnRecoveryResult,
 };
 use crate::flow_router::FlowRouter;
 use crate::node_registry::{NodeRecord, NodeRegistry, PendingTurn, SuspendedTurn};
 use crate::reliability::{
-    DISPATCH_KEYS_EXT_KEY, IN_FLIGHT_TURNS_EXT_KEY, NodeReconcileReport, NodeReconcileRequest,
-    PersistedInFlightTurn, ReliabilityLedger, RetrySafety, SIDE_EFFECTS_EXT_NS,
-    SIDE_EFFECTS_LEDGER_KEY, SideEffectHumanResolution, SideEffectRecord,
-    SideEffectReserveOutcome, SideEffectReserveRequest, TURN_RECEIPTS_EXT_KEY, TurnReceipt,
+    DISPATCH_KEYS_EXT_KEY, IN_FLIGHT_TURNS_EXT_KEY, IdempotentDispatchOutcome, NodeReconcileReport,
+    NodeReconcileRequest, PersistedInFlightTurn, ReliabilityLedger, RetrySafety,
+    SIDE_EFFECTS_EXT_NS, SIDE_EFFECTS_LEDGER_KEY, SideEffectHumanResolution, SideEffectRecord,
+    SideEffectReserveOutcome, SideEffectReserveRequest, TURN_RECEIPTS_EXT_KEY, TURN_SEQ_EXT_KEY,
+    TurnReceipt, parse_turn_seq_from_id,
 };
 use crate::security_boundary::{
-    ModelBoundaryVerdict, SECURITY_AUDIT_EXT_KEY, SECURITY_AUDIT_EXT_NS,
+    AuditActorRoleCode, ModelBoundaryVerdict, SECURITY_AUDIT_EXT_KEY, SECURITY_AUDIT_EXT_NS,
     SECURITY_BOUNDARY_EXT_NS, SecurityAuditEntry, SecurityBoundaryManager, SecurityBoundaryPolicy,
+    SecurityDecisionCode, SecurityExecResultCode,
 };
 use crate::space_manager::SpaceManager;
 use crate::supervisor::{
@@ -427,11 +429,13 @@ pub struct HubEngine {
     recent_handoffs: Mutex<VecDeque<RecentHandoffEdge>>,
     handoff_reminder_cooldowns: Mutex<HashMap<String, i64>>,
     alerted_stalled_turns: Mutex<HashSet<String>>,
+    idempotent_post_lock: Mutex<()>,
     supervisor: Arc<dyn EngineSupervisor>,
     autonomy_paused: AtomicBool,
     require_independent_verify: AtomicBool,
     sensory_llm_dispatch: AtomicBool,
     strict_sleep_guard: AtomicBool,
+    inject_ext_write_failure: AtomicBool,
     schedule_seq: AtomicU64,
     goal_seq: AtomicU64,
     subtask_seq: AtomicU64,
@@ -527,6 +531,7 @@ impl HubEngine {
             recent_handoffs: Mutex::new(VecDeque::new()),
             handoff_reminder_cooldowns: Mutex::new(HashMap::new()),
             alerted_stalled_turns: Mutex::new(HashSet::new()),
+            idempotent_post_lock: Mutex::new(()),
             supervisor: Arc::new(DeterministicSupervisor::new(
                 HANDOFF_LOOP_PAIR_THRESHOLD,
                 HANDOFF_LOOP_SPACE_THRESHOLD,
@@ -535,6 +540,7 @@ impl HubEngine {
             require_independent_verify: AtomicBool::new(false),
             sensory_llm_dispatch: AtomicBool::new(true),
             strict_sleep_guard: AtomicBool::new(false),
+            inject_ext_write_failure: AtomicBool::new(false),
             schedule_seq: AtomicU64::new(1),
             goal_seq: AtomicU64::new(1),
             subtask_seq: AtomicU64::new(1),
@@ -7167,6 +7173,90 @@ impl HubEngine {
         Ok(event_id)
     }
 
+    /// Posts a space event with optional cross-node, restart-safe `idempotency_key` deduplication.
+    ///
+    /// Both MCP `khora_space_post` and world tool `khora.space_post` share this single path so
+    /// duplicate retries (same node, cross-node, concurrent, or post-restart) emit strictly ONE
+    /// space event and return the committed `event_id`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_space_event_idempotent(
+        &self,
+        actor_id: &str,
+        actor_role: TokenRole,
+        space_id: &str,
+        turn_id: Option<String>,
+        content: String,
+        idempotency_key: Option<&str>,
+        now_ts: i64,
+    ) -> Result<(String, bool, u32), ErrCode> {
+        // Validate authorization & cross-space boundary BEFORE touching side-effect ledger.
+        self.verify_space_membership(actor_id, actor_role, space_id)?;
+
+        let Some(idem_key) = idempotency_key.map(str::trim).filter(|s| !s.is_empty()) else {
+            let eid = self.post_space_event(actor_id, actor_role, space_id, turn_id, content, now_ts)?;
+            return Ok((eid, false, 1));
+        };
+
+        let _guard = self
+            .idempotent_post_lock
+            .lock()
+            .map_err(|_| ErrCode::InternalError)?;
+
+        let reserve = self.reserve_side_effect(
+            &SideEffectReserveRequest {
+                idempotency_key: idem_key.to_string(),
+                operation: "space_post".to_string(),
+                node_id: actor_id.to_string(),
+                turn_id: turn_id.clone(),
+                space_id: Some(space_id.to_string()),
+                payload: json!({
+                    "space_id": space_id,
+                    "content": content,
+                }),
+                safety: RetrySafety::Idempotent,
+            },
+            now_ts,
+        )?;
+        match reserve {
+            SideEffectReserveOutcome::ReplayedCommitted { record } => Ok((
+                record.external_ref.unwrap_or_default(),
+                true,
+                record.business_executions,
+            )),
+            SideEffectReserveOutcome::FrozenPendingHumanVerification { .. } => {
+                Err(ErrCode::ApprovalPending)
+            }
+            SideEffectReserveOutcome::InFlightConflict { .. } => Err(ErrCode::NodeUnavailable),
+            SideEffectReserveOutcome::ProceedExecute { .. } => {
+                let event_id = match self.post_space_event(
+                    actor_id,
+                    actor_role,
+                    space_id,
+                    turn_id,
+                    content,
+                    now_ts,
+                ) {
+                    Ok(eid) => eid,
+                    Err(err) => {
+                        let _ = self.mark_side_effect_unknown(
+                            idem_key,
+                            "space_post_failed_before_commit",
+                            now_ts,
+                        );
+                        return Err(err);
+                    }
+                };
+                self.commit_side_effect(
+                    idem_key,
+                    Some(event_id.clone()),
+                    json!({ "event_id": event_id, "space_id": space_id }),
+                    now_ts,
+                )?;
+                Ok((event_id, false, 1))
+            }
+        }
+    }
+
     fn verify_space_membership(
         &self,
         actor_id: &str,
@@ -7185,12 +7275,12 @@ impl HubEngine {
         {
             self.record_security_audit(
                 actor_id,
-                "node",
+                AuditActorRoleCode::Node,
                 &format!("space:{space_id}"),
                 "space_access",
-                "cross_space_deny",
-                "blocked_not_executed",
-                "space_outside_security_boundary_allowed_spaces",
+                SecurityDecisionCode::CrossSpaceDeny,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::SpaceNotFoundOrNotMember),
                 json!({ "space_id": space_id }),
                 current_unix_ts(),
             );
@@ -7200,12 +7290,12 @@ impl HubEngine {
         if !allowed {
             self.record_security_audit(
                 actor_id,
-                role_label(actor_role),
+                role_audit_code(actor_role),
                 &format!("space:{space_id}"),
                 "space_access",
-                "cross_space_deny",
-                "blocked_not_executed",
-                "actor_not_member_of_space",
+                SecurityDecisionCode::CrossSpaceDeny,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::SpaceNotFoundOrNotMember),
                 json!({ "space_id": space_id }),
                 current_unix_ts(),
             );
@@ -7420,7 +7510,7 @@ impl HubEngine {
             candidate_meta
         };
 
-        let turn_id = format!("t_{}", self.turn_seq.fetch_add(1, Ordering::Relaxed));
+        let turn_id = self.allocate_turn_id(now_ts)?;
         let event_id = self.next_event_id();
         let turn_token_budget = resolve_turn_budget(
             dispatch_ctx.remaining_token_budget,
@@ -7497,7 +7587,9 @@ impl HubEngine {
         )?;
         self.execution
             .on_turn_dispatched(&target_meta.node_id, &turn_id, now_ts);
-        if let Ok((in_flight, dispatch_keys)) = self.reliability.record_in_flight(
+        let (prev_receipts, prev_in_flight, prev_keys) =
+            self.reliability.snapshot_turns_and_receipts();
+        let (in_flight, dispatch_keys) = self.reliability.record_in_flight(
             PersistedInFlightTurn {
                 turn_id: turn_id.clone(),
                 event_id: event_id.clone(),
@@ -7510,8 +7602,14 @@ impl HubEngine {
                 dispatch_idempotency_key: None,
                 linked_side_effect_key: None,
             },
-        ) {
-            self.persist_in_flight_turns(&in_flight, &dispatch_keys, now_ts);
+        )?;
+        if let Err(err) = self.persist_in_flight_turns(&in_flight, &dispatch_keys, now_ts) {
+            self.reliability
+                .restore_turns_and_receipts(prev_receipts, prev_in_flight, prev_keys);
+            let _ = self
+                .nodes
+                .force_cancel_single_turn(&target_meta.node_id, &turn_id, now_ts);
+            return Err(err);
         }
         let final_stage_hint = match (adaptive_hint, dispatch_ctx.space.stage_hint) {
             (Some(ah), Some(existing)) if !existing.trim().is_empty() => {
@@ -7593,30 +7691,36 @@ impl HubEngine {
         mut done: TurnDonePayload,
         now_ts: i64,
     ) -> Result<Vec<DispatchInstruction>, ErrCode> {
-        // P0-2 Idempotent TurnDone replay: if this turn_id was ALREADY committed (e.g. ACK was
-        // lost before disconnect or Hub restarted), return Ok(empty) without double-counting usage,
-        // cost, event logs, or downstream flows.
-        if let Ok(Some((receipt, all_receipts))) =
-            self.reliability.record_duplicate_turn_receipt(&done.turn_id)
-        {
-            if receipt.node_id != node_id {
-                self.record_security_audit(
-                    node_id,
-                    "node",
-                    &format!("turn:{}", done.turn_id),
-                    "turn_done_replay",
-                    "idempotent_ignore",
-                    "no_duplicate_effect",
-                    &format!(
-                        "cross_node_duplicate_turn_done_ignored(original_node={})",
-                        receipt.node_id
-                    ),
-                    json!({ "turn_id": done.turn_id, "original_node": receipt.node_id }),
-                    now_ts,
-                );
+        // P0-2 Idempotent TurnDone replay: ONLY treat a historical TurnReceipt as a duplicate
+        // replay when `(node_id, turn_id)` is NOT currently an active turn in NodeRegistry.
+        // This guarantees a historical receipt can never swallow a live active turn's completion.
+        let is_currently_active = self.nodes.get_active_turn(node_id, &done.turn_id).is_ok();
+        if !is_currently_active {
+            let (prev_receipts, prev_in_flight, prev_keys) =
+                self.reliability.snapshot_turns_and_receipts();
+            if let Some((receipt, all_receipts)) =
+                self.reliability.record_duplicate_turn_receipt(&done.turn_id)?
+            {
+                if let Err(err) = self.persist_turn_receipts(&all_receipts, now_ts) {
+                    self.reliability
+                        .restore_turns_and_receipts(prev_receipts, prev_in_flight, prev_keys);
+                    return Err(err);
+                }
+                if receipt.node_id != node_id {
+                    self.record_security_audit(
+                        node_id,
+                        AuditActorRoleCode::Node,
+                        &format!("turn:{}", done.turn_id),
+                        "turn_done_replay",
+                        SecurityDecisionCode::IdempotentIgnore,
+                        SecurityExecResultCode::NoDuplicateEffect,
+                        None,
+                        json!({ "turn_id": done.turn_id, "original_node": receipt.node_id }),
+                        now_ts,
+                    );
+                }
+                return Ok(Vec::new());
             }
-            self.persist_turn_receipts(&all_receipts, now_ts);
-            return Ok(Vec::new());
         }
 
         // Hub-restart recovery path: if turn_id is absent from volatile active_turns but exists in
@@ -7655,7 +7759,9 @@ impl HubEngine {
         )?;
         self.execution
             .on_turn_completed(node_id, &done.turn_id, &turn.space_id, done.status_code, now_ts);
-        if let Ok((all_receipts, remaining_in_flight)) = self.reliability.commit_turn_receipt(
+        let (prev_receipts, prev_in_flight, prev_keys) =
+            self.reliability.snapshot_turns_and_receipts();
+        let (all_receipts, remaining_in_flight) = self.reliability.commit_turn_receipt(
             TurnReceipt {
                 turn_id: done.turn_id.clone(),
                 node_id: node_id.to_string(),
@@ -7666,14 +7772,19 @@ impl HubEngine {
                 committed_at: now_ts,
                 duplicate_replay_count: 0,
             },
-        ) {
-            self.persist_turn_receipts(&all_receipts, now_ts);
+        )?;
+        if let Err(err) = self.persist_turn_receipts(&all_receipts, now_ts).and_then(|()| {
             self.put_internal_ext_doc(
                 RELIABILITY_EXT_NS,
                 IN_FLIGHT_TURNS_EXT_KEY,
                 json!({ "turns": remaining_in_flight, "updated_at": now_ts }),
                 now_ts,
-            );
+            )
+        }) {
+            self.reliability
+                .restore_turns_and_receipts(prev_receipts, prev_in_flight, prev_keys);
+            let _ = self.nodes.restore_in_flight_turn(node_id, turn, now_ts);
+            return Err(err);
         }
         if done.phases.is_empty() && !turn.phase_traces.is_empty() {
             done.phases = turn.phase_traces;
@@ -7867,7 +7978,7 @@ impl HubEngine {
                 candidate_meta
             };
 
-            let follow_turn_id = format!("t_{}", self.turn_seq.fetch_add(1, Ordering::Relaxed));
+            let follow_turn_id = self.allocate_turn_id(now_ts)?;
             let turn_token_budget = resolve_turn_budget(
                 dispatch_ctx.remaining_token_budget,
                 target_meta.contract.token_budget_daily,
@@ -8053,18 +8164,19 @@ impl HubEngine {
             .map(|t| t.space_id);
 
         // P0-3: Explicit deny ALWAYS wins before contract/allowlist/FullAccess checks.
-        if let Some(deny_reason) =
-            self.security_boundary
-                .is_explicitly_denied(node_id, &req.tool_id, &req.args)
+        if self
+            .security_boundary
+            .is_explicitly_denied(node_id, &req.tool_id, &req.args)
+            .is_some()
         {
             self.record_security_audit(
                 node_id,
-                "node",
+                AuditActorRoleCode::Node,
                 &format!("tool:{}", req.tool_id),
                 "tool_exec",
-                "deny",
-                "blocked_not_executed",
-                &deny_reason,
+                SecurityDecisionCode::Deny,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::PermissionDenied),
                 json!({ "turn_id": req.turn_id, "space_id": space_id, "args": req.args }),
                 now_ts,
             );
@@ -8077,12 +8189,12 @@ impl HubEngine {
         {
             self.record_security_audit(
                 node_id,
-                "node",
+                AuditActorRoleCode::Node,
                 &format!("space:{sp}:tool:{}", req.tool_id),
                 "tool_exec",
-                "cross_space_deny",
-                "blocked_not_executed",
-                "space_outside_security_boundary_allowed_spaces",
+                SecurityDecisionCode::CrossSpaceDeny,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::PermissionDenied),
                 json!({ "turn_id": req.turn_id, "space_id": sp }),
                 now_ts,
             );
@@ -8115,17 +8227,18 @@ impl HubEngine {
         if grant_expired || space_grant_expired {
             self.record_security_audit(
                 node_id,
-                "node",
+                AuditActorRoleCode::Node,
                 &format!("tool:{}", req.tool_id),
                 "tool_exec",
-                "expired_reject",
-                "blocked_not_executed",
-                if grant_expired {
-                    "node_security_grant_expired"
-                } else {
-                    "space_approval_grant_expired"
-                },
-                json!({ "turn_id": req.turn_id, "space_id": space_id }),
+                SecurityDecisionCode::ExpiredReject,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::PermissionDenied),
+                json!({
+                    "turn_id": req.turn_id,
+                    "space_id": space_id,
+                    "node_grant_expired": grant_expired,
+                    "space_grant_expired": space_grant_expired
+                }),
                 now_ts,
             );
         }
@@ -8134,12 +8247,12 @@ impl HubEngine {
             ToolGateDecision::Deny => {
                 self.record_security_audit(
                     node_id,
-                    "node",
+                    AuditActorRoleCode::Node,
                     &format!("tool:{}", req.tool_id),
                     "tool_exec",
-                    "deny",
-                    "blocked_not_executed",
-                    "tool_not_in_contract_allowed_or_approval_list",
+                    SecurityDecisionCode::Deny,
+                    SecurityExecResultCode::BlockedNotExecuted,
+                    Some(ErrCode::PermissionDenied),
                     json!({ "turn_id": req.turn_id, "space_id": space_id, "args": req.args }),
                     now_ts,
                 );
@@ -8156,12 +8269,12 @@ impl HubEngine {
                 )?;
                 self.record_security_audit(
                     node_id,
-                    "node",
+                    AuditActorRoleCode::Node,
                     &format!("tool:{}", req.tool_id),
                     "tool_exec",
-                    "pending_approval",
-                    "deferred_pending_approval",
-                    "requires_human_approval",
+                    SecurityDecisionCode::Deny,
+                    SecurityExecResultCode::PendingApproval,
+                    Some(ErrCode::ApprovalPending),
                     json!({
                         "approval_id": pending.approval_id,
                         "turn_id": req.turn_id,
@@ -8512,105 +8625,23 @@ impl HubEngine {
                     .or(active_space_id)
                     .ok_or(ErrCode::SpaceNotFoundOrNotMember)?;
 
-                if let Some(idem_key) = parsed
-                    .idempotency_key
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    let reserve = self.reserve_side_effect(
-                        &SideEffectReserveRequest {
-                            idempotency_key: idem_key.to_string(),
-                            operation: "space_post".to_string(),
-                            node_id: node_id.to_string(),
-                            turn_id: Some(turn_id.to_string()),
-                            space_id: Some(target_space_id.to_string()),
-                            payload: json!({
-                                "space_id": target_space_id,
-                                "content": parsed.content,
-                            }),
-                            safety: RetrySafety::Idempotent,
-                        },
-                        now_ts,
-                    )?;
-                    match reserve {
-                        SideEffectReserveOutcome::ReplayedCommitted { record } => {
-                            return Ok((
-                                json!({
-                                    "executed_by_hub": true,
-                                    "idempotent_replay": true,
-                                    "event_id": record.external_ref,
-                                    "space_id": target_space_id,
-                                    "business_executions": record.business_executions,
-                                }),
-                                Vec::new(),
-                            ));
-                        }
-                        SideEffectReserveOutcome::FrozenPendingHumanVerification { record } => {
-                            return Ok((
-                                json!({
-                                    "executed_by_hub": false,
-                                    "frozen_pending_human_verification": true,
-                                    "idempotency_key": record.idempotency_key,
-                                    "freeze_reason": record.freeze_reason,
-                                }),
-                                Vec::new(),
-                            ));
-                        }
-                        SideEffectReserveOutcome::InFlightConflict { .. } => {
-                            return Err(ErrCode::NodeUnavailable);
-                        }
-                        SideEffectReserveOutcome::ProceedExecute { .. } => {}
-                    }
-                    let event_id = match self.post_space_event(
+                let (event_id, idempotent_replay, business_executions) =
+                    self.post_space_event_idempotent(
                         node_id,
                         role,
                         target_space_id,
                         Some(turn_id.to_string()),
                         parsed.content,
+                        parsed.idempotency_key.as_deref(),
                         now_ts,
-                    ) {
-                        Ok(eid) => eid,
-                        Err(err) => {
-                            let _ = self.mark_side_effect_unknown(
-                                idem_key,
-                                "space_post_failed_before_commit",
-                                now_ts,
-                            );
-                            return Err(err);
-                        }
-                    };
-                    let _ = self.commit_side_effect(
-                        idem_key,
-                        Some(event_id.clone()),
-                        json!({ "event_id": event_id, "space_id": target_space_id }),
-                        now_ts,
-                    );
-                    return Ok((
-                        json!({
-                            "executed_by_hub": true,
-                            "idempotent_replay": false,
-                            "event_id": event_id,
-                            "space_id": target_space_id,
-                            "business_executions": 1,
-                        }),
-                        Vec::new(),
-                    ));
-                }
-
-                let event_id = self.post_space_event(
-                    node_id,
-                    role,
-                    target_space_id,
-                    Some(turn_id.to_string()),
-                    parsed.content,
-                    now_ts,
-                )?;
+                    )?;
                 Ok((
                     json!({
                         "executed_by_hub": true,
+                        "idempotent_replay": idempotent_replay,
                         "event_id": event_id,
                         "space_id": target_space_id,
+                        "business_executions": business_executions,
                     }),
                     Vec::new(),
                 ))
@@ -9582,6 +9613,8 @@ impl HubEngine {
                     mention_node_ids: Vec<String>,
                     #[serde(default)]
                     expect_reply: Option<bool>,
+                    #[serde(default)]
+                    idempotency_key: Option<String>,
                 }
                 let parsed: SpeakArgs =
                     serde_json::from_value(args.clone()).map_err(|_| ErrCode::InvalidPayload)?;
@@ -9607,14 +9640,88 @@ impl HubEngine {
                     return Err(ErrCode::SpaceNotFoundOrNotMember);
                 }
 
-                let event_id = self.post_space_event(
+                let idem_key = parsed
+                    .idempotency_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let _idem_guard = if idem_key.is_some() {
+                    Some(
+                        self.idempotent_post_lock
+                            .lock()
+                            .map_err(|_| ErrCode::InternalError)?,
+                    )
+                } else {
+                    None
+                };
+                if let Some(ref key) = idem_key {
+                    let reserve = self.reserve_side_effect(
+                        &SideEffectReserveRequest {
+                            idempotency_key: key.clone(),
+                            operation: "khora_speak".to_string(),
+                            node_id: node_id.to_string(),
+                            turn_id: Some(turn_id.to_string()),
+                            space_id: Some(target_space_id.to_string()),
+                            payload: json!({
+                                "space_id": target_space_id,
+                                "content": content,
+                                "mention_node_id": parsed.mention_node_id,
+                                "mention_node_ids": parsed.mention_node_ids,
+                                "expect_reply": parsed.expect_reply,
+                            }),
+                            safety: RetrySafety::Idempotent,
+                        },
+                        now_ts,
+                    )?;
+                    match reserve {
+                        SideEffectReserveOutcome::ReplayedCommitted { record } => {
+                            let mut val = record.result.unwrap_or_else(|| {
+                                json!({
+                                    "executed_by_hub": true,
+                                    "event_id": record.external_ref,
+                                    "space_id": target_space_id,
+                                })
+                            });
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("idempotent_replay".to_string(), json!(true));
+                                obj.insert(
+                                    "business_executions".to_string(),
+                                    json!(record.business_executions),
+                                );
+                            }
+                            return Ok((val, Vec::new()));
+                        }
+                        SideEffectReserveOutcome::FrozenPendingHumanVerification { .. } => {
+                            return Err(ErrCode::ApprovalPending);
+                        }
+                        SideEffectReserveOutcome::InFlightConflict { .. } => {
+                            return Err(ErrCode::NodeUnavailable);
+                        }
+                        SideEffectReserveOutcome::ProceedExecute { .. } => {}
+                    }
+                }
+
+                let event_id = match self.post_space_event(
                     node_id,
                     role,
                     target_space_id,
                     Some(turn_id.to_string()),
                     content.to_string(),
                     now_ts,
-                )?;
+                ) {
+                    Ok(eid) => eid,
+                    Err(err) => {
+                        if let Some(ref key) = idem_key {
+                            let _ = self.mark_side_effect_unknown(
+                                key,
+                                "khora_speak_failed_before_commit",
+                                now_ts,
+                            );
+                        }
+                        return Err(err);
+                    }
+                };
 
                 let mut explicit_mentions: Vec<String> = Vec::new();
                 if let Some(m) = parsed
@@ -9796,18 +9903,25 @@ impl HubEngine {
                     }
                 }
 
-                Ok((
-                    json!({
-                        "executed_by_hub": true,
-                        "event_id": event_id,
-                        "space_id": target_space_id,
-                        "dispatched_to": dispatched_to,
-                        "dispatched_peers": dispatched_peers,
-                        "reply_turn_id": reply_turn_id,
-                        "autonomy_paused": autonomy_paused,
-                    }),
-                    dispatches,
-                ))
+                let result_val = json!({
+                    "executed_by_hub": true,
+                    "idempotent_replay": false,
+                    "event_id": event_id,
+                    "space_id": target_space_id,
+                    "dispatched_to": dispatched_to,
+                    "dispatched_peers": dispatched_peers,
+                    "reply_turn_id": reply_turn_id,
+                    "autonomy_paused": autonomy_paused,
+                });
+                if let Some(ref key) = idem_key {
+                    self.commit_side_effect(
+                        key,
+                        Some(event_id.clone()),
+                        result_val.clone(),
+                        now_ts,
+                    )?;
+                }
+                Ok((result_val, dispatches))
             }
             WORLD_TOOL_UPDATE_RELATION => {
                 #[derive(Deserialize)]
@@ -11509,12 +11623,14 @@ impl HubEngine {
             return Err(ErrCode::NodeNotFound);
         }
 
-        let effective_turn_id = turn_id
+        let effective_turn_id = match turn_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("ext_{}", self.turn_seq.fetch_add(1, Ordering::Relaxed)));
+        {
+            Some(s) => s.to_string(),
+            None => self.allocate_ext_turn_id(now_ts)?,
+        };
         let resolved_space = space_id
             .as_deref()
             .map(str::trim)
@@ -11530,18 +11646,19 @@ impl HubEngine {
 
         // P0-3: Explicit deny ALWAYS wins on external approval requests too (never queues for
         // model auto-approval or executes).
-        if let Some(deny_reason) =
-            self.security_boundary
-                .is_explicitly_denied(node_id, trimmed_tool, &args)
+        if self
+            .security_boundary
+            .is_explicitly_denied(node_id, trimmed_tool, &args)
+            .is_some()
         {
             self.record_security_audit(
                 node_id,
-                "node",
+                AuditActorRoleCode::Node,
                 &format!("tool:{trimmed_tool}"),
                 "approval_request",
-                "deny",
-                "blocked_not_executed",
-                &deny_reason,
+                SecurityDecisionCode::Deny,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::PermissionDenied),
                 json!({ "turn_id": effective_turn_id, "space_id": resolved_space, "args": args }),
                 now_ts,
             );
@@ -11553,12 +11670,12 @@ impl HubEngine {
         {
             self.record_security_audit(
                 node_id,
-                "node",
+                AuditActorRoleCode::Node,
                 &format!("space:{sp}:tool:{trimmed_tool}"),
                 "approval_request",
-                "cross_space_deny",
-                "blocked_not_executed",
-                "space_outside_security_boundary_allowed_spaces",
+                SecurityDecisionCode::CrossSpaceDeny,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::PermissionDenied),
                 json!({ "turn_id": effective_turn_id, "space_id": sp }),
                 now_ts,
             );
@@ -11583,17 +11700,18 @@ impl HubEngine {
         if grant_expired || space_grant_expired {
             self.record_security_audit(
                 node_id,
-                "node",
+                AuditActorRoleCode::Node,
                 &format!("tool:{trimmed_tool}"),
                 "approval_request",
-                "expired_reject",
-                "deferred_pending_approval",
-                if grant_expired {
-                    "node_security_grant_expired"
-                } else {
-                    "space_approval_grant_expired"
-                },
-                json!({ "turn_id": effective_turn_id, "space_id": resolved_space }),
+                SecurityDecisionCode::ExpiredReject,
+                SecurityExecResultCode::PendingApproval,
+                Some(ErrCode::PermissionDenied),
+                json!({
+                    "turn_id": effective_turn_id,
+                    "space_id": resolved_space,
+                    "node_grant_expired": grant_expired,
+                    "space_grant_expired": space_grant_expired
+                }),
                 now_ts,
             );
         }
@@ -11602,12 +11720,12 @@ impl HubEngine {
         if auto_allowed {
             self.record_security_audit(
                 node_id,
-                "node",
+                AuditActorRoleCode::Node,
                 &format!("tool:{trimmed_tool}"),
                 "approval_request",
-                "allow",
-                "executed",
-                "auto_approved_within_valid_policy_or_space_grant",
+                SecurityDecisionCode::Allow,
+                SecurityExecResultCode::Executed,
+                None,
                 json!({ "turn_id": effective_turn_id, "space_id": resolved_space, "args": args }),
                 now_ts,
             );
@@ -11741,40 +11859,46 @@ impl HubEngine {
         })?;
         let audit_decision = if actor_id == "approval_timeout" || actor_id == "system_timeout" {
             if req.decision == ApprovalDecision::Reject {
-                "timeout_reject"
+                SecurityDecisionCode::TimeoutReject
             } else {
-                "timeout_allow"
+                SecurityDecisionCode::Allow
             }
         } else if req.decision == ApprovalDecision::Reject {
-            "deny"
+            SecurityDecisionCode::Deny
         } else {
-            "allow"
+            SecurityDecisionCode::Allow
         };
         let audit_exec = if req.decision == ApprovalDecision::Reject {
-            "blocked_not_executed"
+            SecurityExecResultCode::BlockedNotExecuted
         } else {
-            "executed"
+            SecurityExecResultCode::Executed
+        };
+        let actor_role_code = if actor_id == "approval_timeout" || actor_id == "system_timeout" {
+            AuditActorRoleCode::System
+        } else if actor_id == "jev_decision" {
+            AuditActorRoleCode::ModelAdvisor
+        } else {
+            AuditActorRoleCode::Admin
         };
         self.record_security_audit(
             actor_id,
-            if actor_id == "approval_timeout" || actor_id == "system_timeout" {
-                "system_timeout"
-            } else if actor_id == "jev_decision" {
-                "model_advisor"
-            } else {
-                "admin"
-            },
+            actor_role_code,
             &format!("node:{}:tool:{}", pending.node_id, pending.tool_id),
             "approval_decision",
             audit_decision,
             audit_exec,
-            &format!("approval_resolved({decision_str})"),
+            if req.decision == ApprovalDecision::Reject {
+                Some(ErrCode::PermissionDenied)
+            } else {
+                None
+            },
             json!({
                 "approval_id": req.approval_id,
                 "node_id": pending.node_id,
                 "space_id": pending.space_id,
                 "turn_id": pending.turn_id,
                 "tool_id": pending.tool_id,
+                "decision": req.decision as u8,
                 "args": pending.args,
             }),
             now_ts,
@@ -12017,12 +12141,12 @@ impl HubEngine {
         {
             self.record_security_audit(
                 actor_id,
-                "node",
+                AuditActorRoleCode::Node,
                 &format!("memory_space:{space_id}"),
                 "memory_access",
-                "cross_space_deny",
-                "blocked_not_executed",
-                "space_outside_security_boundary_allowed_spaces",
+                SecurityDecisionCode::CrossSpaceDeny,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::MemScopeForbidden),
                 json!({ "space_id": space_id }),
                 current_unix_ts(),
             );
@@ -12035,12 +12159,12 @@ impl HubEngine {
         if !allowed {
             self.record_security_audit(
                 actor_id,
-                role_label(actor_role),
+                role_audit_code(actor_role),
                 &format!("memory_space:{space_id}"),
                 "memory_access",
-                "cross_space_deny",
-                "blocked_not_executed",
-                "actor_not_member_of_space",
+                SecurityDecisionCode::CrossSpaceDeny,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::MemScopeForbidden),
                 json!({ "space_id": space_id }),
                 current_unix_ts(),
             );
@@ -12801,11 +12925,11 @@ fn adaptive_runtime_control_for_turn(
     (base.cloned(), None)
 }
 
-fn role_label(role: TokenRole) -> &'static str {
+fn role_audit_code(role: TokenRole) -> AuditActorRoleCode {
     match role {
-        TokenRole::Admin => "admin",
-        TokenRole::Node => "node",
-        TokenRole::Client => "client",
+        TokenRole::Admin => AuditActorRoleCode::Admin,
+        TokenRole::Node => AuditActorRoleCode::Node,
+        TokenRole::Client => AuditActorRoleCode::Client,
     }
 }
 
@@ -12815,7 +12939,36 @@ impl HubEngine {
     // Security Boundary / Sanitized Audit Ledger
     // =========================================================================
 
+    fn allocate_turn_id(&self, now_ts: i64) -> Result<String, ErrCode> {
+        let seq = self.turn_seq.fetch_add(1, Ordering::SeqCst);
+        self.persist_turn_seq(seq.saturating_add(1), now_ts)?;
+        Ok(format!("t_{seq}"))
+    }
+
+    fn allocate_ext_turn_id(&self, now_ts: i64) -> Result<String, ErrCode> {
+        let seq = self.turn_seq.fetch_add(1, Ordering::SeqCst);
+        self.persist_turn_seq(seq.saturating_add(1), now_ts)?;
+        Ok(format!("ext_{seq}"))
+    }
+
+    fn persist_turn_seq(&self, next_turn_seq: u64, now_ts: i64) -> Result<(), ErrCode> {
+        self.put_internal_ext_doc(
+            RELIABILITY_EXT_NS,
+            TURN_SEQ_EXT_KEY,
+            json!({ "next_turn_seq": next_turn_seq, "updated_at": now_ts }),
+            now_ts,
+        )
+    }
+
     fn hydrate_reliability_and_security_ledgers(&self) {
+        let mut max_turn_seq = 0_u64;
+
+        if let Ok(doc) = self.get_ext_doc(RELIABILITY_EXT_NS, TURN_SEQ_EXT_KEY)
+            && let Some(next_seq) = doc.data.get("next_turn_seq").and_then(Value::as_u64)
+        {
+            max_turn_seq = max_turn_seq.max(next_seq.saturating_sub(1));
+        }
+
         if let Ok(doc) = self.get_ext_doc(RELIABILITY_EXT_NS, RECOVERY_AUDIT_EXT_KEY)
             && let Some(entries) = doc
                 .data
@@ -12823,6 +12976,11 @@ impl HubEngine {
                 .cloned()
                 .and_then(|v| serde_json::from_value::<Vec<TurnRecoveryAuditRecord>>(v).ok())
         {
+            for entry in &entries {
+                if let Some(n) = parse_turn_seq_from_id(&entry.turn_id) {
+                    max_turn_seq = max_turn_seq.max(n);
+                }
+            }
             self.execution.hydrate_audit_log(entries);
         }
 
@@ -12869,6 +13027,20 @@ impl HubEngine {
         self.reliability
             .hydrate(receipts, in_flight, dispatch_keys, side_effects);
 
+        max_turn_seq = max_turn_seq.max(self.reliability.max_recorded_turn_seq());
+
+        if let Ok(subtasks) = self.lock_memory().and_then(|s| s.list_all_subtasks()) {
+            for st in subtasks {
+                if let Some(ref tid) = st.active_turn_id
+                    && let Some(n) = parse_turn_seq_from_id(tid)
+                {
+                    max_turn_seq = max_turn_seq.max(n);
+                }
+            }
+        }
+        let seeded_next = max_turn_seq.saturating_add(1).max(1);
+        self.turn_seq.fetch_max(seeded_next, Ordering::SeqCst);
+
         let mut policies = HashMap::new();
         if let Ok(docs) = self.list_ext_docs(SECURITY_BOUNDARY_EXT_NS) {
             for doc in docs {
@@ -12890,25 +13062,39 @@ impl HubEngine {
         self.security_boundary.hydrate(policies, sec_audit);
     }
 
+    /// Fault-injection hook for isolated persistence tests: forces `put_internal_ext_doc`
+    /// to fail with `ErrCode::InternalError` so callers verify storage errors propagate and roll back.
+    pub fn set_ext_write_fault_injection(&self, fail_writes: bool) {
+        self.inject_ext_write_failure
+            .store(fail_writes, Ordering::SeqCst);
+    }
+
     fn put_internal_ext_doc(
         &self,
         namespace: &str,
         key: &str,
         data: Value,
         now_ts: i64,
-    ) {
-        if let Ok(store) = self.lock_memory() {
-            let _ = store.put_ext_doc(namespace, key, &data, now_ts);
+    ) -> Result<(), ErrCode> {
+        if self.inject_ext_write_failure.load(Ordering::SeqCst) {
+            return Err(ErrCode::InternalError);
         }
+        let store = self.lock_memory()?;
+        store.put_ext_doc(namespace, key, &data, now_ts)?;
+        Ok(())
     }
 
-    fn persist_turn_receipts(&self, receipts: &[TurnReceipt], now_ts: i64) {
+    fn persist_turn_receipts(
+        &self,
+        receipts: &[TurnReceipt],
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
         self.put_internal_ext_doc(
             RELIABILITY_EXT_NS,
             TURN_RECEIPTS_EXT_KEY,
             json!({ "receipts": receipts, "updated_at": now_ts }),
             now_ts,
-        );
+        )
     }
 
     fn persist_in_flight_turns(
@@ -12916,28 +13102,32 @@ impl HubEngine {
         turns: &[PersistedInFlightTurn],
         dispatch_keys: &HashMap<String, String>,
         now_ts: i64,
-    ) {
+    ) -> Result<(), ErrCode> {
         self.put_internal_ext_doc(
             RELIABILITY_EXT_NS,
             IN_FLIGHT_TURNS_EXT_KEY,
             json!({ "turns": turns, "updated_at": now_ts }),
             now_ts,
-        );
+        )?;
         self.put_internal_ext_doc(
             RELIABILITY_EXT_NS,
             DISPATCH_KEYS_EXT_KEY,
             json!({ "keys": dispatch_keys, "updated_at": now_ts }),
             now_ts,
-        );
+        )
     }
 
-    fn persist_side_effects(&self, records: &[SideEffectRecord], now_ts: i64) {
+    fn persist_side_effects(
+        &self,
+        records: &[SideEffectRecord],
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
         self.put_internal_ext_doc(
             SIDE_EFFECTS_EXT_NS,
             SIDE_EFFECTS_LEDGER_KEY,
             json!({ "records": records, "updated_at": now_ts }),
             now_ts,
-        );
+        )
     }
 
     /// Returns the execution diagnostics tracker.
@@ -12956,6 +13146,22 @@ impl HubEngine {
     #[must_use]
     pub fn security_boundary_manager(&self) -> &SecurityBoundaryManager {
         &self.security_boundary
+    }
+
+    /// Records the targeted-recovery protocol version advertised by `node_id` on `op=101`.
+    pub fn set_node_recovery_protocol_version(&self, node_id: &str, version: u8) {
+        self.execution
+            .set_node_recovery_protocol_version(node_id, version);
+    }
+
+    /// Returns `true` if `node_id` advertises targeted single-turn recovery support.
+    #[must_use]
+    pub fn node_supports_targeted_recovery(&self, node_id: &str) -> bool {
+        self.nodes
+            .get_node(node_id)
+            .ok()
+            .flatten()
+            .is_some_and(|rec| self.execution.node_supports_targeted_recovery(&rec))
     }
 
     /// Updates P0-1 stall classification & auto-recovery thresholds.
@@ -12983,8 +13189,8 @@ impl HubEngine {
         if rec.meta.lifecycle_state == LifecycleState::Offboarded {
             return Err(ErrCode::NodeNotFound);
         }
-        self.execution.ingest_telemetry(node_id, telemetry, now_ts);
-        if telemetry.progress_seq.is_some() {
+        let advanced = self.execution.ingest_telemetry(node_id, telemetry, now_ts);
+        if advanced {
             let _ = self.nodes.touch_activity(node_id, now_ts);
         }
         self.describe_node_execution(node_id, now_ts)
@@ -13075,13 +13281,13 @@ impl HubEngine {
         Ok(alerts)
     }
 
-    /// P0-1 targeted single-turn recovery: recovers ONLY `turn_id` on `node_id` when evidence is
-    /// sufficient, no fresh progress arrived right before recovery, and recovery attempt limits
-    /// have not been exhausted. Leaves audit trail, preserves `command_exit_code` independently of
-    /// `turn_outcome`, escalates to human when evidence is insufficient or limit reached, and never
-    /// touches workspace files or artifacts.
+    /// Phase 1 of P0-1 two-phase targeted single-turn recovery.
+    ///
+    /// Evaluates evidence, fresh progress, attempt limits, live connection state, and node
+    /// targeted-recovery capability. NEVER releases occupancy or marks `recovered = true` before
+    /// explicit node confirmation (`confirm_stalled_turn_recovery`).
     #[allow(clippy::too_many_arguments)]
-    pub fn recover_stalled_turn(
+    pub fn request_stalled_turn_recovery(
         &self,
         actor_id: &str,
         node_id: &str,
@@ -13089,8 +13295,81 @@ impl HubEngine {
         expected_progress_seq: Option<u64>,
         note: Option<&str>,
         reset_subtask: bool,
+        node_connected: bool,
         now_ts: i64,
-    ) -> Result<(TurnRecoveryResult, Vec<DispatchInstruction>), ErrCode> {
+    ) -> Result<(Option<PendingTurnRecovery>, TurnRecoveryResult), ErrCode> {
+        let rec = self
+            .nodes
+            .get_node(node_id)?
+            .ok_or(ErrCode::NodeNotFound)?;
+        let turn = rec
+            .active_turns
+            .iter()
+            .find(|t| t.turn_id == turn_id)
+            .cloned()
+            .ok_or(ErrCode::InvalidPayload)?;
+        let pending_list = self.approvals.list_pending()?;
+        let has_ap = pending_list
+            .iter()
+            .any(|ap| ap.node_id == node_id || ap.turn_id == turn_id);
+        let supports_recovery = self.execution.node_supports_targeted_recovery(&rec);
+
+        let (pending_req, result, audit_snapshot) = self.execution.begin_recovery_request(
+            actor_id,
+            &rec,
+            &turn,
+            has_ap,
+            expected_progress_seq,
+            node_connected,
+            supports_recovery,
+            reset_subtask,
+            note,
+            now_ts,
+        )?;
+
+        self.put_internal_ext_doc(
+            RELIABILITY_EXT_NS,
+            RECOVERY_AUDIT_EXT_KEY,
+            json!({ "entries": audit_snapshot, "updated_at": now_ts }),
+            now_ts,
+        )?;
+
+        let _ = self.append_event_log(&EventLogRecord {
+            event_id: self.next_event_id(),
+            space_id: Some(turn.space_id),
+            actor_id: actor_id.to_string(),
+            op: OpCode::WorldStimulus,
+            payload: json!({
+                "trajectory_kind": if pending_req.is_some() {
+                    "turn_recovery_requested"
+                } else if result.escalated_to_human {
+                    "turn_recovery_escalated_to_human"
+                } else {
+                    "turn_recovery_skipped"
+                },
+                "node_id": node_id,
+                "turn_id": turn_id,
+                "recovery_request_id": result.recovery_request_id,
+                "outcome": result.outcome,
+                "escalated_to_human": result.escalated_to_human,
+                "audit_id": result.audit.audit_id,
+            }),
+            ts: now_ts,
+        });
+
+        Ok((pending_req, result))
+    }
+
+    /// Rolls back a pending recovery when delivering `op=107 recover_turn` to the node fails,
+    /// escalating to human while preserving turn occupancy.
+    pub fn mark_recovery_delivery_failed(
+        &self,
+        actor_id: &str,
+        node_id: &str,
+        turn_id: &str,
+        recovery_request_id: &str,
+        now_ts: i64,
+    ) -> Result<TurnRecoveryResult, ErrCode> {
         let rec = self
             .nodes
             .get_node(node_id)?
@@ -13106,50 +13385,93 @@ impl HubEngine {
             .iter()
             .any(|ap| ap.node_id == node_id || ap.turn_id == turn_id);
 
-        let (should_recover, result, audit_snapshot) = self
+        let (result, audit_snapshot) = self.execution.mark_recovery_delivery_failed(
+            actor_id,
+            &rec,
+            &turn,
+            has_ap,
+            recovery_request_id,
+            now_ts,
+        )?;
+        self.put_internal_ext_doc(
+            RELIABILITY_EXT_NS,
+            RECOVERY_AUDIT_EXT_KEY,
+            json!({ "entries": audit_snapshot, "updated_at": now_ts }),
+            now_ts,
+        )?;
+        Ok(result)
+    }
+
+    /// Phase 2 of P0-1 two-phase targeted single-turn recovery: handles explicit node confirmation
+    /// (`RecoveryConfirmationCode::TargetStopped`, `AbortedNewProgress`, `TargetNotFoundOrUnknown`, etc.).
+    ///
+    /// Releases ONLY `conf.target_turn_id` and unlocks downstream subtasks if and only if the node
+    /// explicitly confirmed `TargetStopped` for the matching `recovery_request_id` with no newer progress.
+    pub fn confirm_stalled_turn_recovery(
+        &self,
+        actor_id: &str,
+        node_id: &str,
+        conf: &TurnRecoveryConfirmation,
+        now_ts: i64,
+    ) -> Result<(TurnRecoveryResult, Vec<DispatchInstruction>), ErrCode> {
+        let rec = self
+            .nodes
+            .get_node(node_id)?
+            .ok_or(ErrCode::NodeNotFound)?;
+        let turn = rec
+            .active_turns
+            .iter()
+            .find(|t| t.turn_id == conf.target_turn_id)
+            .cloned()
+            .ok_or(ErrCode::InvalidPayload)?;
+        let pending_list = self.approvals.list_pending()?;
+        let has_ap = pending_list
+            .iter()
+            .any(|ap| ap.node_id == node_id || ap.turn_id == conf.target_turn_id);
+
+        let (should_release, reset_subtask, result, audit_snapshot) = self
             .execution
-            .evaluate_and_record_recovery(
-                actor_id,
-                &rec,
-                &turn,
-                has_ap,
-                expected_progress_seq,
-                note,
-                now_ts,
-            )?;
+            .confirm_recovery_result(actor_id, &rec, &turn, has_ap, conf, now_ts)?;
 
         self.put_internal_ext_doc(
             RELIABILITY_EXT_NS,
             RECOVERY_AUDIT_EXT_KEY,
             json!({ "entries": audit_snapshot, "updated_at": now_ts }),
             now_ts,
-        );
+        )?;
 
         let mut dispatches = Vec::new();
-        if should_recover {
+        if should_release {
             let (cancelled, broadcast) =
-                self.nodes.force_cancel_single_turn(node_id, turn_id, now_ts)?;
+                self.nodes
+                    .force_cancel_single_turn(node_id, &conf.target_turn_id, now_ts)?;
             if let Ok(mut alerted) = self.alerted_stalled_turns.lock() {
-                alerted.remove(turn_id);
+                alerted.remove(&conf.target_turn_id);
             }
-            if let Ok(remaining) = self.reliability.remove_in_flight(turn_id) {
-                self.put_internal_ext_doc(
-                    RELIABILITY_EXT_NS,
-                    IN_FLIGHT_TURNS_EXT_KEY,
-                    json!({ "turns": remaining, "updated_at": now_ts }),
-                    now_ts,
-                );
+            let (prev_receipts, prev_in_flight, prev_keys) =
+                self.reliability.snapshot_turns_and_receipts();
+            let remaining = self.reliability.remove_in_flight(&conf.target_turn_id)?;
+            if let Err(err) = self.put_internal_ext_doc(
+                RELIABILITY_EXT_NS,
+                IN_FLIGHT_TURNS_EXT_KEY,
+                json!({ "turns": remaining, "updated_at": now_ts }),
+                now_ts,
+            ) {
+                self.reliability
+                    .restore_turns_and_receipts(prev_receipts, prev_in_flight, prev_keys);
+                let _ = self.nodes.restore_in_flight_turn(node_id, cancelled, now_ts);
+                return Err(err);
             }
             if let Some(sc) = broadcast {
                 self.events.publish_node_state(sc);
             }
             if let Ok(subtasks) = self.lock_memory().and_then(|s| s.list_all_subtasks()) {
                 for mut st in subtasks {
-                    if st.active_turn_id.as_deref() == Some(turn_id) {
+                    if st.active_turn_id.as_deref() == Some(conf.target_turn_id.as_str()) {
                         st.active_turn_id = None;
                         st.updated_at = now_ts;
                         st.last_feedback = Some(format!(
-                            "turn_recovered_from_stall({node_id}): command_exit_code={:?} turn_outcome=recovered_from_stall",
+                            "turn_recovered_from_stall({node_id}): command_exit_code={:?} turn_outcome=3",
                             result.command_exit_code
                         ));
                         if reset_subtask && st.status == SubtaskStatus::Running {
@@ -13169,7 +13491,8 @@ impl HubEngine {
                 payload: json!({
                     "trajectory_kind": "turn_recovered_from_stall",
                     "node_id": node_id,
-                    "turn_id": turn_id,
+                    "turn_id": conf.target_turn_id,
+                    "recovery_request_id": conf.recovery_request_id,
                     "command_exit_code": result.command_exit_code,
                     "turn_outcome": result.turn_outcome,
                     "audit_id": result.audit.audit_id,
@@ -13191,20 +13514,77 @@ impl HubEngine {
                     "trajectory_kind": if result.escalated_to_human {
                         "turn_recovery_escalated_to_human"
                     } else {
-                        "turn_recovery_skipped"
+                        "turn_recovery_not_applied"
                     },
                     "node_id": node_id,
-                    "turn_id": turn_id,
+                    "turn_id": conf.target_turn_id,
+                    "recovery_request_id": conf.recovery_request_id,
                     "outcome": result.outcome,
                     "escalated_to_human": result.escalated_to_human,
                     "audit_id": result.audit.audit_id,
-                    "note": result.audit.note,
                 }),
                 ts: now_ts,
             });
         }
 
         Ok((result, dispatches))
+    }
+
+    /// Expires pending recovery requests that timed out waiting for explicit node confirmation,
+    /// escalating to human while keeping occupancy held.
+    pub fn sweep_timed_out_recoveries(
+        &self,
+        now_ts: i64,
+    ) -> Result<Vec<TurnRecoveryResult>, ErrCode> {
+        let records = self.nodes.list_node_records()?;
+        let pending_list = self.approvals.list_pending()?;
+        let mut pending_nodes = HashSet::new();
+        let mut pending_turns = HashSet::new();
+        for ap in pending_list {
+            pending_nodes.insert(ap.node_id);
+            pending_turns.insert(ap.turn_id);
+        }
+        let (expired, audit_snapshot) = self.execution.expire_timed_out_recoveries(
+            &records,
+            &pending_nodes,
+            &pending_turns,
+            now_ts,
+        )?;
+        if !expired.is_empty() {
+            self.put_internal_ext_doc(
+                RELIABILITY_EXT_NS,
+                RECOVERY_AUDIT_EXT_KEY,
+                json!({ "entries": audit_snapshot, "updated_at": now_ts }),
+                now_ts,
+            )?;
+        }
+        Ok(expired)
+    }
+
+    /// Evaluates targeted single-turn recovery without a live transport session (`node_connected=false`):
+    /// validates evidence/guards/limits and NEVER releases occupancy without explicit node confirmation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_stalled_turn(
+        &self,
+        actor_id: &str,
+        node_id: &str,
+        turn_id: &str,
+        expected_progress_seq: Option<u64>,
+        note: Option<&str>,
+        reset_subtask: bool,
+        now_ts: i64,
+    ) -> Result<(TurnRecoveryResult, Vec<DispatchInstruction>), ErrCode> {
+        let (_, result) = self.request_stalled_turn_recovery(
+            actor_id,
+            node_id,
+            turn_id,
+            expected_progress_seq,
+            note,
+            reset_subtask,
+            false,
+            now_ts,
+        )?;
+        Ok((result, Vec::new()))
     }
 
     /// Returns preserved terminal/recovered [`TurnOutcomeRecord`] for `turn_id`.
@@ -13230,6 +13610,82 @@ impl HubEngine {
         self.reliability.current_node_epoch(node_id)
     }
 
+    /// Idempotent client-input dispatch returning structured metadata.
+    /// Used by both HTTP `POST /v1/input` and WS `op=201 ClientInput`.
+    pub fn submit_client_input_idempotent_with_meta(
+        &self,
+        from_id: &str,
+        req: ClientInputPayload,
+        dispatch_key: &str,
+        now_ts: i64,
+    ) -> Result<IdempotentDispatchOutcome<DispatchInstruction>, ErrCode> {
+        let key = dispatch_key.trim();
+        if key.is_empty() {
+            let inst = self.submit_client_input(from_id, req, now_ts)?;
+            let tid = inst.payload.turn_id.clone();
+            let nid = inst.target_node_id.clone();
+            let sid = inst.payload.space_id.clone();
+            return Ok(IdempotentDispatchOutcome {
+                dispatch: Some(inst),
+                turn_id: tid,
+                node_id: Some(nid),
+                space_id: Some(sid),
+                idempotent_replay: false,
+            });
+        }
+
+        let _guard = self
+            .idempotent_post_lock
+            .lock()
+            .map_err(|_| ErrCode::InternalError)?;
+
+        if let Some((existing_turn_id, existing_node_id, existing_space_id)) =
+            self.reliability.lookup_dispatch_metadata(key)
+        {
+            return Ok(IdempotentDispatchOutcome {
+                dispatch: None,
+                turn_id: existing_turn_id,
+                node_id: existing_node_id,
+                space_id: existing_space_id,
+                idempotent_replay: true,
+            });
+        }
+
+        let inst = self.submit_client_input(from_id, req, now_ts)?;
+        let tid = inst.payload.turn_id.clone();
+        let nid = inst.target_node_id.clone();
+        let sid = inst.payload.space_id.clone();
+        let (prev_receipts, prev_in_flight, prev_keys) =
+            self.reliability.snapshot_turns_and_receipts();
+        let (in_flight, dispatch_keys) = self.reliability.record_in_flight(
+            PersistedInFlightTurn {
+                turn_id: tid.clone(),
+                event_id: inst.payload.event_id.clone(),
+                space_id: sid.clone(),
+                node_id: nid.clone(),
+                from_id: inst.payload.input.from_id.clone(),
+                content: inst.payload.input.content.clone(),
+                turn_token_budget: inst.payload.turn_token_budget,
+                created_at: now_ts,
+                dispatch_idempotency_key: Some(key.to_string()),
+                linked_side_effect_key: None,
+            },
+        )?;
+        if let Err(err) = self.persist_in_flight_turns(&in_flight, &dispatch_keys, now_ts) {
+            self.reliability
+                .restore_turns_and_receipts(prev_receipts, prev_in_flight, prev_keys);
+            let _ = self.nodes.force_cancel_single_turn(&nid, &tid, now_ts);
+            return Err(err);
+        }
+        Ok(IdempotentDispatchOutcome {
+            dispatch: Some(inst),
+            turn_id: tid,
+            node_id: Some(nid),
+            space_id: Some(sid),
+            idempotent_replay: false,
+        })
+    }
+
     /// Idempotent client-input dispatch: if `dispatch_key` already maps to an active or completed
     /// turn, returns `(None, existing_turn_id, true)` without creating duplicate turns.
     pub fn submit_client_input_idempotent(
@@ -13239,34 +13695,9 @@ impl HubEngine {
         dispatch_key: &str,
         now_ts: i64,
     ) -> Result<(Option<DispatchInstruction>, String, bool), ErrCode> {
-        let key = dispatch_key.trim();
-        if key.is_empty() {
-            let inst = self.submit_client_input(from_id, req, now_ts)?;
-            let tid = inst.payload.turn_id.clone();
-            return Ok((Some(inst), tid, false));
-        }
-        if let Some(existing_turn_id) = self.reliability.lookup_dispatch_key(key) {
-            return Ok((None, existing_turn_id, true));
-        }
-        let inst = self.submit_client_input(from_id, req, now_ts)?;
-        let tid = inst.payload.turn_id.clone();
-        if let Ok((in_flight, dispatch_keys)) = self.reliability.record_in_flight(
-            PersistedInFlightTurn {
-                turn_id: tid.clone(),
-                event_id: inst.payload.event_id.clone(),
-                space_id: inst.payload.space_id.clone(),
-                node_id: inst.target_node_id.clone(),
-                from_id: inst.payload.input.from_id.clone(),
-                content: inst.payload.input.content.clone(),
-                turn_token_budget: inst.payload.turn_token_budget,
-                created_at: now_ts,
-                dispatch_idempotency_key: Some(key.to_string()),
-                linked_side_effect_key: None,
-            },
-        ) {
-            self.persist_in_flight_turns(&in_flight, &dispatch_keys, now_ts);
-        }
-        Ok((Some(inst), tid, false))
+        let out =
+            self.submit_client_input_idempotent_with_meta(from_id, req, dispatch_key, now_ts)?;
+        Ok((out.dispatch, out.turn_id, out.idempotent_replay))
     }
 
     /// P0-2 Node-Hub state reconciliation after network disconnect, late-starting proxy,
@@ -13294,7 +13725,9 @@ impl HubEngine {
 
         for done in req.completed_turns {
             let tid = done.turn_id.clone();
-            if self.reliability.get_turn_receipt(&tid).is_some() {
+            if self.reliability.get_turn_receipt(&tid).is_some()
+                && self.nodes.get_active_turn(node_id, &tid).is_err()
+            {
                 let _ = self.handle_turn_done_with_flows(node_id, done, now_ts)?;
                 report.reconciled_idempotent_replays.push(tid);
             } else {
@@ -13352,13 +13785,17 @@ impl HubEngine {
                 let _ = self
                     .nodes
                     .force_cancel_single_turn(node_id, &persisted.turn_id, now_ts);
-                if let Ok(rem) = self.reliability.remove_in_flight(&persisted.turn_id) {
-                    self.put_internal_ext_doc(
-                        RELIABILITY_EXT_NS,
-                        IN_FLIGHT_TURNS_EXT_KEY,
-                        json!({ "turns": rem, "updated_at": now_ts }),
-                        now_ts,
-                    );
+                let (prev_r, prev_inf, prev_k) = self.reliability.snapshot_turns_and_receipts();
+                let rem = self.reliability.remove_in_flight(&persisted.turn_id)?;
+                if let Err(err) = self.put_internal_ext_doc(
+                    RELIABILITY_EXT_NS,
+                    IN_FLIGHT_TURNS_EXT_KEY,
+                    json!({ "turns": rem, "updated_at": now_ts }),
+                    now_ts,
+                ) {
+                    self.reliability
+                        .restore_turns_and_receipts(prev_r, prev_inf, prev_k);
+                    return Err(err);
                 }
                 report.reconciled_missing_requeueable.push(persisted.turn_id);
             }
@@ -13379,18 +13816,22 @@ impl HubEngine {
         Ok((report, all_dispatches))
     }
 
-    /// Reserves a cross-node side-effect key with durable SQLite persistence.
+    /// Reserves a cross-node side-effect key with durable SQLite persistence (transactional rollback on DB error).
     pub fn reserve_side_effect(
         &self,
         req: &SideEffectReserveRequest,
         now_ts: i64,
     ) -> Result<SideEffectReserveOutcome, ErrCode> {
+        let prev = self.reliability.snapshot_side_effects();
         let (outcome, snapshot) = self.reliability.reserve_side_effect(req, now_ts)?;
-        self.persist_side_effects(&snapshot, now_ts);
+        if let Err(err) = self.persist_side_effects(&snapshot, now_ts) {
+            self.reliability.restore_side_effects(prev);
+            return Err(err);
+        }
         Ok(outcome)
     }
 
-    /// Commits a reserved side-effect key after the business effect succeeded once.
+    /// Commits a reserved side-effect key after the business effect succeeded once (transactional rollback on DB error).
     pub fn commit_side_effect(
         &self,
         idempotency_key: &str,
@@ -13398,10 +13839,14 @@ impl HubEngine {
         result: Value,
         now_ts: i64,
     ) -> Result<SideEffectRecord, ErrCode> {
+        let prev = self.reliability.snapshot_side_effects();
         let (record, snapshot) =
             self.reliability
                 .commit_side_effect(idempotency_key, external_ref, result, now_ts)?;
-        self.persist_side_effects(&snapshot, now_ts);
+        if let Err(err) = self.persist_side_effects(&snapshot, now_ts) {
+            self.reliability.restore_side_effects(prev);
+            return Err(err);
+        }
         Ok(record)
     }
 
@@ -13413,10 +13858,14 @@ impl HubEngine {
         reason: &str,
         now_ts: i64,
     ) -> Result<Option<SideEffectRecord>, ErrCode> {
+        let prev = self.reliability.snapshot_side_effects();
         let (maybe_rec, snapshot) =
             self.reliability
                 .mark_side_effect_unknown(idempotency_key, reason, now_ts)?;
-        self.persist_side_effects(&snapshot, now_ts);
+        if let Err(err) = self.persist_side_effects(&snapshot, now_ts) {
+            self.reliability.restore_side_effects(prev);
+            return Err(err);
+        }
         if let Some(ref rec) = maybe_rec
             && rec.status == crate::reliability::SideEffectStatus::UnknownFrozen
         {
@@ -13449,6 +13898,7 @@ impl HubEngine {
         result: Option<Value>,
         now_ts: i64,
     ) -> Result<SideEffectRecord, ErrCode> {
+        let prev = self.reliability.snapshot_side_effects();
         let (record, snapshot) = self.reliability.resolve_frozen_side_effect(
             idempotency_key,
             actor_id,
@@ -13457,7 +13907,10 @@ impl HubEngine {
             result,
             now_ts,
         )?;
-        self.persist_side_effects(&snapshot, now_ts);
+        if let Err(err) = self.persist_side_effects(&snapshot, now_ts) {
+            self.reliability.restore_side_effects(prev);
+            return Err(err);
+        }
         Ok(record)
     }
 
@@ -13486,9 +13939,14 @@ impl HubEngine {
         policy: SecurityBoundaryPolicy,
         now_ts: i64,
     ) -> Result<SecurityBoundaryPolicy, ErrCode> {
+        let prev = self.security_boundary.get_policy(node_id);
         let saved = self.security_boundary.set_policy(node_id, policy)?;
         let val = serde_json::to_value(&saved).map_err(|_| ErrCode::InternalError)?;
-        self.put_internal_ext_doc(SECURITY_BOUNDARY_EXT_NS, node_id, val, now_ts);
+        if let Err(err) = self.put_internal_ext_doc(SECURITY_BOUNDARY_EXT_NS, node_id, val, now_ts)
+        {
+            let _ = self.security_boundary.set_policy(node_id, prev);
+            return Err(err);
+        }
         Ok(saved)
     }
 
@@ -13506,7 +13964,7 @@ impl HubEngine {
 
     /// Evaluates whether a model suggestion (System One / JEV / LLM) is permitted to auto-approve
     /// a pending tool request without violating explicit deny, expired grants, or authorized scope.
-    /// Always records a sanitized audit entry when the model suggestion is blocked!
+    /// Always records a sanitized pure-numeric audit entry when the model suggestion is blocked!
     pub fn evaluate_model_approval_boundary(
         &self,
         node_id: &str,
@@ -13521,9 +13979,7 @@ impl HubEngine {
             .ok()
             .flatten()
             .map(|r| r.meta.contract);
-        let sec_pol = self
-            .get_node_security_policy(node_id)
-            .unwrap_or_default();
+        let sec_pol = self.get_node_security_policy(node_id).unwrap_or_default();
         let verdict = self.security_boundary.evaluate_model_suggestion_boundary(
             node_id,
             space_id,
@@ -13536,16 +13992,17 @@ impl HubEngine {
         if !verdict.allowed_to_auto_approve {
             self.record_security_audit(
                 "model_advisor",
-                "model_advisor",
+                AuditActorRoleCode::ModelAdvisor,
                 &format!("node:{node_id}:tool:{tool_id}"),
                 "model_approval_suggestion",
-                "model_advisory_blocked",
-                "blocked_not_executed",
-                &verdict.reason,
+                SecurityDecisionCode::ModelAdvisoryBlocked,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::PermissionDenied),
                 json!({
                     "node_id": node_id,
                     "space_id": space_id,
                     "tool_id": tool_id,
+                    "authorization_level": verdict.authorization_level,
                     "explicitly_denied": verdict.explicitly_denied,
                     "grant_expired": verdict.grant_expired,
                     "outside_authorized_scope": verdict.outside_authorized_scope,
@@ -13557,32 +14014,32 @@ impl HubEngine {
         verdict
     }
 
-    /// Appends a redacted [`SecurityAuditEntry`] and persists it to SQLite.
+    /// Appends a redacted pure-numeric [`SecurityAuditEntry`] and persists it to SQLite.
     #[allow(clippy::too_many_arguments)]
     pub fn record_security_audit(
         &self,
         actor_id: &str,
-        actor_role: &str,
+        actor_role_code: AuditActorRoleCode,
         auth_scope: &str,
         action: &str,
-        decision: &str,
-        execution_result: &str,
-        reason: &str,
+        decision_code: SecurityDecisionCode,
+        execution_result_code: SecurityExecResultCode,
+        err_code: Option<ErrCode>,
         raw_context: Value,
         now_ts: i64,
     ) {
         if let Ok((_, snapshot)) = self.security_boundary.record_audit(
             actor_id,
-            actor_role,
+            actor_role_code,
             auth_scope,
             action,
-            decision,
-            execution_result,
-            reason,
+            decision_code,
+            execution_result_code,
+            err_code,
             raw_context,
             now_ts,
         ) {
-            self.put_internal_ext_doc(
+            let _ = self.put_internal_ext_doc(
                 SECURITY_AUDIT_EXT_NS,
                 SECURITY_AUDIT_EXT_KEY,
                 json!({ "entries": snapshot, "updated_at": now_ts }),
@@ -13596,11 +14053,11 @@ impl HubEngine {
     pub fn list_security_audit(
         &self,
         actor_id: Option<&str>,
-        decision: Option<&str>,
+        decision_code: Option<SecurityDecisionCode>,
         limit: usize,
     ) -> Vec<SecurityAuditEntry> {
         self.security_boundary
-            .list_audit(actor_id, decision, limit)
+            .list_audit(actor_id, decision_code, limit)
     }
 }
 

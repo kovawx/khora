@@ -923,7 +923,15 @@ impl NodeRegistry {
         if record.meta.lifecycle_state == LifecycleState::Offboarded {
             return Err(ErrCode::NodeNotFound);
         }
-        if record.active_turns.iter().any(|t| t.turn_id == turn.turn_id) {
+        if record
+            .active_turns
+            .iter()
+            .any(|t| t.turn_id == turn.turn_id)
+        {
+            if record.meta.lifecycle_state == LifecycleState::Idle {
+                record.meta.lifecycle_state = LifecycleState::Busy;
+                record.meta.reason_code = ReasonCode::Normal;
+            }
             return Ok(false);
         }
         record.active_turns.push(turn);

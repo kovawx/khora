@@ -1089,7 +1089,13 @@ pub async fn evaluate_approval_risk(
                 && !boundary.allowed_to_auto_approve);
         if must_block {
             auto_allow = false;
-            reason = format!("blocked_by_security_boundary: {}", boundary.reason);
+            reason = format!(
+                "blocked_by_security_boundary(level={}, denied={}, expired={}, out_of_scope={})",
+                boundary.authorization_level as u8,
+                boundary.explicitly_denied,
+                boundary.grant_expired,
+                boundary.outside_authorized_scope
+            );
         }
     }
 

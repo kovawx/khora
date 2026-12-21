@@ -6,7 +6,10 @@ use std::sync::Arc;
 
 use axum::Router;
 use axum::routing::post;
-use khora_core::{HubEngine, SecurityBoundaryPolicy, ToolExecOutcome};
+use khora_core::{
+    HubEngine, SecurityBoundaryPolicy, SecurityDecisionCode, SecurityExecResultCode,
+    ToolExecOutcome,
+};
 use khora_proto::{
     ApprovalDecision, ApprovalTimeoutAction, ClientInputPayload, CorePayload, EmpiricalStats,
     ErrCode, FeatureFlags, GovPolicy, LifecycleState, MemScope, NodeContract, NodeKind, NodeMeta,
@@ -545,6 +548,64 @@ async fn p0_3_permission_boundaries_model_guard_expiry_cross_space_and_redacted_
         "model suggestion must NEVER expand authorization beyond granted scope"
     );
 
+    // 6b-2. Under SecurityTier::Allowlist(["fs.read"]), approval-required tool "net.send" outside
+    // allowlist MUST remain approval-required (auto_allow=false) AND actual execution must stay gated!
+    engine
+        .set_node_security_policy(
+            "n_alpha",
+            SecurityPolicy {
+                tier: SecurityTier::Allowlist,
+                tool_allowlist: vec!["fs.read".to_string()],
+                cmd_allowlist: Vec::new(),
+                approval_timeout_sec: 10,
+                approval_timeout_action: ApprovalTimeoutAction::RejectAndContinue,
+            },
+            now_ts + 27,
+        )
+        .expect("set allowlist");
+    let triage_outside_allowlist = evaluate_approval_risk(
+        &state,
+        "n_alpha",
+        Some("sp_team_a"),
+        "net.send",
+        &json!({ "dst": "example.invalid" }),
+    )
+    .await;
+    assert!(triage_outside_allowlist.used_jev);
+    assert!(
+        !triage_outside_allowlist.auto_allow,
+        "approval-required tool outside Allowlist must NEVER be auto-approved by model suggestion"
+    );
+    // Verify actual execution gating: net.send stays PendingApproval (not executed!), while fs.read executes!
+    let exec_net = engine
+        .request_external_approval(
+            "n_alpha",
+            Some("sp_team_a".to_string()),
+            Some("t_allowlist_gate".to_string()),
+            "net.send",
+            json!({ "dst": "example.invalid" }),
+            now_ts + 27,
+        )
+        .expect("net.send pending");
+    assert!(
+        matches!(exec_net, ToolExecOutcome::PendingApproval(_)),
+        "net.send outside Allowlist must NOT auto-execute"
+    );
+    let exec_read = engine
+        .request_external_approval(
+            "n_alpha",
+            Some("sp_team_a".to_string()),
+            Some("t_allowlist_gate".to_string()),
+            "fs.read",
+            json!({ "path": "README.md" }),
+            now_ts + 27,
+        )
+        .expect("fs.read allowed");
+    assert!(
+        matches!(exec_read, ToolExecOutcome::Executed(_)),
+        "fs.read inside Allowlist should be authorized"
+    );
+
     // 6c. Expired node grant fails closed even under FullAccess + AutoAllowAll + 99%-safe model!
     engine
         .set_security_boundary(
@@ -588,28 +649,30 @@ async fn p0_3_permission_boundaries_model_guard_expiry_cross_space_and_redacted_
     let entries = audit_resp["entries"].as_array().expect("audit entries");
     assert!(entries.len() >= 8);
 
-    // Verify required audit fields exist on every entry
+    // Verify required pure-numeric audit fields exist on every entry
     for e in entries {
         assert!(e["actor_id"].as_str().is_some_and(|s| !s.is_empty()));
+        assert!(e["actor_role_code"].as_u64().is_some());
         assert!(e["auth_scope"].as_str().is_some_and(|s| !s.is_empty()));
-        assert!(e["decision"].as_str().is_some_and(|s| !s.is_empty()));
-        assert!(
-            e["execution_result"]
-                .as_str()
-                .is_some_and(|s| !s.is_empty())
-        );
+        assert!(e["decision_code"].as_u64().is_some());
+        assert!(e["execution_result_code"].as_u64().is_some());
     }
 
-    // Verify key decision categories are represented
-    let decisions: Vec<&str> = entries
+    // Verify key numeric decision codes are represented
+    let decision_codes: Vec<u64> = entries
         .iter()
-        .filter_map(|e| e["decision"].as_str())
+        .filter_map(|e| e["decision_code"].as_u64())
         .collect();
-    assert!(decisions.contains(&"deny"));
-    assert!(decisions.contains(&"cross_space_deny"));
-    assert!(decisions.contains(&"timeout_reject"));
-    assert!(decisions.contains(&"expired_reject"));
-    assert!(decisions.contains(&"model_advisory_blocked"));
+    assert!(decision_codes.contains(&(SecurityDecisionCode::Deny as u64)));
+    assert!(decision_codes.contains(&(SecurityDecisionCode::CrossSpaceDeny as u64)));
+    assert!(decision_codes.contains(&(SecurityDecisionCode::TimeoutReject as u64)));
+    assert!(decision_codes.contains(&(SecurityDecisionCode::ExpiredReject as u64)));
+    assert!(decision_codes.contains(&(SecurityDecisionCode::ModelAdvisoryBlocked as u64)));
+    let exec_codes: Vec<u64> = entries
+        .iter()
+        .filter_map(|e| e["execution_result_code"].as_u64())
+        .collect();
+    assert!(exec_codes.contains(&(SecurityExecResultCode::BlockedNotExecuted as u64)));
 
     // Verify ZERO raw credentials/secrets leaked into the audit trail!
     let raw_audit_json = serde_json::to_string(&audit_resp).expect("serialize audit");

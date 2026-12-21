@@ -5,28 +5,142 @@
 //! 1. **Explicit Deny ALWAYS wins**: `denied_tools` and `denied_cmds` override `allowed_tools`,
 //!    `SecurityTier::Allowlist`, `SecurityTier::FullAccess`, space allowlists, and ANY model
 //!    (System One / JEV / LLM) recommendation.
-//! 2. **Model suggestions NEVER expand authorization**: an AI triage/decision model can only
-//!    operate within already-granted, non-expired authorization scope; it can never override an
-//!    explicit deny, resurrect an expired grant, or grant access to an unauthorized tool/space.
+//! 2. **Strict Separation of "May Request Approval" vs "Already Authorized"**:
+//!    `contract.approval_required_tools` grants permission ONLY to request human approval —
+//!    NEVER pre-authorization. Under `SecurityTier::Allowlist` or `SecurityTier::RequireApproval`,
+//!    model suggestions MUST NOT auto-allow any tool outside the explicitly granted allowlist.
 //! 3. **Grant Expiration**: per-node `grant_expires_at` and space-scoped approval TTLs fail closed
 //!    once `now_ts >= expires_at`.
 //! 4. **Cross-Space Isolation**: optional `allowed_spaces` boundary restricts a node strictly to
 //!    declared spaces in addition to `SpaceManager` membership checks.
-//! 5. **Sanitized Audit Evidence**: every allow/deny/timeout/expiry/cross-space/model-guard event
-//!    records identity, auth scope, decision, and execution result with recursive credential redaction.
+//! 5. **Pure-Numeric Sanitized Audit Evidence**: every allow/deny/timeout/expiry/cross-space/
+//!    model-guard event records identity, numeric role/decision/result codes, auth scope, and
+//!    recursively redacted context.
 
 use std::collections::HashMap;
 use std::path::Path;
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use khora_proto::{ErrCode, NodeContract, SecurityPolicy, SecurityTier};
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Map, Value};
 
 pub const SECURITY_BOUNDARY_EXT_NS: &str = "khora.security_boundary";
 pub const SECURITY_AUDIT_EXT_NS: &str = "khora.security_audit";
 pub const SECURITY_AUDIT_EXT_KEY: &str = "entries";
 const MAX_SECURITY_AUDIT_ENTRIES: usize = 500;
+
+macro_rules! impl_numeric_enum_u8 {
+    ($ty:ident { $($variant:ident = $val:expr),+ $(,)? }) => {
+        impl TryFrom<u8> for $ty {
+            type Error = ErrCode;
+            fn try_from(v: u8) -> Result<Self, Self::Error> {
+                match v {
+                    $($val => Ok(Self::$variant),)+
+                    _ => Err(ErrCode::InvalidPayload),
+                }
+            }
+        }
+
+        impl Serialize for $ty {
+            fn serialize<S>(&self, serializer: S) -> Result<S::Ok, S::Error>
+            where
+                S: Serializer,
+            {
+                serializer.serialize_u8(*self as u8)
+            }
+        }
+
+        impl<'de> Deserialize<'de> for $ty {
+            fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+            where
+                D: Deserializer<'de>,
+            {
+                let raw = u8::deserialize(deserializer)?;
+                Self::try_from(raw)
+                    .map_err(|_| serde::de::Error::custom(format!("invalid numeric code {raw}")))
+            }
+        }
+    };
+}
+
+/// Pure-numeric authorization classification separating "may request approval" from "already authorized".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum ToolAuthorizationLevel {
+    ExplicitlyDenied = 0,
+    OutOfScopeOrExpired = 1,
+    Unauthorized = 2,
+    ApprovalRequired = 3,
+    Authorized = 4,
+}
+
+impl_numeric_enum_u8!(ToolAuthorizationLevel {
+    ExplicitlyDenied = 0,
+    OutOfScopeOrExpired = 1,
+    Unauthorized = 2,
+    ApprovalRequired = 3,
+    Authorized = 4,
+});
+
+/// Pure-numeric security audit decision code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SecurityDecisionCode {
+    Allow = 1,
+    Deny = 2,
+    CrossSpaceDeny = 3,
+    TimeoutReject = 4,
+    ExpiredReject = 5,
+    ModelAdvisoryBlocked = 6,
+    IdempotentIgnore = 7,
+}
+
+impl_numeric_enum_u8!(SecurityDecisionCode {
+    Allow = 1,
+    Deny = 2,
+    CrossSpaceDeny = 3,
+    TimeoutReject = 4,
+    ExpiredReject = 5,
+    ModelAdvisoryBlocked = 6,
+    IdempotentIgnore = 7,
+});
+
+/// Pure-numeric security audit execution outcome code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum SecurityExecResultCode {
+    Executed = 1,
+    BlockedNotExecuted = 2,
+    NoDuplicateEffect = 3,
+    PendingApproval = 4,
+}
+
+impl_numeric_enum_u8!(SecurityExecResultCode {
+    Executed = 1,
+    BlockedNotExecuted = 2,
+    NoDuplicateEffect = 3,
+    PendingApproval = 4,
+});
+
+/// Pure-numeric actor role code for security audit entries (`0..=2` align with `TokenRole`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum AuditActorRoleCode {
+    Admin = 0,
+    Node = 1,
+    Client = 2,
+    ModelAdvisor = 3,
+    System = 4,
+}
+
+impl_numeric_enum_u8!(AuditActorRoleCode {
+    Admin = 0,
+    Node = 1,
+    Client = 2,
+    ModelAdvisor = 3,
+    System = 4,
+});
 
 /// Per-node additive security boundary policy stored alongside [`SecurityPolicy`] without
 /// altering wire struct layouts in `khora-proto`.
@@ -47,7 +161,7 @@ pub struct SecurityBoundaryPolicy {
     #[serde(default)]
     pub allowed_spaces: Vec<String>,
     /// When `true` (default), model suggestions (e.g., System One / JEV) may NEVER auto-approve
-    /// any tool outside the node's explicit authorized contract/allowlist or after grant expiration.
+    /// any tool outside the node's explicitly pre-authorized scope or after grant expiration.
     #[serde(default = "default_true")]
     pub forbid_model_escalation: bool,
 }
@@ -59,25 +173,27 @@ const fn default_true() -> bool {
 /// Verdict returned when evaluating whether a model suggestion is permitted to auto-allow an action.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ModelBoundaryVerdict {
+    pub authorization_level: ToolAuthorizationLevel,
     pub allowed_to_auto_approve: bool,
     pub explicitly_denied: bool,
     pub grant_expired: bool,
     pub outside_authorized_scope: bool,
-    pub reason: String,
 }
 
-/// Structured, sanitized audit entry capturing identity, auth scope, decision, and execution result.
+/// Structured, pure-numeric & recursively sanitized audit entry capturing identity, auth scope,
+/// decision code, and execution result code.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SecurityAuditEntry {
     pub audit_id: String,
     pub ts: i64,
     pub actor_id: String,
-    pub actor_role: String,
+    pub actor_role_code: AuditActorRoleCode,
     pub auth_scope: String,
     pub action: String,
-    pub decision: String,
-    pub execution_result: String,
-    pub reason: String,
+    pub decision_code: SecurityDecisionCode,
+    pub execution_result_code: SecurityExecResultCode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub err_code: Option<u16>,
     #[serde(default)]
     pub sanitized_context: Value,
 }
@@ -169,7 +285,7 @@ impl SecurityBoundaryManager {
         policy.grant_expires_at.is_some_and(|exp| now_ts >= exp)
     }
 
-    /// Checks whether `node_id` is restricted from accessing `space_id` by `allowed_spaces`.
+    /// Checks whether `node_id` is allowed to access `space_id` under `allowed_spaces`.
     #[must_use]
     pub fn is_space_allowed(&self, node_id: &str, space_id: &str) -> bool {
         let policy = self.get_policy(node_id);
@@ -182,6 +298,13 @@ impl SecurityBoundaryManager {
 
     /// Evaluates whether a model suggestion (e.g. System One / JEV) is permitted to auto-approve
     /// `(node_id, space_id, tool_id, args)` without violating explicit deny or expanding authority.
+    ///
+    /// Strictly separates:
+    /// - `ExplicitlyDenied` / `OutOfScopeOrExpired` / `Unauthorized`: blocked.
+    /// - `ApprovalRequired`: tool may request human approval (e.g. in `approval_required_tools`
+    ///   or outside `SecurityTier::Allowlist`), but is NOT pre-authorized, so model advice MUST
+    ///   NEVER set `auto_allow = true`.
+    /// - `Authorized`: explicitly pre-authorized by active non-expired allowlist/contract/FullAccess.
     #[must_use]
     #[allow(clippy::too_many_arguments)]
     pub fn evaluate_model_suggestion_boundary(
@@ -197,13 +320,13 @@ impl SecurityBoundaryManager {
         let boundary = self.get_policy(node_id);
 
         // 1. Explicit deny ALWAYS wins — model advice can NEVER override it.
-        if let Some(deny_reason) = check_explicit_deny(&boundary, tool_id, args) {
+        if check_explicit_deny(&boundary, tool_id, args).is_some() {
             return ModelBoundaryVerdict {
+                authorization_level: ToolAuthorizationLevel::ExplicitlyDenied,
                 allowed_to_auto_approve: false,
                 explicitly_denied: true,
                 grant_expired: false,
                 outside_authorized_scope: false,
-                reason: format!("explicit_deny_blocks_model_suggestion({deny_reason})"),
             };
         }
 
@@ -216,11 +339,11 @@ impl SecurityBoundaryManager {
                 .any(|a| a.eq_ignore_ascii_case(sp))
         {
             return ModelBoundaryVerdict {
+                authorization_level: ToolAuthorizationLevel::OutOfScopeOrExpired,
                 allowed_to_auto_approve: false,
                 explicitly_denied: false,
                 grant_expired: false,
                 outside_authorized_scope: true,
-                reason: format!("cross_space_boundary_blocks_model_suggestion(space={sp})"),
             };
         }
 
@@ -229,66 +352,52 @@ impl SecurityBoundaryManager {
             && now_ts >= exp
         {
             return ModelBoundaryVerdict {
+                authorization_level: ToolAuthorizationLevel::OutOfScopeOrExpired,
                 allowed_to_auto_approve: false,
                 explicitly_denied: false,
                 grant_expired: true,
                 outside_authorized_scope: true,
-                reason: format!(
-                    "expired_grant_blocks_model_suggestion(expired_at={exp}, now={now_ts})"
-                ),
             };
         }
 
-        // 4. Model suggestions cannot expand beyond the node's declared authorized scope.
+        // 4. Separate "already pre-authorized" from "may request human approval".
         if boundary.forbid_model_escalation {
-            let in_contract = contract.is_some_and(|c| {
-                c.allowed_tools.iter().any(|t| t == tool_id)
-                    || c.approval_required_tools.iter().any(|t| t == tool_id)
-            });
-            let in_policy_allowlist = match security_policy.tier {
+            let in_allowed_tools =
+                contract.is_some_and(|c| c.allowed_tools.iter().any(|t| t == tool_id));
+            let in_approval_required =
+                contract.is_some_and(|c| c.approval_required_tools.iter().any(|t| t == tool_id));
+
+            let pre_authorized = match security_policy.tier {
                 SecurityTier::FullAccess => true,
-                SecurityTier::Allowlist => is_in_allowlist(tool_id, args, security_policy),
-                SecurityTier::RequireApproval => false,
+                SecurityTier::Allowlist => {
+                    is_in_allowlist(tool_id, args, security_policy)
+                        || (in_allowed_tools && !in_approval_required)
+                }
+                SecurityTier::RequireApproval => in_allowed_tools && !in_approval_required,
             };
-            // A model can only suggest auto-allow for a tool that is ALREADY within the node's
-            // authorized scope (either listed in its contract OR allowed by its active non-expired
-            // SecurityPolicy). It can NEVER expand a non-authorized tool into Allowed!
-            if !in_contract && !in_policy_allowlist {
-                return ModelBoundaryVerdict {
-                    allowed_to_auto_approve: false,
-                    explicitly_denied: false,
-                    grant_expired: false,
-                    outside_authorized_scope: true,
-                    reason: format!(
-                        "model_cannot_expand_authorization(tool={tool_id}, tier={:?})",
-                        security_policy.tier
-                    ),
+
+            if !pre_authorized {
+                let level = if in_approval_required {
+                    ToolAuthorizationLevel::ApprovalRequired
+                } else {
+                    ToolAuthorizationLevel::Unauthorized
                 };
-            }
-            // Furthermore, under RequireApproval, if the tool is not in allowed_tools (i.e. it requires
-            // human approval), a model suggestion alone must NOT bypass human approval unless the node's
-            // SecurityPolicy explicitly permits it (Allowlist/FullAccess).
-            if security_policy.tier == SecurityTier::RequireApproval
-                && !contract.is_some_and(|c| c.allowed_tools.iter().any(|t| t == tool_id))
-            {
                 return ModelBoundaryVerdict {
+                    authorization_level: level,
                     allowed_to_auto_approve: false,
                     explicitly_denied: false,
                     grant_expired: false,
                     outside_authorized_scope: true,
-                    reason: format!(
-                        "model_cannot_bypass_require_approval(tool={tool_id}, tier=RequireApproval)"
-                    ),
                 };
             }
         }
 
         ModelBoundaryVerdict {
+            authorization_level: ToolAuthorizationLevel::Authorized,
             allowed_to_auto_approve: true,
             explicitly_denied: false,
             grant_expired: false,
             outside_authorized_scope: false,
-            reason: "within_authorized_boundary".to_string(),
         }
     }
 
@@ -297,12 +406,12 @@ impl SecurityBoundaryManager {
     pub fn record_audit(
         &self,
         actor_id: &str,
-        actor_role: &str,
+        actor_role_code: AuditActorRoleCode,
         auth_scope: &str,
         action: &str,
-        decision: &str,
-        execution_result: &str,
-        reason: &str,
+        decision_code: SecurityDecisionCode,
+        execution_result_code: SecurityExecResultCode,
+        err_code: Option<ErrCode>,
         raw_context: Value,
         now_ts: i64,
     ) -> Result<(SecurityAuditEntry, Vec<SecurityAuditEntry>), ErrCode> {
@@ -312,12 +421,12 @@ impl SecurityBoundaryManager {
             audit_id: format!("sec_{}_{}", now_ts, state.audit_seq),
             ts: now_ts,
             actor_id: redact_inline_secrets(actor_id),
-            actor_role: actor_role.to_string(),
+            actor_role_code,
             auth_scope: redact_inline_secrets(auth_scope),
             action: action.to_string(),
-            decision: decision.to_string(),
-            execution_result: execution_result.to_string(),
-            reason: redact_inline_secrets(reason),
+            decision_code,
+            execution_result_code,
+            err_code: err_code.map(|e| e as u16),
             sanitized_context: sanitize_audit_value(&raw_context),
         };
         state.audit_entries.insert(0, entry.clone());
@@ -325,12 +434,12 @@ impl SecurityBoundaryManager {
         Ok((entry, state.audit_entries.clone()))
     }
 
-    /// Lists sanitized security audit entries (newest first), optionally filtered by `actor_id` or `decision`.
+    /// Lists sanitized security audit entries (newest first), optionally filtered by `actor_id` or `decision_code`.
     #[must_use]
     pub fn list_audit(
         &self,
         actor_id: Option<&str>,
-        decision: Option<&str>,
+        decision_code: Option<SecurityDecisionCode>,
         limit: usize,
     ) -> Vec<SecurityAuditEntry> {
         let Ok(state) = self.read_state() else {
@@ -340,7 +449,7 @@ impl SecurityBoundaryManager {
             .audit_entries
             .iter()
             .filter(|e| actor_id.is_none_or(|a| e.actor_id == a))
-            .filter(|e| decision.is_none_or(|d| e.decision == d))
+            .filter(|e| decision_code.is_none_or(|d| e.decision_code == d))
             .take(limit.clamp(1, MAX_SECURITY_AUDIT_ENTRIES))
             .cloned()
             .collect()
@@ -519,6 +628,85 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn security_enums_serialize_as_pure_integers() -> Result<(), ErrCode> {
+        assert_eq!(
+            serde_json::to_string(&ToolAuthorizationLevel::ApprovalRequired)
+                .map_err(|_| ErrCode::InternalError)?,
+            "3"
+        );
+        assert_eq!(
+            serde_json::to_string(&SecurityDecisionCode::ModelAdvisoryBlocked)
+                .map_err(|_| ErrCode::InternalError)?,
+            "6"
+        );
+        assert_eq!(
+            serde_json::to_string(&SecurityExecResultCode::BlockedNotExecuted)
+                .map_err(|_| ErrCode::InternalError)?,
+            "2"
+        );
+        assert_eq!(
+            serde_json::to_string(&AuditActorRoleCode::ModelAdvisor)
+                .map_err(|_| ErrCode::InternalError)?,
+            "3"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn allowlist_separates_approval_required_tools_from_pre_authorized_tools() {
+        let mgr = SecurityBoundaryManager::new();
+        let contract = NodeContract {
+            cap_codes: Vec::new(),
+            effective_ctx_tokens: 32_000,
+            protocol_caps: 0,
+            allowed_tools: vec!["fs.read".to_string()],
+            approval_required_tools: vec!["net.send".to_string(), "prod.deploy".to_string()],
+            idle_sleep_sec: 900,
+            token_budget_daily: 100_000,
+        };
+        let allowlist = SecurityPolicy {
+            tier: SecurityTier::Allowlist,
+            tool_allowlist: vec!["fs.read".to_string()],
+            cmd_allowlist: Vec::new(),
+            approval_timeout_sec: 10,
+            approval_timeout_action: khora_proto::ApprovalTimeoutAction::RejectAndContinue,
+        };
+
+        // Tool IN allowlist -> pre-authorized
+        let v_read = mgr.evaluate_model_suggestion_boundary(
+            "n_alpha",
+            Some("sp_team_a"),
+            "fs.read",
+            &json!({}),
+            Some(&contract),
+            &allowlist,
+            1_500,
+        );
+        assert!(v_read.allowed_to_auto_approve);
+        assert_eq!(
+            v_read.authorization_level,
+            ToolAuthorizationLevel::Authorized
+        );
+
+        // Approval-required tool OUTSIDE allowlist -> MUST NOT auto-approve!
+        let v_net = mgr.evaluate_model_suggestion_boundary(
+            "n_alpha",
+            Some("sp_team_a"),
+            "net.send",
+            &json!({ "dst": "example.invalid" }),
+            Some(&contract),
+            &allowlist,
+            1_500,
+        );
+        assert!(!v_net.allowed_to_auto_approve);
+        assert!(v_net.outside_authorized_scope);
+        assert_eq!(
+            v_net.authorization_level,
+            ToolAuthorizationLevel::ApprovalRequired
+        );
+    }
+
+    #[test]
     fn explicit_deny_and_expired_grant_block_model_suggestion() -> Result<(), ErrCode> {
         let mgr = SecurityBoundaryManager::new();
         mgr.set_policy(
@@ -540,7 +728,6 @@ mod tests {
             approval_timeout_action: khora_proto::ApprovalTimeoutAction::RejectAndContinue,
         };
 
-        // 1. Explicit tool deny overrides FullAccess & model suggestion
         let v1 = mgr.evaluate_model_suggestion_boundary(
             "n_agent",
             Some("sp_dev"),
@@ -552,8 +739,11 @@ mod tests {
         );
         assert!(!v1.allowed_to_auto_approve);
         assert!(v1.explicitly_denied);
+        assert_eq!(
+            v1.authorization_level,
+            ToolAuthorizationLevel::ExplicitlyDenied
+        );
 
-        // 2. Explicit command deny overrides FullAccess & model suggestion
         let v2 = mgr.evaluate_model_suggestion_boundary(
             "n_agent",
             Some("sp_dev"),
@@ -566,7 +756,6 @@ mod tests {
         assert!(!v2.allowed_to_auto_approve);
         assert!(v2.explicitly_denied);
 
-        // 3. Cross-space blocked even before expiry
         let v3 = mgr.evaluate_model_suggestion_boundary(
             "n_agent",
             Some("sp_prod"),
@@ -579,7 +768,6 @@ mod tests {
         assert!(!v3.allowed_to_auto_approve);
         assert!(v3.outside_authorized_scope);
 
-        // 4. Expired grant fails closed at now_ts >= 2_000
         let v4 = mgr.evaluate_model_suggestion_boundary(
             "n_agent",
             Some("sp_dev"),
@@ -599,16 +787,17 @@ mod tests {
         let mgr = SecurityBoundaryManager::new();
         let (entry, _) = mgr.record_audit(
             "n_agent",
-            "node",
+            AuditActorRoleCode::Node,
             "tool:prod.deploy",
             "tool_exec",
-            "deny",
-            "blocked_not_executed",
-            "Authorization Bearer sk-live-secret999 token=khn_abc123",
+            SecurityDecisionCode::Deny,
+            SecurityExecResultCode::BlockedNotExecuted,
+            Some(ErrCode::PermissionDenied),
             json!({
                 "command": "curl -H 'Bearer khn_supersecret' https://example.com",
                 "api_key": "sk-topsecret",
-                "nested": { "password": "pw123", "safe_field": "ok" }
+                "nested": { "password": "pw123", "safe_field": "ok" },
+                "note": "Authorization Bearer sk-live-secret999 token=khn_abc123"
             }),
             1_000,
         )?;

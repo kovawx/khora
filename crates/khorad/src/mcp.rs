@@ -110,6 +110,8 @@ struct SpacePostArgs {
     #[serde(default)]
     turn_id: Option<String>,
     content: String,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 #[derive(Debug)]
@@ -370,16 +372,16 @@ pub async fn handle_mcp_post(
         Err(code) => {
             state.engine().record_security_audit(
                 "anonymous_or_invalid",
-                "unknown",
+                khora_core::AuditActorRoleCode::System,
                 "endpoint:/v1/mcp",
                 "token_auth",
                 if code == ErrCode::AuthInvalid {
-                    "auth_invalid_or_expired"
+                    khora_core::SecurityDecisionCode::ExpiredReject
                 } else {
-                    "deny"
+                    khora_core::SecurityDecisionCode::Deny
                 },
-                "blocked_not_executed",
-                &format!("mcp_auth_rejected(err_code={})", code as u16),
+                khora_core::SecurityExecResultCode::BlockedNotExecuted,
+                Some(code),
                 json!({ "endpoint": "/v1/mcp" }),
                 state.now_ts(),
             );
@@ -479,9 +481,9 @@ pub async fn handle_mcp_post(
                         state.engine().record_security_audit(
                             &principal.id,
                             if principal.role == TokenRole::Admin {
-                                "admin"
+                                khora_core::AuditActorRoleCode::Admin
                             } else {
-                                "node"
+                                khora_core::AuditActorRoleCode::Node
                             },
                             &format!("mcp:{}", call.name),
                             "mcp_tool_call",
@@ -489,12 +491,12 @@ pub async fn handle_mcp_post(
                                 err.err_code,
                                 ErrCode::SpaceNotFoundOrNotMember | ErrCode::MemScopeForbidden
                             ) {
-                                "cross_space_deny"
+                                khora_core::SecurityDecisionCode::CrossSpaceDeny
                             } else {
-                                "deny"
+                                khora_core::SecurityDecisionCode::Deny
                             },
-                            "blocked_not_executed",
-                            err.detail.as_deref().unwrap_or("mcp_permission_denied"),
+                            khora_core::SecurityExecResultCode::BlockedNotExecuted,
+                            Some(err.err_code),
                             json!({ "tool": call.name, "err_code": err.err_code as u16 }),
                             state.now_ts(),
                         );
@@ -623,15 +625,22 @@ fn dispatch_tool(
         "khora_space_post" => {
             let args: SpacePostArgs = serde_json::from_value(arguments)
                 .map_err(|e| McpToolError::invalid(format!("invalid khora_space_post args: {e}")))?;
-            let event_id = state.engine().post_space_event(
-                &principal.id,
-                principal.role,
-                &args.space_id,
-                args.turn_id,
-                args.content,
-                now_ts,
-            )?;
-            Ok(json!({ "event_id": event_id, "ts": now_ts }))
+            let (event_id, idempotent_replay, business_executions) =
+                state.engine().post_space_event_idempotent(
+                    &principal.id,
+                    principal.role,
+                    &args.space_id,
+                    args.turn_id,
+                    args.content,
+                    args.idempotency_key.as_deref(),
+                    now_ts,
+                )?;
+            Ok(json!({
+                "event_id": event_id,
+                "idempotent_replay": idempotent_replay,
+                "business_executions": business_executions,
+                "ts": now_ts
+            }))
         }
         "khora_mem_search" => {
             let req = parse_mem_search_req(&arguments).map_err(McpToolError::invalid)?;
@@ -886,7 +895,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "space_id": { "type": "string" },
                     "turn_id": { "type": "string" },
-                    "content": { "type": "string" }
+                    "content": { "type": "string" },
+                    "idempotency_key": { "type": "string" }
                 },
                 "required": ["space_id", "content"],
                 "additionalProperties": false
@@ -1035,7 +1045,8 @@ fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" }
                     },
-                    "expect_reply": { "type": "boolean" }
+                    "expect_reply": { "type": "boolean" },
+                    "idempotency_key": { "type": "string" }
                 },
                 "required": ["content"],
                 "additionalProperties": false
