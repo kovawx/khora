@@ -498,6 +498,10 @@ struct TurnTelemetryState {
     /// Timestamp of the last explicit child-process observation (`active_child_processes`).
     /// NEVER refreshed by plain `HeartbeatPayload` or partial exit-code-only telemetry!
     last_process_telemetry_ts: Option<i64>,
+    /// Timestamp of an ambiguous same-second conflicting telemetry observation without an
+    /// orderable sequence advance; recovery is deferred until a strictly newer unambiguous
+    /// process snapshot arrives.
+    same_second_conflict_ts: Option<i64>,
     last_wake_ts: Option<i64>,
     recovery_attempts: u32,
     pending_recovery: Option<PendingTurnRecovery>,
@@ -761,11 +765,13 @@ impl ExecutionTracker {
                     )
                 {
                     entry.reported_activity = Some(inferred);
+                    entry.reported_activity_ts = Some(now_ts);
                 }
             } else if matches!(phase_code, PhaseCode::OutputDelta | PhaseCode::Reasoning)
                 && entry.reported_activity.is_none()
             {
                 entry.reported_activity = Some(ExecutionActivityKind::ModelWaiting);
+                entry.reported_activity_ts = Some(now_ts);
             }
             // Fresh progress invalidates prior stall alert and any unconfirmed recovery request.
             entry.alerted = false;
@@ -850,46 +856,132 @@ impl ExecutionTracker {
                         .or_default();
                     let prev_seq = entry.progress_seq;
                     let prev_cmd_fin = entry.last_command_finished_at;
+                    let has_strictly_newer_seq = tel.progress_seq.is_some_and(|seq| seq > prev_seq);
 
-                    // Per-field monotonic timestamp merge: out-of-order older samples are ignored.
-                    if let Some(children) = tel.active_child_processes
-                        && entry
-                            .active_child_processes_ts
-                            .is_none_or(|prev| sample_ts >= prev)
-                    {
-                        entry.active_child_processes = Some(children);
-                        entry.active_child_processes_ts = Some(sample_ts);
-                        entry.last_process_telemetry_ts = Some(sample_ts);
+                    // Per-field monotonic timestamp merge with conservative same-second conflict
+                    // resolution: strictly older samples are ignored; conflicting samples sharing
+                    // the exact same `reported_at` without a strictly advancing `progress_seq`
+                    // preserve the safer/active evidence and defer recovery until a strictly newer
+                    // unambiguous process snapshot arrives.
+                    if let Some(children) = tel.active_child_processes {
+                        match entry.active_child_processes_ts {
+                            None => {
+                                entry.active_child_processes = Some(children);
+                                entry.active_child_processes_ts = Some(sample_ts);
+                                entry.last_process_telemetry_ts = Some(sample_ts);
+                            }
+                            Some(prev_ts)
+                                if sample_ts > prev_ts
+                                    || (sample_ts == prev_ts && has_strictly_newer_seq) =>
+                            {
+                                entry.active_child_processes = Some(children);
+                                entry.active_child_processes_ts = Some(sample_ts);
+                                entry.last_process_telemetry_ts = Some(sample_ts);
+                            }
+                            Some(prev_ts) if sample_ts == prev_ts => {
+                                if let Some(prev_children) = entry.active_child_processes
+                                    && prev_children != children
+                                {
+                                    entry.active_child_processes =
+                                        Some(prev_children.max(children));
+                                    entry.same_second_conflict_ts = Some(
+                                        entry
+                                            .same_second_conflict_ts
+                                            .map_or(sample_ts, |p| p.max(sample_ts)),
+                                    );
+                                }
+                            }
+                            Some(_) => {}
+                        }
                     }
-                    if let Some(act) = tel.activity
-                        && entry
-                            .reported_activity_ts
-                            .is_none_or(|prev| sample_ts >= prev)
-                    {
-                        entry.reported_activity = Some(act);
-                        entry.reported_activity_ts = Some(sample_ts);
+                    if let Some(act) = tel.activity {
+                        match entry.reported_activity_ts {
+                            None => {
+                                entry.reported_activity = Some(act);
+                                entry.reported_activity_ts = Some(sample_ts);
+                            }
+                            Some(prev_ts)
+                                if sample_ts > prev_ts
+                                    || (sample_ts == prev_ts && has_strictly_newer_seq) =>
+                            {
+                                entry.reported_activity = Some(act);
+                                entry.reported_activity_ts = Some(sample_ts);
+                            }
+                            Some(prev_ts) if sample_ts == prev_ts => {
+                                if let Some(prev_act) = entry.reported_activity
+                                    && prev_act != act
+                                {
+                                    if activity_protect_rank(act) > activity_protect_rank(prev_act)
+                                    {
+                                        entry.reported_activity = Some(act);
+                                    }
+                                    entry.same_second_conflict_ts = Some(
+                                        entry
+                                            .same_second_conflict_ts
+                                            .map_or(sample_ts, |p| p.max(sample_ts)),
+                                    );
+                                }
+                            }
+                            Some(_) => {}
+                        }
                     }
-                    if let Some(exit_code) = tel.last_command_exit_code
-                        && entry
-                            .last_command_exit_code_ts
-                            .is_none_or(|prev| sample_ts >= prev)
-                    {
-                        entry.last_command_exit_code = Some(exit_code);
-                        entry.last_command_exit_code_ts = Some(sample_ts);
+                    if let Some(exit_code) = tel.last_command_exit_code {
+                        match entry.last_command_exit_code_ts {
+                            None => {
+                                entry.last_command_exit_code = Some(exit_code);
+                                entry.last_command_exit_code_ts = Some(sample_ts);
+                            }
+                            Some(prev_ts)
+                                if sample_ts > prev_ts
+                                    || (sample_ts == prev_ts && has_strictly_newer_seq) =>
+                            {
+                                entry.last_command_exit_code = Some(exit_code);
+                                entry.last_command_exit_code_ts = Some(sample_ts);
+                            }
+                            Some(prev_ts) if sample_ts == prev_ts => {
+                                if entry.last_command_exit_code != Some(exit_code) {
+                                    entry.same_second_conflict_ts = Some(
+                                        entry
+                                            .same_second_conflict_ts
+                                            .map_or(sample_ts, |p| p.max(sample_ts)),
+                                    );
+                                }
+                            }
+                            Some(_) => {}
+                        }
                     }
-                    if let Some(cmd_fin) = tel.last_command_finished_at
-                        && entry
-                            .last_command_finished_at_ts
-                            .is_none_or(|prev| sample_ts >= prev)
-                    {
-                        entry.last_command_finished_at = Some(cmd_fin);
-                        entry.last_command_finished_at_ts = Some(sample_ts);
+                    if let Some(cmd_fin) = tel.last_command_finished_at {
+                        match entry.last_command_finished_at_ts {
+                            None => {
+                                entry.last_command_finished_at = Some(cmd_fin);
+                                entry.last_command_finished_at_ts = Some(sample_ts);
+                            }
+                            Some(prev_ts)
+                                if sample_ts > prev_ts
+                                    || (sample_ts == prev_ts && has_strictly_newer_seq) =>
+                            {
+                                entry.last_command_finished_at = Some(cmd_fin);
+                                entry.last_command_finished_at_ts = Some(sample_ts);
+                            }
+                            Some(prev_ts) if sample_ts == prev_ts => {
+                                if entry.last_command_finished_at != Some(cmd_fin) {
+                                    entry.same_second_conflict_ts = Some(
+                                        entry
+                                            .same_second_conflict_ts
+                                            .map_or(sample_ts, |p| p.max(sample_ts)),
+                                    );
+                                }
+                            }
+                            Some(_) => {}
+                        }
                     }
-                    if let Some(ref lbl) = tel.command_label
-                        && entry.command_label_ts.is_none_or(|prev| sample_ts >= prev)
-                    {
+                    if let Some(ref lbl) = tel.command_label {
                         let cleaned: String = lbl.trim().chars().take(120).collect();
-                        if !cleaned.is_empty() {
+                        if !cleaned.is_empty()
+                            && entry.command_label_ts.is_none_or(|prev| {
+                                sample_ts > prev || (sample_ts == prev && has_strictly_newer_seq)
+                            })
+                        {
                             entry.command_label = Some(cleaned);
                             entry.command_label_ts = Some(sample_ts);
                         }
@@ -1192,8 +1284,6 @@ impl ExecutionTracker {
             })
             .unwrap_or(0);
 
-        let timeout_i64 =
-            i64::try_from(state.policy.recovery_confirm_timeout_sec).unwrap_or(i64::MAX);
         let existing_pending = state
             .turns
             .get(&key)
@@ -1207,7 +1297,8 @@ impl ExecutionTracker {
         // confirmation window return the existing pending state without overwriting the request ID
         // or re-sending a second `op=107 recover_turn` frame.
         if let Some(existing) = existing_pending {
-            if !fresh_progress && now_ts.saturating_sub(existing.requested_at) < timeout_i64 {
+            let timed_out = is_pending_recovery_timed_out(&existing, state.policy, now_ts);
+            if !fresh_progress && !timed_out {
                 let audit = state
                     .audit_log
                     .iter()
@@ -1229,7 +1320,7 @@ impl ExecutionTracker {
                         turn_outcome: TurnOutcome::RecoveryPendingConfirmation,
                         recovery_attempt_number: prev_attempts,
                         escalated_to_human: false,
-                        decision_basis: view.decision_basis,
+                        decision_basis: view.decision_basis.clone(),
                         note: None,
                     });
                 let audit_snapshot = state.audit_log.clone();
@@ -1250,51 +1341,12 @@ impl ExecutionTracker {
                     audit_snapshot,
                 ));
             }
-            if !fresh_progress && now_ts.saturating_sub(existing.requested_at) >= timeout_i64 {
-                let attempt_num = if let Some(t) = state.turns.get_mut(&key) {
-                    t.pending_recovery = None;
-                    t.recovery_attempts = t.recovery_attempts.saturating_add(1);
-                    t.escalated_to_human = true;
-                    t.recovery_attempts
-                } else {
-                    prev_attempts.saturating_add(1)
-                };
-                state.audit_seq = state.audit_seq.saturating_add(1);
-                let audit = TurnRecoveryAuditRecord {
-                    audit_id: format!("rec_{}_{}", now_ts, state.audit_seq),
-                    ts: now_ts,
-                    actor_id: actor_id.to_string(),
-                    node_id: rec.meta.node_id.clone(),
-                    turn_id: turn.turn_id.clone(),
-                    recovery_request_id: Some(existing.recovery_request_id.clone()),
-                    activity: view.activity,
-                    outcome: RecoveryActionOutcome::EscalatedConfirmTimeout,
-                    command_exit_code: existing.command_exit_code.or(view.command_exit_code),
-                    turn_outcome: TurnOutcome::EscalatedToHuman,
-                    recovery_attempt_number: attempt_num,
-                    escalated_to_human: true,
-                    decision_basis: view.decision_basis,
-                    note: None,
-                };
-                state.audit_log.insert(0, audit.clone());
-                state.audit_log.truncate(MAX_RECOVERY_AUDIT_ENTRIES);
+            if !fresh_progress && timed_out {
+                let result = expire_pending_recovery_once(
+                    &mut state, actor_id, rec, turn, &view, existing, now_ts,
+                );
                 let audit_snapshot = state.audit_log.clone();
-                return Ok((
-                    None,
-                    TurnRecoveryResult {
-                        recovered: false,
-                        pending_confirmation: false,
-                        recovery_request_id: Some(existing.recovery_request_id),
-                        outcome: RecoveryActionOutcome::EscalatedConfirmTimeout,
-                        node_id: rec.meta.node_id.clone(),
-                        turn_id: turn.turn_id.clone(),
-                        command_exit_code: existing.command_exit_code.or(view.command_exit_code),
-                        turn_outcome: TurnOutcome::EscalatedToHuman,
-                        escalated_to_human: true,
-                        audit,
-                    },
-                    audit_snapshot,
-                ));
+                return Ok((None, result, audit_snapshot));
             }
             if let Some(t) = state.turns.get_mut(&key) {
                 t.pending_recovery = None;
@@ -1551,6 +1603,18 @@ impl ExecutionTracker {
             return Err(ErrCode::InvalidPayload);
         }
 
+        // Unified timeout enforcement across confirm, retry, and maintenance sweep: a late
+        // confirmation arriving after `recovery_confirm_timeout_sec` MUST produce the exact same
+        // escalation outcome as maintenance expiry (keep occupancy held, audit once, escalate).
+        if is_pending_recovery_timed_out(&pending, state.policy, now_ts) {
+            let view = classify_turn_inner(&state, rec, turn, has_pending_approval, now_ts);
+            let result = expire_pending_recovery_once(
+                &mut state, actor_id, rec, turn, &view, pending, now_ts,
+            );
+            let audit_snapshot = state.audit_log.clone();
+            return Ok((false, false, result, audit_snapshot));
+        }
+
         // Preserve original command_exit_code independently: a recovery confirmation MUST NEVER
         // overwrite an already-recorded command exit code with a conflicting value.
         let original_cmd_exit = state
@@ -1748,8 +1812,6 @@ impl ExecutionTracker {
         now_ts: i64,
     ) -> Result<(Vec<TurnRecoveryResult>, Vec<TurnRecoveryAuditRecord>), ErrCode> {
         let mut state = self.write_state()?;
-        let timeout_i64 =
-            i64::try_from(state.policy.recovery_confirm_timeout_sec).unwrap_or(i64::MAX);
         let mut expired = Vec::new();
 
         for rec in records {
@@ -1760,56 +1822,100 @@ impl ExecutionTracker {
                     .turns
                     .get(&key)
                     .and_then(|t| t.pending_recovery.as_ref())
-                    .filter(|p| now_ts.saturating_sub(p.requested_at) >= timeout_i64)
+                    .filter(|p| is_pending_recovery_timed_out(p, state.policy, now_ts))
                     .cloned();
                 let Some(pending) = timed_out_req else {
                     continue;
                 };
                 let has_ap = node_ap || pending_approval_turns.contains(&turn.turn_id);
                 let view = classify_turn_inner(&state, rec, turn, has_ap, now_ts);
-                let attempt_num = if let Some(t) = state.turns.get_mut(&key) {
-                    t.pending_recovery = None;
-                    t.recovery_attempts = t.recovery_attempts.saturating_add(1);
-                    t.escalated_to_human = true;
-                    t.recovery_attempts
-                } else {
-                    1
-                };
-                state.audit_seq = state.audit_seq.saturating_add(1);
-                let audit = TurnRecoveryAuditRecord {
-                    audit_id: format!("rec_{}_{}", now_ts, state.audit_seq),
-                    ts: now_ts,
-                    actor_id: "watchdog".to_string(),
-                    node_id: rec.meta.node_id.clone(),
-                    turn_id: turn.turn_id.clone(),
-                    recovery_request_id: Some(pending.recovery_request_id.clone()),
-                    activity: view.activity,
-                    outcome: RecoveryActionOutcome::EscalatedConfirmTimeout,
-                    command_exit_code: view.command_exit_code.or(pending.command_exit_code),
-                    turn_outcome: TurnOutcome::EscalatedToHuman,
-                    recovery_attempt_number: attempt_num,
-                    escalated_to_human: true,
-                    decision_basis: view.decision_basis,
-                    note: None,
-                };
-                state.audit_log.insert(0, audit.clone());
-                state.audit_log.truncate(MAX_RECOVERY_AUDIT_ENTRIES);
-                expired.push(TurnRecoveryResult {
-                    recovered: false,
-                    pending_confirmation: false,
-                    recovery_request_id: Some(pending.recovery_request_id),
-                    outcome: RecoveryActionOutcome::EscalatedConfirmTimeout,
-                    node_id: rec.meta.node_id.clone(),
-                    turn_id: turn.turn_id.clone(),
-                    command_exit_code: view.command_exit_code.or(pending.command_exit_code),
-                    turn_outcome: TurnOutcome::EscalatedToHuman,
-                    escalated_to_human: true,
-                    audit,
-                });
+                let result = expire_pending_recovery_once(
+                    &mut state, "watchdog", rec, turn, &view, pending, now_ts,
+                );
+                expired.push(result);
             }
         }
         let snapshot = state.audit_log.clone();
         Ok((expired, snapshot))
+    }
+}
+
+fn activity_protect_rank(activity: ExecutionActivityKind) -> u8 {
+    match activity {
+        ExecutionActivityKind::ApprovalWaiting => 5,
+        ExecutionActivityKind::SleepWaking => 4,
+        ExecutionActivityKind::BuildTesting => 3,
+        ExecutionActivityKind::CommandExecuting => 2,
+        ExecutionActivityKind::ModelWaiting => 1,
+        ExecutionActivityKind::TelemetryLost
+        | ExecutionActivityKind::TrulyStalled
+        | ExecutionActivityKind::Idle => 0,
+    }
+}
+
+fn is_pending_recovery_timed_out(
+    pending: &PendingTurnRecovery,
+    policy: StallPolicyConfig,
+    now_ts: i64,
+) -> bool {
+    let timeout_i64 = i64::try_from(policy.recovery_confirm_timeout_sec).unwrap_or(i64::MAX);
+    now_ts.saturating_sub(pending.requested_at) >= timeout_i64
+}
+
+fn expire_pending_recovery_once(
+    state: &mut ExecutionTrackerState,
+    actor_id: &str,
+    rec: &NodeRecord,
+    turn: &PendingTurn,
+    view: &TurnExecutionView,
+    pending: PendingTurnRecovery,
+    now_ts: i64,
+) -> TurnRecoveryResult {
+    let key = (rec.meta.node_id.clone(), turn.turn_id.clone());
+    let attempt_num = if let Some(t) = state.turns.get_mut(&key) {
+        t.pending_recovery = None;
+        t.recovery_attempts = t.recovery_attempts.saturating_add(1);
+        t.escalated_to_human = true;
+        t.recovery_attempts
+    } else {
+        1
+    };
+    let final_cmd_exit = state
+        .turns
+        .get(&key)
+        .and_then(|t| t.last_command_exit_code)
+        .or(pending.command_exit_code)
+        .or(view.command_exit_code);
+    state.audit_seq = state.audit_seq.saturating_add(1);
+    let audit = TurnRecoveryAuditRecord {
+        audit_id: format!("rec_{}_{}", now_ts, state.audit_seq),
+        ts: now_ts,
+        actor_id: actor_id.to_string(),
+        node_id: rec.meta.node_id.clone(),
+        turn_id: turn.turn_id.clone(),
+        recovery_request_id: Some(pending.recovery_request_id.clone()),
+        activity: view.activity,
+        outcome: RecoveryActionOutcome::EscalatedConfirmTimeout,
+        command_exit_code: final_cmd_exit,
+        turn_outcome: TurnOutcome::EscalatedToHuman,
+        recovery_attempt_number: attempt_num,
+        escalated_to_human: true,
+        decision_basis: view.decision_basis.clone(),
+        note: None,
+    };
+    state.audit_log.insert(0, audit.clone());
+    state.audit_log.truncate(MAX_RECOVERY_AUDIT_ENTRIES);
+    TurnRecoveryResult {
+        recovered: false,
+        pending_confirmation: false,
+        recovery_request_id: Some(pending.recovery_request_id),
+        outcome: RecoveryActionOutcome::EscalatedConfirmTimeout,
+        node_id: rec.meta.node_id.clone(),
+        turn_id: turn.turn_id.clone(),
+        command_exit_code: final_cmd_exit,
+        turn_outcome: TurnOutcome::EscalatedToHuman,
+        escalated_to_human: true,
+        audit,
     }
 }
 
@@ -1862,9 +1968,13 @@ fn classify_turn_inner(
     let process_telemetry_age_sec =
         last_process_telemetry_ts.map(|ts| now_ts.saturating_sub(ts).max(0));
 
-    let wake_ts = tstate
-        .and_then(|t| t.last_wake_ts)
-        .or_else(|| state.node_wake_ts.get(&rec.meta.node_id).copied());
+    let wake_ts = match (
+        tstate.and_then(|t| t.last_wake_ts),
+        state.node_wake_ts.get(&rec.meta.node_id).copied(),
+    ) {
+        (Some(a), Some(b)) => Some(a.max(b)),
+        (a, b) => a.or(b),
+    };
     let wake_grace_i64 = i64::try_from(policy.wake_grace_sec).unwrap_or(i64::MAX);
     let within_wake_grace = wake_ts.is_some_and(|w| {
         let elapsed = now_ts.saturating_sub(w);
@@ -1900,6 +2010,17 @@ fn classify_turn_inner(
 
     let process_telemetry_stale =
         process_telemetry_age_sec.is_some_and(|age| age > telemetry_stale_i64);
+    let reported_activity = tstate.and_then(|t| t.reported_activity);
+    let reported_activity_ts = tstate.and_then(|t| t.reported_activity_ts);
+    let active_children_ts = tstate.and_then(|t| t.active_child_processes_ts);
+    let active_report_supersedes_zero_children = matches!(
+        reported_activity,
+        Some(ExecutionActivityKind::BuildTesting | ExecutionActivityKind::CommandExecuting)
+    ) && reported_activity_ts
+        .is_some_and(|act_ts| active_children_ts.is_none_or(|ch_ts| act_ts >= ch_ts));
+    let unresolved_same_second_conflict = tstate
+        .and_then(|t| t.same_second_conflict_ts)
+        .is_some_and(|c_ts| last_process_telemetry_ts.is_none_or(|p_ts| p_ts <= c_ts));
 
     let (activity, sufficient_evidence, rule_code) = if approval_waiting {
         (
@@ -1908,9 +2029,7 @@ fn classify_turn_inner(
             ExecutionRuleCode::ApprovalPending,
         )
     } else if within_wake_grace
-        || tstate
-            .and_then(|t| t.reported_activity)
-            .is_some_and(|a| a == ExecutionActivityKind::SleepWaking)
+        || reported_activity.is_some_and(|a| a == ExecutionActivityKind::SleepWaking)
     {
         (
             ExecutionActivityKind::SleepWaking,
@@ -1931,8 +2050,7 @@ fn classify_turn_inner(
             ExecutionRuleCode::ProcessTelemetryStaleAfterPlainHeartbeat,
         )
     } else if active_children.is_some_and(|n| n > 0) {
-        let reported = tstate.and_then(|t| t.reported_activity);
-        let is_build = matches!(reported, Some(ExecutionActivityKind::BuildTesting))
+        let is_build = matches!(reported_activity, Some(ExecutionActivityKind::BuildTesting))
             || cmd_label
                 .as_deref()
                 .is_some_and(|l| classify_command_label(l) == ExecutionActivityKind::BuildTesting);
@@ -1948,6 +2066,41 @@ fn classify_turn_inner(
                 false,
                 ExecutionRuleCode::ActiveCommandChildProcess,
             )
+        }
+    } else if active_report_supersedes_zero_children {
+        // A newer (or concurrent) partial active-execution report supersedes an older 0-child
+        // observation; wait for a strictly newer unambiguous process snapshot.
+        match reported_activity {
+            Some(ExecutionActivityKind::BuildTesting) => (
+                ExecutionActivityKind::BuildTesting,
+                false,
+                ExecutionRuleCode::ReportedBuildTesting,
+            ),
+            _ => (
+                ExecutionActivityKind::CommandExecuting,
+                false,
+                ExecutionRuleCode::ReportedCommandExecuting,
+            ),
+        }
+    } else if unresolved_same_second_conflict {
+        // Conflicting same-second telemetry without an orderable sequence advance: defer recovery
+        // until a strictly newer unambiguous process snapshot arrives.
+        match reported_activity {
+            Some(ExecutionActivityKind::BuildTesting) => (
+                ExecutionActivityKind::BuildTesting,
+                false,
+                ExecutionRuleCode::ReportedBuildTesting,
+            ),
+            Some(ExecutionActivityKind::CommandExecuting) => (
+                ExecutionActivityKind::CommandExecuting,
+                false,
+                ExecutionRuleCode::ReportedCommandExecuting,
+            ),
+            _ => (
+                ExecutionActivityKind::ModelWaiting,
+                false,
+                ExecutionRuleCode::LongSilenceInsufficientEvidence,
+            ),
         }
     } else if let (Some(_exit_code), Some(0), Some(eff_post_sil), Some(raw_post_sil)) = (
         cmd_exit,
@@ -2335,6 +2488,193 @@ mod tests {
         assert_eq!(res_done.outcome, RecoveryActionOutcome::RecoveredTargetTurn);
         assert_eq!(res_done.command_exit_code, Some(0));
         assert_eq!(res_done.turn_outcome, TurnOutcome::RecoveredFromStall);
+        Ok(())
+    }
+
+    #[test]
+    fn conservative_evidence_merge_latest_wake_and_unified_confirm_timeout() -> Result<(), ErrCode>
+    {
+        let tracker = ExecutionTracker::new();
+        let (mut rec, turn) = sample_node_and_turn("n_worker", "t_200", 1_000);
+        tracker.on_turn_dispatched("n_worker", "t_200", 1_000);
+
+        // Prior turn-level wake at 1_100, then stall at 1_600.
+        tracker.ingest_telemetry(
+            "n_worker",
+            &ExecutionTelemetry {
+                turn_id: Some("t_200".to_string()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(1_200),
+                last_wake_ts: Some(1_100),
+                progress_seq: Some(4),
+                reported_at: Some(1_600),
+                ..Default::default()
+            },
+            1_600,
+        );
+        rec.last_heartbeat_ts = 1_600;
+        assert!(
+            tracker
+                .classify_turn(&rec, &turn, false, 1_601)?
+                .decision_basis
+                .sufficient_evidence_for_recovery
+        );
+
+        // 1. Second node-wide wake (turn_id=None) takes max over prior turn-level wake!
+        tracker.ingest_telemetry(
+            "n_worker",
+            &ExecutionTelemetry {
+                last_wake_ts: Some(1_602),
+                reported_at: Some(1_602),
+                ..Default::default()
+            },
+            1_602,
+        );
+        let v_wake2 = tracker.classify_turn(&rec, &turn, false, 1_603)?;
+        assert_eq!(v_wake2.activity, ExecutionActivityKind::SleepWaking);
+        assert!(!v_wake2.decision_basis.sufficient_evidence_for_recovery);
+
+        // 2. After wake grace expires (1_730), partial newer BuildTesting supersedes stale 0 children.
+        tracker.ingest_telemetry(
+            "n_worker",
+            &ExecutionTelemetry {
+                turn_id: Some("t_200".to_string()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(1_200),
+                reported_at: Some(1_730),
+                ..Default::default()
+            },
+            1_730,
+        );
+        tracker.ingest_telemetry(
+            "n_worker",
+            &ExecutionTelemetry {
+                turn_id: Some("t_200".to_string()),
+                activity: Some(ExecutionActivityKind::BuildTesting),
+                reported_at: Some(1_731),
+                ..Default::default()
+            },
+            1_731,
+        );
+        let v_new_build = tracker.classify_turn(&rec, &turn, false, 1_732)?;
+        assert_eq!(v_new_build.activity, ExecutionActivityKind::BuildTesting);
+        assert!(!v_new_build.decision_basis.sufficient_evidence_for_recovery);
+
+        // 3. Same-second conflicting snapshots without seq advance preserve active evidence
+        //    regardless of arrival order (2->0 AND 0->2).
+        for (c, act) in [
+            (2, ExecutionActivityKind::BuildTesting),
+            (0, ExecutionActivityKind::ModelWaiting),
+        ] {
+            tracker.ingest_telemetry(
+                "n_worker",
+                &ExecutionTelemetry {
+                    turn_id: Some("t_200".to_string()),
+                    activity: Some(act),
+                    active_child_processes: Some(c),
+                    reported_at: Some(1_740),
+                    ..Default::default()
+                },
+                1_740,
+            );
+        }
+        let v_conflict_1 = tracker.classify_turn(&rec, &turn, false, 1_741)?;
+        assert_eq!(v_conflict_1.activity, ExecutionActivityKind::BuildTesting);
+        assert!(!v_conflict_1.decision_basis.sufficient_evidence_for_recovery);
+
+        for (c, act) in [
+            (0, ExecutionActivityKind::ModelWaiting),
+            (2, ExecutionActivityKind::BuildTesting),
+        ] {
+            tracker.ingest_telemetry(
+                "n_worker",
+                &ExecutionTelemetry {
+                    turn_id: Some("t_200".to_string()),
+                    activity: Some(act),
+                    active_child_processes: Some(c),
+                    reported_at: Some(1_745),
+                    ..Default::default()
+                },
+                1_745,
+            );
+        }
+        let v_conflict_2 = tracker.classify_turn(&rec, &turn, false, 1_746)?;
+        assert_eq!(v_conflict_2.activity, ExecutionActivityKind::BuildTesting);
+        assert!(!v_conflict_2.decision_basis.sufficient_evidence_for_recovery);
+
+        // 4. Strictly newer unambiguous 0-child snapshot restores genuine stall detection,
+        //    and a late confirmation (>60s) before maintenance expires with EscalatedConfirmTimeout.
+        tracker.ingest_telemetry(
+            "n_worker",
+            &ExecutionTelemetry {
+                turn_id: Some("t_200".to_string()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(1_200),
+                reported_at: Some(1_750),
+                ..Default::default()
+            },
+            1_750,
+        );
+        let (pend, _, _) = tracker.begin_recovery_request(
+            "admin_0",
+            &rec,
+            &turn,
+            false,
+            Some(4),
+            true,
+            true,
+            true,
+            None,
+            1_751,
+        )?;
+        let req_id = pend.ok_or(ErrCode::InternalError)?.recovery_request_id;
+        let (should_release, _, res_late, _) = tracker.confirm_recovery_result(
+            "n_worker",
+            &rec,
+            &turn,
+            false,
+            &TurnRecoveryConfirmation {
+                recovery_request_id: req_id.clone(),
+                target_turn_id: "t_200".to_string(),
+                result_code: RecoveryConfirmationCode::TargetStopped,
+                observed_progress_seq: Some(4),
+                command_exit_code: Some(0),
+                active_child_processes: Some(0),
+            },
+            1_751 + 61,
+        )?;
+        assert!(!should_release);
+        assert!(!res_late.recovered);
+        assert!(res_late.escalated_to_human);
+        assert_eq!(
+            res_late.outcome,
+            RecoveryActionOutcome::EscalatedConfirmTimeout
+        );
+        // Subsequent maintenance sweep must NOT double-audit the same expired request.
+        let (expired_after, _) = tracker.expire_timed_out_recoveries(
+            &[rec],
+            &HashSet::new(),
+            &HashSet::new(),
+            1_751 + 62,
+        )?;
+        assert!(expired_after.is_empty());
+        assert_eq!(
+            tracker
+                .list_recovery_audit()
+                .iter()
+                .filter(|a| {
+                    a.outcome == RecoveryActionOutcome::EscalatedConfirmTimeout
+                        && a.recovery_request_id.as_deref() == Some(req_id.as_str())
+                })
+                .count(),
+            1
+        );
         Ok(())
     }
 }

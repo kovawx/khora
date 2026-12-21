@@ -13055,8 +13055,36 @@ impl HubEngine {
                     .and_then(|v| serde_json::from_value::<Vec<SideEffectRecord>>(v).ok())
             })
             .unwrap_or_default();
-        self.reliability
-            .hydrate(receipts, in_flight, dispatch_keys, side_effects);
+        let hydrate_out =
+            self.reliability
+                .hydrate(receipts, in_flight, dispatch_keys, side_effects);
+        if hydrate_out.side_effects_changed {
+            let hydrate_ts = hydrate_out
+                .side_effects_snapshot
+                .iter()
+                .map(|r| r.updated_at)
+                .max()
+                .unwrap_or(0);
+            let _ = self.persist_side_effects(&hydrate_out.side_effects_snapshot, hydrate_ts);
+            for rec in &hydrate_out.frozen_orphans {
+                let _ = self.append_event_log(&EventLogRecord {
+                    event_id: self.next_event_id(),
+                    space_id: rec.space_id.clone(),
+                    actor_id: WORLD_RULE_ACTOR_ID.to_string(),
+                    op: OpCode::WorldStimulus,
+                    payload: json!({
+                        "trajectory_kind": "side_effect_unknown_freeze",
+                        "idempotency_key": rec.idempotency_key,
+                        "operation": rec.operation,
+                        "first_node_id": rec.first_node_id,
+                        "last_attempt_node_id": rec.last_attempt_node_id,
+                        "turn_id": rec.turn_id,
+                        "reason": rec.freeze_reason,
+                    }),
+                    ts: hydrate_ts,
+                });
+            }
+        }
 
         max_turn_seq = max_turn_seq.max(self.reliability.max_recorded_turn_seq());
 
@@ -13867,9 +13895,10 @@ impl HubEngine {
                         idempotent_replay: true,
                     });
                 }
-                DispatchDeliveryStatus::Reserved => {
-                    // Delivery outcome is unknown (e.g., crash or write fault between reserve and
-                    // send confirmation): never blindly replay and never falsely acknowledge!
+                DispatchDeliveryStatus::Reserved | DispatchDeliveryStatus::UnknownFrozen => {
+                    // Delivery or execution outcome is unknown (e.g., crash or write fault between
+                    // reserve and send confirmation, or empty reconcile without proof of non-execution):
+                    // never blindly replay and never falsely acknowledge until human verification!
                     return Err(ErrCode::NodeUnavailable);
                 }
                 DispatchDeliveryStatus::DeliveryFailed => {
@@ -13915,6 +13944,42 @@ impl HubEngine {
             space_id: Some(sid),
             idempotent_replay: false,
         })
+    }
+
+    /// Operator resolution of an uncertain (`Reserved` or `UnknownFrozen`) dispatch key after
+    /// out-of-band human verification.
+    pub fn resolve_frozen_dispatch(
+        &self,
+        dispatch_key: &str,
+        actor_id: &str,
+        resolution: SideEffectHumanResolution,
+        now_ts: i64,
+    ) -> Result<DispatchKeyRecord, ErrCode> {
+        let (prev_r, prev_inf, prev_k) = self.reliability.snapshot_turns_and_receipts();
+        let (updated, remaining_in_flight, updated_keys) = self
+            .reliability
+            .resolve_frozen_dispatch(dispatch_key, resolution, now_ts)?;
+        if let Err(err) = self.persist_in_flight_turns(&remaining_in_flight, &updated_keys, now_ts)
+        {
+            self.reliability
+                .restore_turns_and_receipts(prev_r, prev_inf, prev_k);
+            return Err(err);
+        }
+        let _ = self.append_event_log(&EventLogRecord {
+            event_id: self.next_event_id(),
+            space_id: updated.space_id.clone(),
+            actor_id: actor_id.to_string(),
+            op: OpCode::WorldStimulus,
+            payload: json!({
+                "trajectory_kind": "dispatch_human_resolved",
+                "dispatch_key": dispatch_key.trim(),
+                "turn_id": updated.turn_id,
+                "resolution": resolution,
+                "delivery_status": updated.delivery_status,
+            }),
+            ts: now_ts,
+        });
+        Ok(updated)
     }
 
     /// Idempotent client-input dispatch: if `dispatch_key` already maps to an active or completed
@@ -14014,42 +14079,116 @@ impl HubEngine {
                     );
                 }
                 report.reconciled_running.push(persisted.turn_id);
-            } else if persisted
-                .linked_side_effect_key
-                .as_deref()
-                .is_some_and(|k| self.reliability.is_side_effect_frozen(k))
-            {
-                report.reconciled_frozen_unknown.push(persisted.turn_id);
             } else {
-                let _ = self
-                    .nodes
-                    .force_cancel_single_turn(node_id, &persisted.turn_id, now_ts);
-                let (prev_r, prev_inf, prev_k) = self.reliability.snapshot_turns_and_receipts();
-                let (rem, updated_keys) = if let Some(ref dkey) = persisted.dispatch_idempotency_key
-                    && self
-                        .reliability
-                        .lookup_dispatch_record(dkey)
-                        .is_some_and(|r| r.delivery_status == DispatchDeliveryStatus::Reserved)
-                {
-                    self.reliability.mark_dispatch_delivery_failed(
-                        dkey,
+                // First, freeze any orphaned InFlight non-idempotent side effects linked to this
+                // missing turn so retries cannot double-execute and operators can verify them.
+                let prev_effects = self.reliability.snapshot_side_effects();
+                let (newly_frozen_effects, effects_snapshot) = self
+                    .reliability
+                    .freeze_orphan_inflight_side_effects_for_turn(
                         &persisted.turn_id,
+                        "node_reconcile_missing_turn_unknown",
                         now_ts,
-                    )?
-                } else {
-                    (
-                        self.reliability.remove_in_flight(&persisted.turn_id)?,
-                        prev_k.clone(),
-                    )
-                };
-                if let Err(err) = self.persist_in_flight_turns(&rem, &updated_keys, now_ts) {
-                    self.reliability
-                        .restore_turns_and_receipts(prev_r, prev_inf, prev_k);
-                    return Err(err);
+                    )?;
+                if !newly_frozen_effects.is_empty() {
+                    if let Err(err) = self.persist_side_effects(&effects_snapshot, now_ts) {
+                        self.reliability.restore_side_effects(prev_effects);
+                        return Err(err);
+                    }
+                    for rec in &newly_frozen_effects {
+                        let _ = self.append_event_log(&EventLogRecord {
+                            event_id: self.next_event_id(),
+                            space_id: rec.space_id.clone(),
+                            actor_id: WORLD_RULE_ACTOR_ID.to_string(),
+                            op: OpCode::WorldStimulus,
+                            payload: json!({
+                                "trajectory_kind": "side_effect_unknown_freeze",
+                                "idempotency_key": rec.idempotency_key,
+                                "operation": rec.operation,
+                                "first_node_id": rec.first_node_id,
+                                "last_attempt_node_id": rec.last_attempt_node_id,
+                                "turn_id": rec.turn_id,
+                                "reason": rec.freeze_reason,
+                            }),
+                            ts: now_ts,
+                        });
+                    }
                 }
-                report
-                    .reconciled_missing_requeueable
-                    .push(persisted.turn_id);
+
+                let has_frozen_side_effect = persisted
+                    .linked_side_effect_key
+                    .as_deref()
+                    .is_some_and(|k| self.reliability.is_side_effect_frozen(k))
+                    || self
+                        .reliability
+                        .has_frozen_side_effect_for_turn(&persisted.turn_id);
+                let uncertain_dispatch =
+                    persisted
+                        .dispatch_idempotency_key
+                        .as_deref()
+                        .and_then(|dkey| {
+                            self.reliability
+                                .lookup_dispatch_record(dkey)
+                                .filter(|r| {
+                                    matches!(
+                                        r.delivery_status,
+                                        DispatchDeliveryStatus::Reserved
+                                            | DispatchDeliveryStatus::UnknownFrozen
+                                    )
+                                })
+                                .map(|r| (dkey.to_string(), r.delivery_status))
+                        });
+
+                if has_frozen_side_effect || uncertain_dispatch.is_some() {
+                    if let Some((ref dkey, DispatchDeliveryStatus::Reserved)) = uncertain_dispatch {
+                        let (prev_r, prev_inf, prev_k) =
+                            self.reliability.snapshot_turns_and_receipts();
+                        let updated_keys = self.reliability.freeze_unknown_dispatch(
+                            dkey,
+                            &persisted.turn_id,
+                            now_ts,
+                        )?;
+                        if let Err(err) = self.put_internal_ext_doc(
+                            RELIABILITY_EXT_NS,
+                            DISPATCH_KEYS_EXT_KEY,
+                            json!({ "keys": updated_keys, "updated_at": now_ts }),
+                            now_ts,
+                        ) {
+                            self.reliability
+                                .restore_turns_and_receipts(prev_r, prev_inf, prev_k);
+                            return Err(err);
+                        }
+                        let _ = self.append_event_log(&EventLogRecord {
+                            event_id: self.next_event_id(),
+                            space_id: Some(persisted.space_id.clone()),
+                            actor_id: WORLD_RULE_ACTOR_ID.to_string(),
+                            op: OpCode::WorldStimulus,
+                            payload: json!({
+                                "trajectory_kind": "dispatch_unknown_freeze",
+                                "dispatch_key": dkey,
+                                "node_id": node_id,
+                                "turn_id": persisted.turn_id,
+                                "reason": "node_reconcile_missing_reserved_dispatch_unknown",
+                            }),
+                            ts: now_ts,
+                        });
+                    }
+                    report.reconciled_frozen_unknown.push(persisted.turn_id);
+                } else {
+                    let _ =
+                        self.nodes
+                            .force_cancel_single_turn(node_id, &persisted.turn_id, now_ts);
+                    let (prev_r, prev_inf, prev_k) = self.reliability.snapshot_turns_and_receipts();
+                    let rem = self.reliability.remove_in_flight(&persisted.turn_id)?;
+                    if let Err(err) = self.persist_in_flight_turns(&rem, &prev_k, now_ts) {
+                        self.reliability
+                            .restore_turns_and_receipts(prev_r, prev_inf, prev_k);
+                        return Err(err);
+                    }
+                    report
+                        .reconciled_missing_requeueable
+                        .push(persisted.turn_id);
+                }
             }
         }
 

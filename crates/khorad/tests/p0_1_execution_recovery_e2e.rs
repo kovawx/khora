@@ -1946,3 +1946,252 @@ async fn p0_1_r3_regression_ordering_partial_duplicate_timeout_multistage_rollba
     assert_eq!(persisted_out.turn_outcome, TurnOutcome::RecoveredFromStall);
     assert_eq!(persisted_out.command_exit_code, Some(0));
 }
+
+#[tokio::test]
+async fn p0_1_r4_regression_second_wake_partial_build_same_second_conflict_and_late_confirm() {
+    let base_ts = 1_750_000_000_i64;
+    let engine = Arc::new(HubEngine::new().expect("engine"));
+    engine
+        .set_stall_policy(StallPolicyConfig {
+            post_command_stall_sec: 120,
+            generic_stall_alert_sec: 600,
+            telemetry_stale_sec: 90,
+            wake_grace_sec: 120,
+            max_recovery_attempts_per_turn: 2,
+            max_recovery_attempts_per_node: 5,
+            node_recovery_window_sec: 3_600,
+            recovery_confirm_timeout_sec: 60,
+        })
+        .expect("policy");
+    engine
+        .create_space(Space {
+            space_id: "sp_ops".to_string(),
+            space_type: SpaceType::DynamicGroup,
+            gov_policy: GovPolicy::Autonomous,
+            member_ids: vec!["n_r4".to_string()],
+            shared_mem_scope_id: "mem_r4".to_string(),
+            stage_hint: None,
+            max_turns: 20,
+            token_budget_cap: 100_000,
+            on_close_archive_mode: 0,
+        })
+        .expect("space");
+    engine
+        .nodes()
+        .upsert_profile(NodeMeta {
+            node_id: "n_r4".to_string(),
+            meta_version: 1,
+            lifecycle_state: LifecycleState::Offline,
+            reason_code: ReasonCode::Normal,
+            feature_flags: FeatureFlags::empty(),
+            contract: NodeContract {
+                cap_codes: vec![1],
+                effective_ctx_tokens: 32_000,
+                protocol_caps: PROTOCOL_CAP_TARGETED_TURN_RECOVERY,
+                allowed_tools: vec!["fs.read".to_string()],
+                approval_required_tools: Vec::new(),
+                idle_sleep_sec: 300,
+                token_budget_daily: 500_000,
+            },
+            empirical: EmpiricalStats::default(),
+            core_payload: CorePayload::default(),
+            metrics: BTreeMap::new(),
+            metric_rules: Vec::new(),
+            runtime_control: None,
+            capability_note: None,
+        })
+        .expect("upsert");
+    engine
+        .handle_node_register(
+            RegisterPayload {
+                node_id: "n_r4".to_string(),
+                node_kind: NodeKind::ExternalAdapter,
+                cached_meta_version: 0,
+                local_tools: vec!["fs.read".to_string()],
+                quota_ratio: 1.0,
+                load_ratio: 0.1,
+                security_policy: None,
+            },
+            base_ts,
+        )
+        .expect("reg");
+
+    let tokens = Arc::new(TokenStore::new());
+    tokens
+        .insert_token("adm_r4", "admin_0", TokenRole::Admin)
+        .expect("admin tok");
+    tokens
+        .insert_token("n_r4_tok", "n_r4", TokenRole::Node)
+        .expect("node tok");
+    let state = Arc::new(HubState::new(Arc::clone(&engine), tokens));
+
+    let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel::<Envelope>(16);
+    state.bind_node_conn("n_r4", 1, ws_tx).expect("bind");
+
+    let disp = engine
+        .submit_client_input(
+            "admin_0",
+            ClientInputPayload {
+                space_id: "sp_ops".to_string(),
+                target_node_id: Some("n_r4".to_string()),
+                input_type: 0,
+                content: "r4 recovery safety regression".to_string(),
+            },
+            base_ts + 1,
+        )
+        .expect("dispatch");
+    let t1 = disp.payload.turn_id.clone();
+
+    // Seed prior turn wake at base_ts + 50, then stall at base_ts + 600.
+    let t_stall = base_ts + 600;
+    engine
+        .ingest_execution_telemetry(
+            "n_r4",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(base_ts + 100),
+                last_wake_ts: Some(base_ts + 50),
+                progress_seq: Some(5),
+                reported_at: Some(t_stall),
+                ..Default::default()
+            },
+            t_stall,
+        )
+        .expect("seed stall");
+
+    // 1. Second node-wide wake MUST protect turn for 120s.
+    engine
+        .ingest_execution_telemetry(
+            "n_r4",
+            &ExecutionTelemetry {
+                last_wake_ts: Some(t_stall + 1),
+                reported_at: Some(t_stall + 1),
+                ..Default::default()
+            },
+            t_stall + 1,
+        )
+        .expect("second wake");
+    let (r_wake, _) = state
+        .recover_stalled_turn("admin_0", "n_r4", &t1, None, None, true, t_stall + 2)
+        .expect("recover wake");
+    assert!(!r_wake.pending_confirmation);
+    assert!(ws_rx.try_recv().is_err());
+
+    // 2. After wake grace expires, partial BuildTesting report supersedes stale 0 children.
+    let t_after_wake = t_stall + 130;
+    engine
+        .ingest_execution_telemetry(
+            "n_r4",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(base_ts + 100),
+                reported_at: Some(t_after_wake),
+                ..Default::default()
+            },
+            t_after_wake,
+        )
+        .expect("refresh zero");
+    engine
+        .ingest_execution_telemetry(
+            "n_r4",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::BuildTesting),
+                reported_at: Some(t_after_wake + 1),
+                ..Default::default()
+            },
+            t_after_wake + 1,
+        )
+        .expect("partial build");
+    let (r_build, _) = state
+        .recover_stalled_turn("admin_0", "n_r4", &t1, None, None, true, t_after_wake + 2)
+        .expect("recover build");
+    assert!(!r_build.pending_confirmation);
+    assert!(ws_rx.try_recv().is_err());
+
+    // 3. Same-second conflicting snapshots without orderable sequence defer recovery.
+    let t_same = t_after_wake + 10;
+    for (children, activity) in [
+        (2, ExecutionActivityKind::BuildTesting),
+        (0, ExecutionActivityKind::ModelWaiting),
+    ] {
+        engine
+            .ingest_execution_telemetry(
+                "n_r4",
+                &ExecutionTelemetry {
+                    turn_id: Some(t1.clone()),
+                    reported_at: Some(t_same),
+                    activity: Some(activity),
+                    active_child_processes: Some(children),
+                    ..Default::default()
+                },
+                t_same,
+            )
+            .expect("same second");
+    }
+    let (r_same, _) = state
+        .recover_stalled_turn("admin_0", "n_r4", &t1, None, None, true, t_same + 1)
+        .expect("recover same");
+    assert!(!r_same.pending_confirmation);
+    assert!(ws_rx.try_recv().is_err());
+
+    // 4. Strictly newer unambiguous 0-child snapshot permits Phase 1, and late confirmation at
+    //    +61s before maintenance expires identically to maintenance (occupancy held, single audit).
+    let t_phase1 = t_same + 10;
+    engine
+        .ingest_execution_telemetry(
+            "n_r4",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                reported_at: Some(t_phase1),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(base_ts + 100),
+                ..Default::default()
+            },
+            t_phase1,
+        )
+        .expect("unambiguous zero");
+    let (r_p1, _) = state
+        .recover_stalled_turn("admin_0", "n_r4", &t1, None, None, true, t_phase1 + 1)
+        .expect("p1");
+    assert!(r_p1.pending_confirmation);
+    let req_id = r_p1.recovery_request_id.expect("req_id");
+    assert!(ws_rx.try_recv().is_ok());
+
+    let (r_late, _) = state
+        .confirm_stalled_turn_recovery(
+            "n_r4",
+            "n_r4",
+            &khora_core::TurnRecoveryConfirmation {
+                target_turn_id: t1.clone(),
+                recovery_request_id: req_id.clone(),
+                observed_progress_seq: Some(5),
+                command_exit_code: Some(0),
+                active_child_processes: Some(0),
+                result_code: RecoveryConfirmationCode::TargetStopped,
+            },
+            t_phase1 + 62,
+        )
+        .expect("late confirm");
+    assert!(!r_late.recovered);
+    assert!(r_late.escalated_to_human);
+    assert_eq!(
+        r_late.outcome,
+        RecoveryActionOutcome::EscalatedConfirmTimeout
+    );
+    assert!(engine.nodes().get_active_turn("n_r4", &t1).is_ok());
+    assert_eq!(
+        state
+            .sweep_timed_out_recoveries(t_phase1 + 63)
+            .expect("sweep after late confirm"),
+        0
+    );
+}

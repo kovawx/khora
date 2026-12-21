@@ -255,6 +255,9 @@ pub enum DispatchDeliveryStatus {
     DeliveryFailed = 2,
     /// Turn completed and committed a durable [`TurnReceipt`].
     Completed = 3,
+    /// Delivery or execution outcome is unknown (e.g., Hub crashed while `Reserved` and node
+    /// reconciled without the turn in flight or completed); paused pending human verification.
+    UnknownFrozen = 4,
 }
 
 impl_numeric_enum_u8!(DispatchDeliveryStatus {
@@ -262,6 +265,7 @@ impl_numeric_enum_u8!(DispatchDeliveryStatus {
     Dispatched = 1,
     DeliveryFailed = 2,
     Completed = 3,
+    UnknownFrozen = 4,
 });
 
 /// Persistent idempotency record binding a dispatch key to its authorization scope, canonical
@@ -389,6 +393,29 @@ pub fn parse_turn_seq_from_id(turn_id: &str) -> Option<u64> {
     None
 }
 
+/// Snapshot tuple of committed turn receipts, in-flight turns, and dispatch idempotency keys.
+pub type ReliabilityTurnsSnapshot = (
+    Vec<TurnReceipt>,
+    Vec<PersistedInFlightTurn>,
+    HashMap<String, DispatchKeyRecord>,
+);
+
+/// Snapshot tuple returned when resolving an uncertain dispatch key.
+pub type ResolvedDispatchSnapshot = (
+    DispatchKeyRecord,
+    Vec<PersistedInFlightTurn>,
+    HashMap<String, DispatchKeyRecord>,
+);
+
+/// Summary returned by [`ReliabilityLedger::hydrate`] when orphaned in-flight side effects are
+/// frozen or cleaned up during Hub restart hydration.
+#[derive(Debug, Clone, Default)]
+pub struct HydrateReliabilityOutcome {
+    pub frozen_orphans: Vec<SideEffectRecord>,
+    pub side_effects_changed: bool,
+    pub side_effects_snapshot: Vec<SideEffectRecord>,
+}
+
 /// Thread-safe reconciliation & idempotency ledger owned by `HubEngine`.
 #[derive(Debug, Default)]
 pub struct ReliabilityLedger {
@@ -410,13 +437,19 @@ impl ReliabilityLedger {
     }
 
     /// Hydrates durable receipts, in-flight turns, dispatch keys, and side-effect ledger from SQLite.
+    ///
+    /// Any `InFlight` non-idempotent side effect (`RetrySafety::NonIdempotentUnknownFreeze`) loaded
+    /// across a Hub restart has lost its live executor without a recorded outcome and MUST transition
+    /// to `SideEffectStatus::UnknownFrozen` so retries pause for explicit human verification instead
+    /// of spinning in `InFlightConflict` or re-executing blindly.
     pub fn hydrate(
         &self,
         receipts: Vec<TurnReceipt>,
         in_flight: Vec<PersistedInFlightTurn>,
         dispatch_keys: HashMap<String, DispatchKeyRecord>,
         side_effects: Vec<SideEffectRecord>,
-    ) {
+    ) -> HydrateReliabilityOutcome {
+        let mut outcome = HydrateReliabilityOutcome::default();
         if let Ok(mut state) = self.write_state() {
             state.turn_receipts = receipts
                 .into_iter()
@@ -427,11 +460,29 @@ impl ReliabilityLedger {
                 .map(|t| (t.turn_id.clone(), t))
                 .collect();
             state.dispatch_keys = dispatch_keys;
-            state.side_effects = side_effects
-                .into_iter()
-                .map(|s| (s.idempotency_key.clone(), s))
-                .collect();
+            let mut hydrated_effects = HashMap::with_capacity(side_effects.len());
+            for mut rec in side_effects {
+                if rec.status == SideEffectStatus::InFlight {
+                    if rec.safety == RetrySafety::NonIdempotentUnknownFreeze {
+                        rec.status = SideEffectStatus::UnknownFrozen;
+                        rec.freeze_reason = Some("hub_restart_orphan_inflight_unknown".to_string());
+                        outcome.frozen_orphans.push(rec.clone());
+                        outcome.side_effects_changed = true;
+                        hydrated_effects.insert(rec.idempotency_key.clone(), rec);
+                    } else {
+                        // Idempotent in-flight reservation interrupted by Hub restart can safely retry.
+                        outcome.side_effects_changed = true;
+                    }
+                } else {
+                    hydrated_effects.insert(rec.idempotency_key.clone(), rec);
+                }
+            }
+            state.side_effects = hydrated_effects;
+            if outcome.side_effects_changed {
+                outcome.side_effects_snapshot = state.side_effects.values().cloned().collect();
+            }
         }
+        outcome
     }
 
     /// Returns the maximum numeric turn sequence present across receipts, in-flight turns, and
@@ -479,13 +530,7 @@ impl ReliabilityLedger {
     }
 
     #[must_use]
-    pub fn snapshot_turns_and_receipts(
-        &self,
-    ) -> (
-        Vec<TurnReceipt>,
-        Vec<PersistedInFlightTurn>,
-        HashMap<String, DispatchKeyRecord>,
-    ) {
+    pub fn snapshot_turns_and_receipts(&self) -> ReliabilityTurnsSnapshot {
         self.inner
             .read()
             .map(|g| {
@@ -681,8 +726,71 @@ impl ReliabilityLedger {
         ))
     }
 
-    /// Promotes any `Reserved` dispatch key associated with `turn_id` to `Dispatched` when
-    /// reconciliation confirms the node actually received and is running `turn_id`.
+    /// Freezes a `Reserved` dispatch key into `UnknownFrozen` when reconciliation cannot prove
+    /// whether the frame was delivered or executed (absence in node running list is NOT proof of
+    /// non-execution). Keeps the turn record and key frozen until explicit human verification.
+    pub fn freeze_unknown_dispatch(
+        &self,
+        dispatch_key: &str,
+        turn_id: &str,
+        now_ts: i64,
+    ) -> Result<HashMap<String, DispatchKeyRecord>, ErrCode> {
+        let mut state = self.write_state()?;
+        if let Some(rec) = state.dispatch_keys.get_mut(dispatch_key.trim())
+            && rec.turn_id == turn_id
+            && rec.delivery_status == DispatchDeliveryStatus::Reserved
+        {
+            rec.delivery_status = DispatchDeliveryStatus::UnknownFrozen;
+            rec.updated_at = now_ts;
+        }
+        Ok(state.dispatch_keys.clone())
+    }
+
+    /// Operator resolution of an uncertain (`Reserved` or `UnknownFrozen`) dispatch key after
+    /// out-of-band human verification.
+    pub fn resolve_frozen_dispatch(
+        &self,
+        dispatch_key: &str,
+        resolution: SideEffectHumanResolution,
+        now_ts: i64,
+    ) -> Result<ResolvedDispatchSnapshot, ErrCode> {
+        let mut state = self.write_state()?;
+        let key = dispatch_key.trim();
+        let turn_id = {
+            let rec = state
+                .dispatch_keys
+                .get_mut(key)
+                .ok_or(ErrCode::InvalidPayload)?;
+            if !matches!(
+                rec.delivery_status,
+                DispatchDeliveryStatus::Reserved | DispatchDeliveryStatus::UnknownFrozen
+            ) {
+                return Err(ErrCode::InvalidPayload);
+            }
+            rec.delivery_status = match resolution {
+                SideEffectHumanResolution::ConfirmCommitted => DispatchDeliveryStatus::Completed,
+                SideEffectHumanResolution::ConfirmNotAppliedAllowRetry => {
+                    DispatchDeliveryStatus::DeliveryFailed
+                }
+            };
+            rec.updated_at = now_ts;
+            rec.turn_id.clone()
+        };
+        state.in_flight_turns.remove(&turn_id);
+        let updated = state
+            .dispatch_keys
+            .get(key)
+            .cloned()
+            .ok_or(ErrCode::InternalError)?;
+        Ok((
+            updated,
+            state.in_flight_turns.values().cloned().collect(),
+            state.dispatch_keys.clone(),
+        ))
+    }
+
+    /// Promotes any `Reserved` or `UnknownFrozen` dispatch key associated with `turn_id` to
+    /// `Dispatched` when reconciliation positively confirms the node is running `turn_id`.
     pub fn promote_reserved_dispatch_for_turn(
         &self,
         turn_id: &str,
@@ -691,7 +799,12 @@ impl ReliabilityLedger {
         let mut state = self.write_state()?;
         let mut changed = false;
         for rec in state.dispatch_keys.values_mut() {
-            if rec.turn_id == turn_id && rec.delivery_status == DispatchDeliveryStatus::Reserved {
+            if rec.turn_id == turn_id
+                && matches!(
+                    rec.delivery_status,
+                    DispatchDeliveryStatus::Reserved | DispatchDeliveryStatus::UnknownFrozen
+                )
+            {
                 rec.delivery_status = DispatchDeliveryStatus::Dispatched;
                 rec.updated_at = now_ts;
                 changed = true;
@@ -764,14 +877,7 @@ impl ReliabilityLedger {
     pub fn commit_turn_receipt(
         &self,
         receipt: TurnReceipt,
-    ) -> Result<
-        (
-            Vec<TurnReceipt>,
-            Vec<PersistedInFlightTurn>,
-            HashMap<String, DispatchKeyRecord>,
-        ),
-        ErrCode,
-    > {
+    ) -> Result<ReliabilityTurnsSnapshot, ErrCode> {
         let mut state = self.write_state()?;
         state.in_flight_turns.remove(&receipt.turn_id);
         for rec in state.dispatch_keys.values_mut() {
@@ -880,6 +986,12 @@ impl ReliabilityLedger {
             updated_at: now_ts,
         };
         state.side_effects.insert(key.to_string(), record.clone());
+        if let Some(ref tid) = req.turn_id
+            && let Some(inf) = state.in_flight_turns.get_mut(tid)
+            && inf.linked_side_effect_key.is_none()
+        {
+            inf.linked_side_effect_key = Some(key.to_string());
+        }
         let snapshot = state.side_effects.values().cloned().collect();
         Ok((
             SideEffectReserveOutcome::ProceedExecute { record },
@@ -1013,6 +1125,41 @@ impl ReliabilityLedger {
             .ok()
             .and_then(|g| g.side_effects.get(idempotency_key).map(|r| r.status))
             .is_some_and(|st| st == SideEffectStatus::UnknownFrozen)
+    }
+
+    /// Checks whether ANY side-effect record associated with `turn_id` is currently `UnknownFrozen`.
+    #[must_use]
+    pub fn has_frozen_side_effect_for_turn(&self, turn_id: &str) -> bool {
+        self.read_state().ok().is_some_and(|g| {
+            g.side_effects.values().any(|r| {
+                r.turn_id.as_deref() == Some(turn_id) && r.status == SideEffectStatus::UnknownFrozen
+            })
+        })
+    }
+
+    /// Freezes any orphaned `InFlight` non-idempotent side-effect records associated with `turn_id`
+    /// when reconciliation reports that the executor is no longer running `turn_id`.
+    pub fn freeze_orphan_inflight_side_effects_for_turn(
+        &self,
+        turn_id: &str,
+        reason: &str,
+        now_ts: i64,
+    ) -> Result<(Vec<SideEffectRecord>, Vec<SideEffectRecord>), ErrCode> {
+        let mut state = self.write_state()?;
+        let mut newly_frozen = Vec::new();
+        for rec in state.side_effects.values_mut() {
+            if rec.turn_id.as_deref() == Some(turn_id)
+                && rec.status == SideEffectStatus::InFlight
+                && rec.safety == RetrySafety::NonIdempotentUnknownFreeze
+            {
+                rec.status = SideEffectStatus::UnknownFrozen;
+                rec.freeze_reason = Some(reason.trim().to_string());
+                rec.updated_at = now_ts;
+                newly_frozen.push(rec.clone());
+            }
+        }
+        let snapshot = state.side_effects.values().cloned().collect();
+        Ok((newly_frozen, snapshot))
     }
 }
 
@@ -1160,6 +1307,78 @@ mod tests {
             retry_after_human,
             SideEffectReserveOutcome::ProceedExecute { .. }
         ));
+        Ok(())
+    }
+
+    #[test]
+    fn hydrate_freezes_orphan_non_idempotent_inflight_and_unknown_dispatch_resolution()
+    -> Result<(), ErrCode> {
+        let ledger = ReliabilityLedger::new();
+        let req = SideEffectReserveRequest {
+            idempotency_key: "orphan:publish-1".to_string(),
+            operation: "publish".to_string(),
+            node_id: "n_win".to_string(),
+            turn_id: Some("t_55".to_string()),
+            space_id: Some("sp_ops".to_string()),
+            payload: json!({ "item": 1 }),
+            safety: RetrySafety::NonIdempotentUnknownFreeze,
+        };
+        let (_, snapshot) = ledger.reserve_side_effect(&req, 100)?;
+        let restarted = ReliabilityLedger::new();
+        let hydrated = restarted.hydrate(Vec::new(), Vec::new(), HashMap::new(), snapshot);
+        assert_eq!(hydrated.frozen_orphans.len(), 1);
+        assert!(hydrated.side_effects_changed);
+        assert!(restarted.has_frozen_side_effect_for_turn("t_55"));
+
+        let (replay, _) = restarted.reserve_side_effect(&req, 86_500)?;
+        assert!(matches!(
+            replay,
+            SideEffectReserveOutcome::FrozenPendingHumanVerification { .. }
+        ));
+        let (resolved, _) = restarted.resolve_frozen_side_effect(
+            "orphan:publish-1",
+            "admin_0",
+            SideEffectHumanResolution::ConfirmCommitted,
+            None,
+            None,
+            86_501,
+        )?;
+        assert_eq!(resolved.status, SideEffectStatus::Committed);
+        assert_eq!(resolved.business_executions, 1);
+
+        // Reserved dispatch frozen as UnknownFrozen must stay blocked until human resolution.
+        let _ = restarted.record_in_flight_with_dispatch(
+            PersistedInFlightTurn {
+                turn_id: "t_56".to_string(),
+                event_id: "ev_56".to_string(),
+                space_id: "sp_ops".to_string(),
+                node_id: "n_win".to_string(),
+                from_id: "admin_0".to_string(),
+                content: "send msg".to_string(),
+                turn_token_budget: 0,
+                created_at: 200,
+                dispatch_idempotency_key: Some("disp-unknown-1".to_string()),
+                linked_side_effect_key: None,
+            },
+            Some("digest_56".to_string()),
+            DispatchDeliveryStatus::Reserved,
+            200,
+        )?;
+        let keys = restarted.freeze_unknown_dispatch("disp-unknown-1", "t_56", 210)?;
+        assert_eq!(
+            keys.get("disp-unknown-1").map(|r| r.delivery_status),
+            Some(DispatchDeliveryStatus::UnknownFrozen)
+        );
+        let (res_disp, rem_inf, _) = restarted.resolve_frozen_dispatch(
+            "disp-unknown-1",
+            SideEffectHumanResolution::ConfirmNotAppliedAllowRetry,
+            220,
+        )?;
+        assert_eq!(
+            res_disp.delivery_status,
+            DispatchDeliveryStatus::DeliveryFailed
+        );
+        assert!(rem_inf.is_empty());
         Ok(())
     }
 }

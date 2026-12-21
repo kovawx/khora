@@ -1173,3 +1173,235 @@ async fn p0_2_r3_send_failure_retry_payload_conflict_and_cross_node_dedup() {
     drop(retry_ws);
     server.abort();
 }
+
+#[tokio::test]
+async fn p0_2_r4_unknown_delivery_restart_frozen_turn_reconcile_and_orphan_side_effect() {
+    let tmp = TempDirGuard::new("khora_p02_r4_reconcile");
+    let db_path = tmp.path().join("hub_r4.db");
+
+    // 1. Op=202 sent over WS before mark_dispatch_delivered persists -> Hub restart -> empty
+    //    reconcile MUST freeze as unknown (NOT DeliveryFailed / NOT requeueable) so cross-node
+    //    retry cannot duplicate the simulated message!
+    let (host1, engine1, state1, server1) = spawn_live_hub(&db_path).await;
+    let (mut ws_win1, _) = connect_and_register(&host1, "n_win", "win_p02", Vec::new()).await;
+    let input = ClientInputPayload {
+        space_id: "sp_ops".to_string(),
+        target_node_id: Some("n_win".to_string()),
+        input_type: 0,
+        content: "r4 simulated non-idempotent message".to_string(),
+    };
+    let key = "r4-unknown-delivery-key";
+    let first = engine1
+        .reserve_client_input_dispatch("admin_0", input.clone(), key, state1.now_ts())
+        .expect("reserve");
+    state1
+        .send_dispatch(first.dispatch.as_ref().expect("dispatch"))
+        .expect("send op202");
+    let frame_msg = tokio::time::timeout(Duration::from_secs(2), ws_win1.next())
+        .await
+        .expect("recv timeout")
+        .expect("stream")
+        .expect("frame");
+    let frame_val: Value = match frame_msg {
+        Message::Text(t) => serde_json::from_str(&t).expect("json"),
+        other => panic!("unexpected frame: {other:?}"),
+    };
+    assert_eq!(frame_val["op"], json!(202));
+    assert_eq!(frame_val["p"]["turn_id"], json!(first.turn_id));
+    let mut simulated_messages = vec![first.turn_id.clone()];
+
+    // Crash Hub before mark_dispatch_delivered persists!
+    drop(ws_win1);
+    server1.abort();
+    let _ = server1.await;
+    drop(state1);
+    drop(engine1);
+    tokio::time::sleep(Duration::from_millis(80)).await;
+
+    let (host2, engine2, state2, server2) = spawn_live_hub(&db_path).await;
+    let (_ws_win2, _) = connect_and_register(&host2, "n_win", "win_p02", Vec::new()).await;
+    let (mut ws_mac2, _) = connect_and_register(&host2, "n_mac", "mac_p02", Vec::new()).await;
+    let base2 = format!("http://{host2}");
+    let client = reqwest::Client::new();
+    let mut retry_input = input.clone();
+    retry_input.target_node_id = Some("n_mac".to_string());
+
+    let pre_rec = client
+        .post(format!("{base2}/v1/input"))
+        .bearer_auth("adm_p02")
+        .header("Idempotency-Key", key)
+        .json(&retry_input)
+        .send()
+        .await
+        .expect("pre reconcile retry");
+    assert_eq!(pre_rec.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    let (st, report) = http_json(
+        &base2,
+        "POST",
+        "/v1/nodes/n_win/reconcile",
+        "win_p02",
+        Some(json!({ "in_flight_turn_ids": [], "completed_turns": [] })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(
+        report["reconciled_frozen_unknown"]
+            .as_array()
+            .is_some_and(|arr| arr
+                .iter()
+                .any(|v| v.as_str() == Some(first.turn_id.as_str()))),
+        "missing Reserved turn must classify as reconciled_frozen_unknown: {report:?}"
+    );
+    assert!(
+        report["reconciled_missing_requeueable"]
+            .as_array()
+            .is_some_and(|arr| arr.is_empty()),
+        "missing Reserved turn must NOT classify as requeueable: {report:?}"
+    );
+
+    let post_rec = client
+        .post(format!("{base2}/v1/input"))
+        .bearer_auth("adm_p02")
+        .header("Idempotency-Key", key)
+        .json(&retry_input)
+        .send()
+        .await
+        .expect("post reconcile retry");
+    assert_eq!(post_rec.status(), StatusCode::SERVICE_UNAVAILABLE);
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), ws_mac2.next())
+            .await
+            .is_err(),
+        "mac must NOT receive duplicate op=202 while outcome is unknown"
+    );
+    assert_eq!(simulated_messages.len(), 1);
+
+    // Operator explicitly verifies out-of-band that message WAS committed -> replay without duplicate!
+    let resolved_disp = engine2
+        .resolve_frozen_dispatch(
+            key,
+            "admin_0",
+            SideEffectHumanResolution::ConfirmCommitted,
+            state2.now_ts() + 5,
+        )
+        .expect("resolve frozen dispatch");
+    assert_eq!(
+        resolved_disp.delivery_status,
+        khora_core::DispatchDeliveryStatus::Completed
+    );
+    let post_resolve = client
+        .post(format!("{base2}/v1/input"))
+        .bearer_auth("adm_p02")
+        .header("Idempotency-Key", key)
+        .json(&retry_input)
+        .send()
+        .await
+        .expect("post resolve retry");
+    assert_eq!(post_resolve.status(), StatusCode::OK);
+    let post_resolve_body: Value = post_resolve.json().await.expect("json");
+    assert_eq!(post_resolve_body["turn_id"], json!(first.turn_id));
+    assert_eq!(post_resolve_body["status_code"], json!(0));
+    assert!(
+        tokio::time::timeout(Duration::from_millis(200), ws_mac2.next())
+            .await
+            .is_err(),
+        "confirmed committed dispatch must replay without sending op=202"
+    );
+
+    // 2. Turn with UnknownFrozen side effect linked by turn_id MUST report reconciled_frozen_unknown
+    //    (even when PersistedInFlightTurn originally had linked_side_effect_key=None).
+    let disp2 = state2
+        .submit_and_dispatch(
+            "admin_0",
+            ClientInputPayload {
+                space_id: "sp_ops".to_string(),
+                target_node_id: Some("n_mac".to_string()),
+                input_type: 0,
+                content: "r4 frozen turn reconcile".to_string(),
+            },
+        )
+        .expect("disp2");
+    let tid2 = disp2.payload.turn_id.clone();
+    let _ = tokio::time::timeout(Duration::from_secs(2), ws_mac2.next())
+        .await
+        .expect("recv disp2");
+    let se_req = SideEffectReserveRequest {
+        idempotency_key: "r4-publish-frozen".to_string(),
+        operation: "simulated_publish".to_string(),
+        node_id: "n_mac".to_string(),
+        turn_id: Some(tid2.clone()),
+        space_id: Some("sp_ops".to_string()),
+        payload: json!({ "item": 42 }),
+        safety: RetrySafety::NonIdempotentUnknownFreeze,
+    };
+    assert!(matches!(
+        engine2
+            .reserve_side_effect(&se_req, state2.now_ts())
+            .expect("reserve se"),
+        SideEffectReserveOutcome::ProceedExecute { .. }
+    ));
+    let frozen = engine2
+        .mark_side_effect_unknown(&se_req.idempotency_key, "lost receipt", state2.now_ts())
+        .expect("mark unknown")
+        .expect("frozen record");
+    assert_eq!(frozen.status, SideEffectStatus::UnknownFrozen);
+    let (rep2, _) = engine2
+        .reconcile_node_state("n_mac", NodeReconcileRequest::default(), state2.now_ts())
+        .expect("reconcile frozen");
+    assert!(rep2.reconciled_frozen_unknown.contains(&tid2));
+    assert!(!rep2.reconciled_missing_requeueable.contains(&tid2));
+    simulated_messages.push(tid2);
+    assert_eq!(simulated_messages.len(), 2);
+
+    drop(ws_mac2);
+    server2.abort();
+    let _ = server2.await;
+    drop(state2);
+    drop(engine2);
+
+    // 3. Orphaned InFlight non-idempotent side effect across Hub restart MUST hydrate as
+    //    UnknownFrozen (NOT spin in InFlightConflict) and accept human ConfirmCommitted!
+    let orphan_db = tmp.path().join("hub_orphan.db");
+    let mut orphan_req = SideEffectReserveRequest {
+        idempotency_key: "r4-orphan-effect".to_string(),
+        operation: "simulated_publish".to_string(),
+        node_id: "n_win".to_string(),
+        turn_id: Some("t_orphan".to_string()),
+        space_id: Some("sp_ops".to_string()),
+        payload: json!({ "item": 99 }),
+        safety: RetrySafety::NonIdempotentUnknownFreeze,
+    };
+    let eng_a = HubEngine::with_db_path(&orphan_db).expect("open a");
+    eng_a.hydrate_from_store().expect("hydrate a");
+    assert!(matches!(
+        eng_a
+            .reserve_side_effect(&orphan_req, 100)
+            .expect("reserve orphan"),
+        SideEffectReserveOutcome::ProceedExecute { .. }
+    ));
+    drop(eng_a);
+
+    let eng_b = HubEngine::with_db_path(&orphan_db).expect("open b");
+    eng_b.hydrate_from_store().expect("hydrate b");
+    orphan_req.node_id = "n_mac".to_string();
+    let replay = eng_b
+        .reserve_side_effect(&orphan_req, 100 + 86_400)
+        .expect("replay orphan");
+    assert!(matches!(
+        replay,
+        SideEffectReserveOutcome::FrozenPendingHumanVerification { .. }
+    ));
+    let resolved = eng_b
+        .resolve_frozen_side_effect(
+            &orphan_req.idempotency_key,
+            "admin_0",
+            SideEffectHumanResolution::ConfirmCommitted,
+            None,
+            None,
+            100 + 86_401,
+        )
+        .expect("human confirm committed");
+    assert_eq!(resolved.status, SideEffectStatus::Committed);
+    assert_eq!(resolved.business_executions, 1);
+}
