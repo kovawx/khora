@@ -113,7 +113,11 @@ jobs:
           cp "${REL}/khora-adapter${EXT}" "${REL}/khorad${EXT}" "${REL}/khora-cli${EXT}" "${REL}/khora-node${EXT}" LICENSE README.md "${STAGE}/"
           if [ "${EXT}" = ".exe" ]; then
             ARCHIVE="khora-${VER}-${TARGET}.zip"
-            (cd "${STAGE}" && 7z a -tzip "../release-out/${ARCHIVE}" .)
+            if command -v 7z >/dev/null 2>&1; then
+              (cd "${STAGE}" && 7z a -tzip "../release-out/${ARCHIVE}" .)
+            else
+              powershell.exe -NoProfile -Command "Compress-Archive -Path '${STAGE}/*' -DestinationPath 'release-out/${ARCHIVE}' -Force"
+            fi
           else
             ARCHIVE="khora-${VER}-${TARGET}.tar.gz"
             tar -czf "release-out/${ARCHIVE}" -C "${STAGE}" .
@@ -202,7 +206,6 @@ jobs:
           files: publish/*
 
       - name: Optional Auto-Upload Adapter Releases to Private Hub
-        if: ${{ secrets.KHORA_HUB_URL != '' && secrets.KHORA_ADMIN_TOKEN != '' }}
         shell: bash
         env:
           HUB_URL: ${{ secrets.KHORA_HUB_URL }}
@@ -212,6 +215,10 @@ jobs:
           REL_TAG: ${{ needs.resolve-meta.outputs.tag }}
         run: |
           set -euo pipefail
+          if [ -z "${HUB_URL}" ] || [ -z "${ADMIN_TOKEN}" ]; then
+            echo "Skipping Hub auto-upload (KHORA_HUB_URL or KHORA_ADMIN_TOKEN secret not set)."
+            exit 0
+          fi
           BASE="${HUB_URL%/}"
           for meta in downloaded-artifacts/meta-*.json; do
             TARGET="$(python3 -c "import json; print(json.load(open('${meta}'))['target_triple'])")"
