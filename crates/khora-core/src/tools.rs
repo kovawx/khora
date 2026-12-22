@@ -1,6 +1,6 @@
 //! JIT tool schema catalog (`op=205/206`) and hard approval gate (`op=207/208/209/404`).
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -75,8 +75,8 @@ pub struct PendingApproval {
 #[derive(Debug, Default)]
 struct ApprovalGateState {
     pending: HashMap<String, PendingApproval>,
-    /// `(node_id, space_id, tool_id)` entries permanently allowed within that space via `AllowSpace(2)`.
-    space_allowlist: HashSet<(String, String, String)>,
+    /// `(node_id, space_id, tool_id)` -> optional Unix expiry timestamp (`None` = non-expiring).
+    space_allowlist: HashMap<(String, String, String), Option<i64>>,
 }
 
 /// Thread-safe hard approval gate tracking pending approvals and space-scoped allowlists.
@@ -109,22 +109,75 @@ impl ApprovalGate {
         self.state.write().map_err(|_| ErrCode::InternalError)
     }
 
-    /// Returns true if `(node_id, space_id, tool_id)` was previously approved via `AllowSpace(2)`.
+    /// Returns true if `(node_id, space_id, tool_id)` was previously approved via `AllowSpace(2)`
+    /// and is not expired at the current wall-clock time.
     pub fn is_space_approved(
         &self,
         node_id: &str,
         space_id: Option<&str>,
         tool_id: &str,
     ) -> Result<bool, ErrCode> {
+        let now_ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX))
+            .unwrap_or(0);
+        self.is_space_approved_at(node_id, space_id, tool_id, now_ts)
+    }
+
+    /// Returns true if `(node_id, space_id, tool_id)` has an active (non-expired) space grant at `now_ts`.
+    pub fn is_space_approved_at(
+        &self,
+        node_id: &str,
+        space_id: Option<&str>,
+        tool_id: &str,
+        now_ts: i64,
+    ) -> Result<bool, ErrCode> {
         let Some(sp) = space_id else {
             return Ok(false);
         };
         let state = self.read_state()?;
-        Ok(state.space_allowlist.contains(&(
-            node_id.to_string(),
-            sp.to_string(),
-            tool_id.to_string(),
-        )))
+        let key = (node_id.to_string(), sp.to_string(), tool_id.to_string());
+        Ok(match state.space_allowlist.get(&key) {
+            Some(None) => true,
+            Some(Some(exp)) => now_ts < *exp,
+            None => false,
+        })
+    }
+
+    /// Returns true if a space grant existed for `(node_id, space_id, tool_id)` but has expired at `now_ts`.
+    pub fn is_space_grant_expired_at(
+        &self,
+        node_id: &str,
+        space_id: Option<&str>,
+        tool_id: &str,
+        now_ts: i64,
+    ) -> Result<bool, ErrCode> {
+        let Some(sp) = space_id else {
+            return Ok(false);
+        };
+        let state = self.read_state()?;
+        let key = (node_id.to_string(), sp.to_string(), tool_id.to_string());
+        Ok(matches!(state.space_allowlist.get(&key), Some(Some(exp)) if now_ts >= *exp))
+    }
+
+    /// Explicitly grants a space-scoped tool approval with an optional expiration timestamp.
+    pub fn grant_space_with_expiry(
+        &self,
+        node_id: &str,
+        space_id: &str,
+        tool_id: &str,
+        expires_at: Option<i64>,
+    ) -> Result<(), ErrCode> {
+        let mut state = self.write_state()?;
+        state.space_allowlist.insert(
+            (
+                node_id.to_string(),
+                space_id.to_string(),
+                tool_id.to_string(),
+            ),
+            expires_at,
+        );
+        Ok(())
     }
 
     /// Registers a new pending approval and returns the created record with unique `approval_id`.
@@ -189,11 +242,14 @@ impl ApprovalGate {
         if decision == ApprovalDecision::AllowSpace
             && let Some(ref space_id) = pending.space_id
         {
-            state.space_allowlist.insert((
-                pending.node_id.clone(),
-                space_id.clone(),
-                pending.tool_id.clone(),
-            ));
+            state.space_allowlist.insert(
+                (
+                    pending.node_id.clone(),
+                    space_id.clone(),
+                    pending.tool_id.clone(),
+                ),
+                None,
+            );
         }
         Ok(pending)
     }

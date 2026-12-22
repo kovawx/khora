@@ -23,21 +23,39 @@ use khora_proto::{
     NodeMetaPatchPayload, NodePricing, NodeRecordsResponse, OffboardReqPayload, OffboardResPayload,
     OpCode, PatchScheduledTaskBody, PersonaSyncReq, PersonaSyncRes, PhaseCode, ProposalStatus,
     ProvisionNodeRequest, ReasonCode, ReasoningEffort, RecalledCardSlice, RegisterPayload,
-    RelationImpression,
-    RelationUpsertBody, ScheduledTask, SecurityPolicy, SecurityTier, Space, SpaceType,
-    StateChangePayload, StreamEventKind, SubtaskRecord, SubtaskStatus, SyncMode, SyncResolution,
-    TokenRole, ToolExecReqPayload, ToolExecResPayload, ToolMountReqPayload, ToolMountResPayload,
-    TurnChunkPayload, TurnDispatchPayload, TurnDonePayload, TurnInputRef, TurnStreamPayload,
-    UsageStats, WelcomePayload, WorldStimulusBroadcastPayload, WorldStimulusRequest,
-    WorldStimulusResponse, compute_core_payload_hash, compute_stable_hash_hex,
-    default_goal_max_retries,
+    RelationImpression, RelationUpsertBody, ScheduledTask, SecurityPolicy, SecurityTier, Space,
+    SpaceType, StateChangePayload, StreamEventKind, SubtaskRecord, SubtaskStatus, SyncMode,
+    SyncResolution, TokenRole, ToolExecReqPayload, ToolExecResPayload, ToolMountReqPayload,
+    ToolMountResPayload, TurnChunkPayload, TurnDispatchPayload, TurnDonePayload, TurnInputRef,
+    TurnStreamPayload, UsageStats, WelcomePayload, WorldStimulusBroadcastPayload,
+    WorldStimulusRequest, WorldStimulusResponse, compute_core_payload_hash,
+    compute_stable_hash_hex, default_goal_max_retries,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 use crate::event_bus::EventBus;
+use crate::execution::{
+    ExecutionStallAlert, ExecutionTelemetry, ExecutionTracker, NodeExecutionView,
+    PendingTurnRecovery, PersistedNodeRecoveryAttempt, PersistedTurnRecoveryCounter,
+    RECOVERY_AUDIT_EXT_KEY, RELIABILITY_EXT_NS, StallPolicyConfig, TurnOutcomeRecord,
+    TurnRecoveryAuditRecord, TurnRecoveryConfirmation, TurnRecoveryResult,
+};
 use crate::flow_router::FlowRouter;
 use crate::node_registry::{NodeRecord, NodeRegistry, PendingTurn, SuspendedTurn};
+use crate::reliability::{
+    DISPATCH_KEYS_EXT_KEY, DispatchDeliveryStatus, DispatchKeyRecord, IN_FLIGHT_TURNS_EXT_KEY,
+    IdempotentDispatchOutcome, NodeReconcileReport, NodeReconcileRequest, PersistedInFlightTurn,
+    ReliabilityLedger, RetrySafety, SIDE_EFFECTS_EXT_NS, SIDE_EFFECTS_LEDGER_KEY,
+    SideEffectHumanResolution, SideEffectRecord, SideEffectReserveOutcome,
+    SideEffectReserveRequest, TURN_RECEIPTS_EXT_KEY, TURN_SEQ_EXT_KEY, TurnReceipt,
+    compute_client_input_digest, parse_persisted_dispatch_keys, parse_turn_seq_from_id,
+};
+use crate::security_boundary::{
+    AuditActorRoleCode, ModelBoundaryVerdict, SECURITY_AUDIT_EXT_KEY, SECURITY_AUDIT_EXT_NS,
+    SECURITY_BOUNDARY_EXT_NS, SecurityAuditEntry, SecurityBoundaryManager, SecurityBoundaryPolicy,
+    SecurityDecisionCode, SecurityExecResultCode,
+};
 use crate::space_manager::SpaceManager;
 use crate::supervisor::{
     DeterministicSupervisor, EngineSupervisor, HandoffObservation, SupervisorDecision,
@@ -185,6 +203,15 @@ fn validate_ext_ident(ident: &str) -> Result<(), ErrCode> {
 pub struct DispatchInstruction {
     pub target_node_id: String,
     pub payload: TurnDispatchPayload,
+}
+
+struct StagedPeerClientInput {
+    dispatch: DispatchInstruction,
+    in_flight: PersistedInFlightTurn,
+    client_input_event: EventLogRecord,
+    wake_event: Option<(EventLogRecord, StateChangePayload)>,
+    next_turn_seq: u64,
+    recalled_skill_ids: Vec<String>,
 }
 
 /// Outcome of handling `op=104` or `op=103` stop-loss, including any auto-handed-off turns.
@@ -486,6 +513,9 @@ pub struct HubEngine {
     tools: ToolCatalog,
     approvals: ApprovalGate,
     flows: FlowRouter,
+    execution: ExecutionTracker,
+    reliability: ReliabilityLedger,
+    security_boundary: SecurityBoundaryManager,
     memory: Arc<Mutex<SqliteMemoryStore>>,
     consolidator: Arc<dyn SleepConsolidator>,
     security_policies: Mutex<HashMap<String, SecurityPolicy>>,
@@ -509,11 +539,14 @@ pub struct HubEngine {
     alerted_stalled_turns: Mutex<HashSet<String>>,
     guest_policies: Mutex<HashMap<String, GuestSandboxPolicy>>,
     guest_hourly_turns: Mutex<HashMap<String, (i64, u32)>>,
+    idempotent_post_lock: Mutex<()>,
     supervisor: Arc<dyn EngineSupervisor>,
     autonomy_paused: AtomicBool,
     require_independent_verify: AtomicBool,
     sensory_llm_dispatch: AtomicBool,
     strict_sleep_guard: AtomicBool,
+    inject_ext_write_failure: AtomicBool,
+    inject_ext_write_failure_key: Mutex<Option<String>>,
     schedule_seq: AtomicU64,
     goal_seq: AtomicU64,
     subtask_seq: AtomicU64,
@@ -585,6 +618,9 @@ impl HubEngine {
             tools: ToolCatalog::new(),
             approvals: ApprovalGate::new(),
             flows: FlowRouter::new(),
+            execution: ExecutionTracker::new(),
+            reliability: ReliabilityLedger::new(),
+            security_boundary: SecurityBoundaryManager::new(),
             memory: Arc::new(Mutex::new(store)),
             consolidator: Arc::new(RuleConsolidator::default()),
             security_policies: Mutex::new(HashMap::new()),
@@ -608,6 +644,7 @@ impl HubEngine {
             alerted_stalled_turns: Mutex::new(HashSet::new()),
             guest_policies: Mutex::new(HashMap::new()),
             guest_hourly_turns: Mutex::new(HashMap::new()),
+            idempotent_post_lock: Mutex::new(()),
             supervisor: Arc::new(DeterministicSupervisor::new(
                 HANDOFF_LOOP_PAIR_THRESHOLD,
                 HANDOFF_LOOP_SPACE_THRESHOLD,
@@ -616,6 +653,8 @@ impl HubEngine {
             require_independent_verify: AtomicBool::new(false),
             sensory_llm_dispatch: AtomicBool::new(true),
             strict_sleep_guard: AtomicBool::new(false),
+            inject_ext_write_failure: AtomicBool::new(false),
+            inject_ext_write_failure_key: Mutex::new(None),
             schedule_seq: AtomicU64::new(1),
             goal_seq: AtomicU64::new(1),
             subtask_seq: AtomicU64::new(1),
@@ -1122,6 +1161,9 @@ impl HubEngine {
             }
         }
 
+        // Hydrate P0-1/P0-2/P0-3 durable reliability & security boundary ledgers from SQLite.
+        self.hydrate_reliability_and_security_ledgers();
+
         Ok(())
     }
 
@@ -1282,6 +1324,13 @@ impl HubEngine {
             return Ok(rec.meta);
         }
         let (woken_meta, wake_change) = self.nodes.wake_node(node_id, None, now_ts)?;
+        self.execution.on_node_wake(node_id, now_ts);
+        let _ = self.put_internal_ext_doc(
+            RELIABILITY_EXT_NS,
+            RECOVERY_AUDIT_EXT_KEY,
+            self.build_recovery_state_ext_doc(now_ts),
+            now_ts,
+        );
         let log_payload = serde_json::to_value(&wake_change).map_err(|_| ErrCode::InternalError)?;
         self.append_event_log(&EventLogRecord {
             event_id: self.next_event_id(),
@@ -2077,7 +2126,17 @@ impl HubEngine {
             let decision = match policy.approval_timeout_action {
                 ApprovalTimeoutAction::RejectAndContinue => ApprovalDecision::Reject,
                 ApprovalTimeoutAction::AutoAllowAllowlisted => {
-                    if is_in_security_allowlist(&pending.tool_id, &pending.args, &policy) {
+                    let denied = self
+                        .security_boundary
+                        .is_explicitly_denied(&pending.node_id, &pending.tool_id, &pending.args)
+                        .is_some();
+                    let expired = self
+                        .security_boundary
+                        .is_grant_expired(&pending.node_id, now_ts);
+                    if !denied
+                        && !expired
+                        && is_in_security_allowlist(&pending.tool_id, &pending.args, &policy)
+                    {
                         ApprovalDecision::AllowOnce
                     } else {
                         ApprovalDecision::Reject
@@ -2313,9 +2372,9 @@ impl HubEngine {
                 }
             }
             let dag_in_flight = all_active_goals_have_dag
-                && active_goal_subtasks.iter().any(|s| {
-                    matches!(s.status, SubtaskStatus::Running | SubtaskStatus::InReview)
-                });
+                && active_goal_subtasks
+                    .iter()
+                    .any(|s| matches!(s.status, SubtaskStatus::Running | SubtaskStatus::InReview));
 
             // Pick the least-recently-pulsed / least-recently-active Idle (2) member whose last
             // activity exceeds its adaptive backoff window and whose daily budget is not exhausted.
@@ -2354,9 +2413,7 @@ impl HubEngine {
                         }
                     }
                     let streak = empty_streaks.get(member_id).copied().unwrap_or(0).min(4);
-                    let base_idle = min_idle_i64
-                        .saturating_mul(1_i64 << streak)
-                        .min(1_800);
+                    let base_idle = min_idle_i64.saturating_mul(1_i64 << streak).min(1_800);
                     let effective_idle = (base_idle.saturating_mul(100) / i64::from(weight))
                         .clamp((min_idle_i64 / 2).max(1), 3_600);
                     if rec.schedulable
@@ -3019,17 +3076,19 @@ impl HubEngine {
                 // its owner (e.g., after a hub restart, node disconnect/block, or turn ending
                 // without calling khora_subtask_complete) for >= 90s, recover it back to Ready so
                 // the DAG never deadlocks indefinitely.
-                if st.status == SubtaskStatus::Running
-                    && now_ts.saturating_sub(st.updated_at) >= 90
+                if st.status == SubtaskStatus::Running && now_ts.saturating_sub(st.updated_at) >= 90
                 {
                     let owner_alive_on_turn = st.owner_node_id.as_deref().is_some_and(|owner_id| {
-                        self.nodes.get_node(owner_id).ok().flatten().is_some_and(|rec| {
-                            rec.meta.lifecycle_state == LifecycleState::Busy
-                                && st
-                                    .active_turn_id
-                                    .as_deref()
-                                    .is_some_and(|tid| rec.active_turns.iter().any(|t| t.turn_id == tid))
-                        })
+                        self.nodes
+                            .get_node(owner_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|rec| {
+                                rec.meta.lifecycle_state == LifecycleState::Busy
+                                    && st.active_turn_id.as_deref().is_some_and(|tid| {
+                                        rec.active_turns.iter().any(|t| t.turn_id == tid)
+                                    })
+                            })
                     });
                     if !owner_alive_on_turn {
                         let prev_owner = st.owner_node_id.clone();
@@ -3061,7 +3120,9 @@ impl HubEngine {
                             Some(ref nid) => format!(
                                 "recovered_orphaned_running_subtask: no active turn on {nid} for >=90s; re-dispatching"
                             ),
-                            None => "recovered_orphaned_running_subtask: re-dispatching".to_string(),
+                            None => {
+                                "recovered_orphaned_running_subtask: re-dispatching".to_string()
+                            }
                         });
                         st.updated_at = now_ts;
                         let mut store = self.lock_memory()?;
@@ -3079,10 +3140,9 @@ impl HubEngine {
                                     LifecycleState::Offline
                                         | LifecycleState::Blocked
                                         | LifecycleState::Offboarded
-                                ) && st
-                                    .active_turn_id
-                                    .as_deref()
-                                    .is_some_and(|tid| rec.active_turns.iter().any(|t| t.turn_id == tid))
+                                ) && st.active_turn_id.as_deref().is_some_and(|tid| {
+                                    rec.active_turns.iter().any(|t| t.turn_id == tid)
+                                })
                             })
                         });
                     if !verifier_alive_on_turn {
@@ -3156,15 +3216,17 @@ impl HubEngine {
                         .get_node(cur_owner)
                         .ok()
                         .flatten()
-                        .is_some_and(|rec| !Self::node_satisfies_required_caps(&rec, &st.required_caps))
+                        .is_some_and(|rec| {
+                            !Self::node_satisfies_required_caps(&rec, &st.required_caps)
+                        })
                 {
                     st.owner_node_id = None;
                 }
                 // Phase 2: Self-organizing capability + empirical reputation assignment when
                 // no owner was manually hardcoded (`owner_node_id == None`).
                 if st.owner_node_id.is_none()
-                    && let Some((chosen_owner, chosen_verifier)) =
-                        self.select_best_owner_and_verifier_with_caps(
+                    && let Some((chosen_owner, chosen_verifier)) = self
+                        .select_best_owner_and_verifier_with_caps(
                             &st.space_id,
                             &st.content,
                             None,
@@ -3220,9 +3282,9 @@ impl HubEngine {
                                     })
                                 })
                             } else {
-                                sp.member_ids.iter().any(|m| {
-                                    self.nodes.is_node_free_for_goal_turn(m, allow_wake)
-                                })
+                                sp.member_ids
+                                    .iter()
+                                    .any(|m| self.nodes.is_node_free_for_goal_turn(m, allow_wake))
                             }
                         });
                     if !any_free {
@@ -3295,7 +3357,9 @@ impl HubEngine {
             if goal.status != GoalStatus::Active {
                 continue;
             }
-            let Ok(subtasks) = self.lock_memory().and_then(|s| s.list_subtasks_for_goal(&goal.goal_id))
+            let Ok(subtasks) = self
+                .lock_memory()
+                .and_then(|s| s.list_subtasks_for_goal(&goal.goal_id))
             else {
                 continue;
             };
@@ -3609,8 +3673,7 @@ impl HubEngine {
         if st.status != SubtaskStatus::InReview {
             return Err(ErrCode::InvalidPayload);
         }
-        if st.verifier_node_id.as_deref() != Some(verifier_id)
-            && !Self::is_admin_actor(verifier_id)
+        if st.verifier_node_id.as_deref() != Some(verifier_id) && !Self::is_admin_actor(verifier_id)
         {
             return Err(ErrCode::PermissionDenied);
         }
@@ -4566,16 +4629,8 @@ impl HubEngine {
     /// Returns `(daily_cost_soft_usd, daily_cost_hard_usd)` where `0.0` means disabled.
     #[must_use]
     pub fn daily_cost_limits(&self) -> (f64, f64) {
-        let soft = self
-            .daily_cost_soft_usd
-            .lock()
-            .map(|g| *g)
-            .unwrap_or(0.0);
-        let hard = self
-            .daily_cost_hard_usd
-            .lock()
-            .map(|g| *g)
-            .unwrap_or(0.0);
+        let soft = self.daily_cost_soft_usd.lock().map(|g| *g).unwrap_or(0.0);
+        let hard = self.daily_cost_hard_usd.lock().map(|g| *g).unwrap_or(0.0);
         (soft, hard)
     }
 
@@ -4641,7 +4696,8 @@ impl HubEngine {
                 .filter(|c| c.utc_day == day)
                 .unwrap_or_default();
             let pricing = self.get_node_pricing(&n.node_id).unwrap_or_default();
-            total += estimate_usage_cost_usd(c.in_tokens, c.cached_in_tokens, c.out_tokens, &pricing);
+            total +=
+                estimate_usage_cost_usd(c.in_tokens, c.cached_in_tokens, c.out_tokens, &pricing);
         }
         let sys_entries: Vec<(String, DailyNodeConsumption)> = self
             .daily_consumption
@@ -5150,7 +5206,9 @@ impl HubEngine {
                 self.in_tokens.saturating_add(self.out_tokens)
             }
             fn cache_hit_pct(self) -> f64 {
-                let total_prompt = self.uncached_in_tokens.saturating_add(self.cached_in_tokens);
+                let total_prompt = self
+                    .uncached_in_tokens
+                    .saturating_add(self.cached_in_tokens);
                 if total_prompt > 0 {
                     (((self.cached_in_tokens as f64 / total_prompt as f64) * 1000.0).round() / 10.0)
                         .min(100.0)
@@ -5212,8 +5270,7 @@ impl HubEngine {
         }
 
         let mut bucket_totals: Vec<UsageAgg> = vec![UsageAgg::default(); bucket_count];
-        let mut bucket_nodes: Vec<BTreeMap<String, UsageAgg>> =
-            vec![BTreeMap::new(); bucket_count];
+        let mut bucket_nodes: Vec<BTreeMap<String, UsageAgg>> = vec![BTreeMap::new(); bucket_count];
         let mut window_totals = UsageAgg::default();
         let mut window_by_node: BTreeMap<String, UsageAgg> = BTreeMap::new();
 
@@ -5253,7 +5310,10 @@ impl HubEngine {
             .rev()
             .take(60)
             .map(|rec| {
-                let pricing = pricing_cache.get(&rec.actor_id).cloned().unwrap_or_default();
+                let pricing = pricing_cache
+                    .get(&rec.actor_id)
+                    .cloned()
+                    .unwrap_or_default();
                 let uncached_in =
                     compute_uncached_in_tokens(rec.usage.in_tokens, rec.usage.cached_in_tokens);
                 let cost_usd = estimate_usage_cost_usd(
@@ -8038,7 +8098,27 @@ impl HubEngine {
         hb: HeartbeatPayload,
         now_ts: i64,
     ) -> Result<StopLossOutcome, ErrCode> {
+        self.handle_node_heartbeat_with_telemetry(hb, None, now_ts)
+    }
+
+    /// Handles `op=103` heartbeat with optional P0-1 [`ExecutionTelemetry`].
+    pub fn handle_node_heartbeat_with_telemetry(
+        &self,
+        hb: HeartbeatPayload,
+        telemetry: Option<&ExecutionTelemetry>,
+        now_ts: i64,
+    ) -> Result<StopLossOutcome, ErrCode> {
+        let node_id = hb.node_id.clone();
         let outcome = self.nodes.record_heartbeat(hb, now_ts)?;
+        self.execution.on_heartbeat(&node_id, telemetry, now_ts);
+        if telemetry.is_some() {
+            let _ = self.put_internal_ext_doc(
+                RELIABILITY_EXT_NS,
+                RECOVERY_AUDIT_EXT_KEY,
+                self.build_recovery_state_ext_doc(now_ts),
+                now_ts,
+            );
+        }
         if let Some(change) = outcome.state_change {
             self.events.publish_node_state(change);
         }
@@ -8161,6 +8241,112 @@ impl HubEngine {
         Ok(event_id)
     }
 
+    /// Posts a space event with optional cross-node, restart-safe `idempotency_key` deduplication.
+    ///
+    /// Both MCP `khora_space_post` and world tool `khora.space_post` share this single path so
+    /// duplicate retries (same node, cross-node, concurrent, or post-restart) emit strictly ONE
+    /// space event and return the committed `event_id`. The `event_log` insert and the committed
+    /// side-effect ledger update execute inside ONE atomic SQLite transaction, and `op=403` is
+    /// broadcast only after the transaction commits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn post_space_event_idempotent(
+        &self,
+        actor_id: &str,
+        actor_role: TokenRole,
+        space_id: &str,
+        turn_id: Option<String>,
+        content: String,
+        idempotency_key: Option<&str>,
+        now_ts: i64,
+    ) -> Result<(String, bool, u32), ErrCode> {
+        // Validate authorization & cross-space boundary BEFORE touching side-effect ledger.
+        self.verify_space_membership(actor_id, actor_role, space_id)?;
+
+        let Some(idem_key) = idempotency_key.map(str::trim).filter(|s| !s.is_empty()) else {
+            let eid =
+                self.post_space_event(actor_id, actor_role, space_id, turn_id, content, now_ts)?;
+            return Ok((eid, false, 1));
+        };
+
+        let _guard = self
+            .idempotent_post_lock
+            .lock()
+            .map_err(|_| ErrCode::InternalError)?;
+
+        let reserve = self.reserve_side_effect(
+            &SideEffectReserveRequest {
+                idempotency_key: idem_key.to_string(),
+                operation: "space_post".to_string(),
+                node_id: actor_id.to_string(),
+                turn_id: turn_id.clone(),
+                space_id: Some(space_id.to_string()),
+                payload: json!({
+                    "space_id": space_id,
+                    "content": content,
+                }),
+                safety: RetrySafety::Idempotent,
+            },
+            now_ts,
+        )?;
+        match reserve {
+            SideEffectReserveOutcome::ReplayedCommitted { record } => Ok((
+                record.external_ref.unwrap_or_default(),
+                true,
+                record.business_executions,
+            )),
+            SideEffectReserveOutcome::FrozenPendingHumanVerification { .. } => {
+                Err(ErrCode::ApprovalPending)
+            }
+            SideEffectReserveOutcome::InFlightConflict { .. } => Err(ErrCode::NodeUnavailable),
+            SideEffectReserveOutcome::ProceedExecute { .. } => {
+                let event_id = self.next_event_id();
+                let stream_payload = TurnStreamPayload {
+                    turn_id: turn_id.unwrap_or_else(|| event_id.clone()),
+                    space_id: space_id.to_string(),
+                    node_id: actor_id.to_string(),
+                    event_kind: StreamEventKind::Done,
+                    phase_code: PhaseCode::OutputDelta,
+                    status_code: Some(0),
+                    delta: content,
+                    usage: None,
+                };
+                let log_payload =
+                    serde_json::to_value(&stream_payload).map_err(|_| ErrCode::InternalError)?;
+                let event_record = EventLogRecord {
+                    event_id: event_id.clone(),
+                    space_id: Some(space_id.to_string()),
+                    actor_id: actor_id.to_string(),
+                    op: OpCode::TurnStreamBroadcast,
+                    payload: log_payload,
+                    ts: now_ts,
+                };
+
+                let prev_effects = self.reliability.snapshot_side_effects();
+                let (committed, snapshot) = self.reliability.commit_side_effect(
+                    idem_key,
+                    Some(event_id.clone()),
+                    json!({ "event_id": event_id, "space_id": space_id }),
+                    now_ts,
+                )?;
+                if let Err(err) =
+                    self.append_event_and_persist_side_effects(&event_record, &snapshot, now_ts)
+                {
+                    self.reliability.restore_side_effects(prev_effects);
+                    // Atomic SQLite transaction rolled back BOTH `event_log` and `ext_documents`,
+                    // so zero business events were persisted; clear the aborted InFlight entry.
+                    let _ = self.mark_side_effect_unknown(
+                        idem_key,
+                        "space_post_atomic_commit_aborted",
+                        now_ts,
+                    );
+                    return Err(err);
+                }
+                self.events.publish_turn_stream(stream_payload);
+                Ok((event_id, false, committed.business_executions))
+            }
+        }
+    }
+
     fn verify_space_membership(
         &self,
         actor_id: &str,
@@ -8174,8 +8360,35 @@ impl HubEngine {
             }
             return Ok(());
         }
+        if actor_role == TokenRole::Node
+            && !self.security_boundary.is_space_allowed(actor_id, space_id)
+        {
+            self.record_security_audit(
+                actor_id,
+                AuditActorRoleCode::Node,
+                &format!("space:{space_id}"),
+                "space_access",
+                SecurityDecisionCode::CrossSpaceDeny,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::SpaceNotFoundOrNotMember),
+                json!({ "space_id": space_id }),
+                current_unix_ts(),
+            );
+            return Err(ErrCode::SpaceNotFoundOrNotMember);
+        }
         let allowed = self.spaces.is_member_or_public(space_id, actor_id)?;
         if !allowed {
+            self.record_security_audit(
+                actor_id,
+                role_audit_code(actor_role),
+                &format!("space:{space_id}"),
+                "space_access",
+                SecurityDecisionCode::CrossSpaceDeny,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::SpaceNotFoundOrNotMember),
+                json!({ "space_id": space_id }),
+                current_unix_ts(),
+            );
             return Err(ErrCode::SpaceNotFoundOrNotMember);
         }
         Ok(())
@@ -8387,7 +8600,7 @@ impl HubEngine {
             candidate_meta
         };
 
-        let turn_id = format!("t_{}", self.turn_seq.fetch_add(1, Ordering::Relaxed));
+        let turn_id = self.allocate_turn_id(now_ts)?;
         let event_id = self.next_event_id();
         let turn_token_budget = resolve_turn_budget(
             dispatch_ctx.remaining_token_budget,
@@ -8462,6 +8675,31 @@ impl HubEngine {
                 runtime_control: effective_runtime_control.clone(),
             },
         )?;
+        self.execution
+            .on_turn_dispatched(&target_meta.node_id, &turn_id, now_ts);
+        let (prev_receipts, prev_in_flight, prev_keys) =
+            self.reliability.snapshot_turns_and_receipts();
+        let (in_flight, dispatch_keys) =
+            self.reliability.record_in_flight(PersistedInFlightTurn {
+                turn_id: turn_id.clone(),
+                event_id: event_id.clone(),
+                space_id: dispatch_ctx.space.space_id.clone(),
+                node_id: target_meta.node_id.clone(),
+                from_id: input.from_id.clone(),
+                content: input.content.clone(),
+                turn_token_budget,
+                created_at: now_ts,
+                dispatch_idempotency_key: None,
+                linked_side_effect_key: None,
+            })?;
+        if let Err(err) = self.persist_in_flight_turns(&in_flight, &dispatch_keys, now_ts) {
+            self.reliability
+                .restore_turns_and_receipts(prev_receipts, prev_in_flight, prev_keys);
+            let _ = self
+                .nodes
+                .force_cancel_single_turn(&target_meta.node_id, &turn_id, now_ts);
+            return Err(err);
+        }
         let final_stage_hint = match (adaptive_hint, dispatch_ctx.space.stage_hint) {
             (Some(ah), Some(existing)) if !existing.trim().is_empty() => {
                 Some(format!("{ah} | {existing}"))
@@ -8492,6 +8730,174 @@ impl HubEngine {
         })
     }
 
+    /// Stages a targeted peer `ClientInput` dispatch in memory (reserving node occupancy without
+    /// writing any `event_log` or `ext_documents` rows yet) so callers like `khora_speak` can
+    /// commit the peer `op=201`, `in_flight_turns`, `turn_seq`, `op=403`, and side-effect ledger
+    /// inside a single atomic SQLite transaction.
+    fn stage_peer_client_input(
+        &self,
+        from_id: &str,
+        space_id: &str,
+        peer_id: &str,
+        input_type: u8,
+        content: &str,
+        now_ts: i64,
+    ) -> Result<StagedPeerClientInput, ErrCode> {
+        let space = self
+            .spaces
+            .get_space(space_id)?
+            .ok_or(ErrCode::SpaceNotFoundOrNotMember)?;
+        if space.space_type != SpaceType::GlobalPublic
+            && !space.member_ids.iter().any(|m| m == peer_id)
+        {
+            return Err(ErrCode::SpaceNotFoundOrNotMember);
+        }
+        let (candidate_meta, needs_wake) = self.nodes.check_dispatch_target(peer_id)?;
+        if needs_wake && self.is_strict_sleep_guard_enabled() {
+            return Err(ErrCode::NodeUnavailable);
+        }
+        let effective_state = if needs_wake {
+            LifecycleState::Idle
+        } else {
+            candidate_meta.lifecycle_state
+        };
+        let dispatch_ctx =
+            self.spaces
+                .validate_dispatch(space_id, &candidate_meta.node_id, effective_state)?;
+
+        let (target_meta, wake_event) = if needs_wake {
+            let (woken_meta, wake_change) = self.nodes.wake_node(
+                &candidate_meta.node_id,
+                Some(dispatch_ctx.space.space_id.clone()),
+                now_ts,
+            )?;
+            let log_payload =
+                serde_json::to_value(&wake_change).map_err(|_| ErrCode::InternalError)?;
+            let ev = EventLogRecord {
+                event_id: self.next_event_id(),
+                space_id: wake_change.space_id.clone(),
+                actor_id: wake_change.node_id.clone(),
+                op: OpCode::NodeStateChange,
+                payload: log_payload,
+                ts: now_ts,
+            };
+            (woken_meta, Some((ev, wake_change)))
+        } else {
+            (candidate_meta, None)
+        };
+
+        let seq = self.turn_seq.fetch_add(1, Ordering::SeqCst);
+        let next_turn_seq = seq.saturating_add(1);
+        let turn_id = format!("t_{seq}");
+        let event_id = self.next_event_id();
+        let turn_token_budget = resolve_turn_budget(
+            dispatch_ctx.remaining_token_budget,
+            target_meta.contract.token_budget_daily,
+        );
+
+        let log_req = ClientInputPayload {
+            space_id: space_id.to_string(),
+            target_node_id: Some(target_meta.node_id.clone()),
+            input_type,
+            content: content.to_string(),
+        };
+        let log_payload = serde_json::to_value(&log_req).map_err(|_| ErrCode::InternalError)?;
+        let client_input_event = EventLogRecord {
+            event_id: event_id.clone(),
+            space_id: Some(dispatch_ctx.space.space_id.clone()),
+            actor_id: from_id.to_string(),
+            op: OpCode::ClientInput,
+            payload: log_payload,
+            ts: now_ts,
+        };
+
+        let (recalled_cards, recalled_skill_ids) = self.recall_slices_with_skills_for_turn(
+            &target_meta.node_id,
+            &dispatch_ctx.space.space_id,
+            from_id,
+            &dispatch_ctx.space.member_ids,
+            content,
+            now_ts,
+        )?;
+        let relation_hints =
+            self.collect_relation_hints(&target_meta, &dispatch_ctx.space.member_ids)?;
+        let recent_history =
+            self.collect_recent_history(&dispatch_ctx.space.space_id, Some(&event_id))?;
+
+        let input = TurnInputRef {
+            from_id: from_id.to_string(),
+            content: content.to_string(),
+        };
+        let effective_security = self.get_node_security_policy(&target_meta.node_id)?;
+        let (effective_runtime_control, adaptive_hint) = adaptive_runtime_control_for_turn(
+            target_meta.runtime_control.as_ref(),
+            input_type,
+            from_id,
+            &input.content,
+            dispatch_ctx.space.stage_hint.as_deref(),
+        );
+        self.nodes.assign_turn(
+            &target_meta.node_id,
+            PendingTurn {
+                turn_id: turn_id.clone(),
+                event_id: event_id.clone(),
+                space_id: dispatch_ctx.space.space_id.clone(),
+                assigned_node_id: target_meta.node_id.clone(),
+                input: input.clone(),
+                turn_token_budget,
+                created_at: now_ts,
+                phase_traces: Vec::new(),
+                runtime_control: effective_runtime_control.clone(),
+            },
+        )?;
+        let in_flight = PersistedInFlightTurn {
+            turn_id: turn_id.clone(),
+            event_id: event_id.clone(),
+            space_id: dispatch_ctx.space.space_id.clone(),
+            node_id: target_meta.node_id.clone(),
+            from_id: input.from_id.clone(),
+            content: input.content.clone(),
+            turn_token_budget,
+            created_at: now_ts,
+            dispatch_idempotency_key: None,
+            linked_side_effect_key: None,
+        };
+        let final_stage_hint = match (adaptive_hint, dispatch_ctx.space.stage_hint) {
+            (Some(ah), Some(existing)) if !existing.trim().is_empty() => {
+                Some(format!("{ah} | {existing}"))
+            }
+            (Some(ah), _) => Some(ah.to_string()),
+            (None, existing) => existing,
+        };
+        let payload = TurnDispatchPayload {
+            turn_id,
+            event_id,
+            space_id: dispatch_ctx.space.space_id,
+            gov_policy: dispatch_ctx.space.gov_policy,
+            meta_version: target_meta.meta_version,
+            stage_hint: final_stage_hint,
+            ephemeral_hints: collect_triggered_hints(&target_meta),
+            relation_hints,
+            recalled_cards,
+            recent_history,
+            input,
+            turn_token_budget,
+            security_policy: Some(effective_security),
+            runtime_control: effective_runtime_control,
+        };
+        Ok(StagedPeerClientInput {
+            dispatch: DispatchInstruction {
+                target_node_id: target_meta.node_id,
+                payload,
+            },
+            in_flight,
+            client_input_event,
+            wake_event,
+            next_turn_seq,
+            recalled_skill_ids,
+        })
+    }
+
     /// Handles `op=203` chunk from a node, coalesces non-output phase traces on the active turn,
     /// and broadcasts `op=403` to subscribed clients.
     pub fn handle_turn_chunk(&self, node_id: &str, chunk: TurnChunkPayload) -> Result<(), ErrCode> {
@@ -8506,6 +8912,19 @@ impl HubEngine {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         let _ = self.nodes.touch_activity(node_id, now_ts);
+        self.execution.on_turn_chunk(
+            node_id,
+            &chunk.turn_id,
+            chunk.phase_code,
+            &chunk.delta,
+            now_ts,
+        );
+        let _ = self.put_internal_ext_doc(
+            RELIABILITY_EXT_NS,
+            RECOVERY_AUDIT_EXT_KEY,
+            self.build_recovery_state_ext_doc(now_ts),
+            now_ts,
+        );
         self.events.publish_turn_stream(TurnStreamPayload {
             turn_id: chunk.turn_id,
             space_id: turn.space_id,
@@ -8540,6 +8959,69 @@ impl HubEngine {
         mut done: TurnDonePayload,
         now_ts: i64,
     ) -> Result<Vec<DispatchInstruction>, ErrCode> {
+        // P0-2 Idempotent TurnDone replay: ONLY treat a historical TurnReceipt as a duplicate
+        // replay when `(node_id, turn_id)` is NOT currently an active turn in NodeRegistry.
+        // This guarantees a historical receipt can never swallow a live active turn's completion.
+        let is_currently_active = self.nodes.get_active_turn(node_id, &done.turn_id).is_ok();
+        if !is_currently_active {
+            let (prev_receipts, prev_in_flight, prev_keys) =
+                self.reliability.snapshot_turns_and_receipts();
+            if let Some((receipt, all_receipts)) = self
+                .reliability
+                .record_duplicate_turn_receipt(&done.turn_id)?
+            {
+                if let Err(err) = self.persist_turn_receipts(&all_receipts, now_ts) {
+                    self.reliability.restore_turns_and_receipts(
+                        prev_receipts,
+                        prev_in_flight,
+                        prev_keys,
+                    );
+                    return Err(err);
+                }
+                if receipt.node_id != node_id {
+                    self.record_security_audit(
+                        node_id,
+                        AuditActorRoleCode::Node,
+                        &format!("turn:{}", done.turn_id),
+                        "turn_done_replay",
+                        SecurityDecisionCode::IdempotentIgnore,
+                        SecurityExecResultCode::NoDuplicateEffect,
+                        None,
+                        json!({ "turn_id": done.turn_id, "original_node": receipt.node_id }),
+                        now_ts,
+                    );
+                }
+                return Ok(Vec::new());
+            }
+        }
+
+        // Hub-restart recovery path: if turn_id is absent from volatile active_turns but exists in
+        // persisted in_flight_turns for the same node_id, hydrate it back into NodeRegistry before
+        // completing cleanly.
+        if self.nodes.get_active_turn(node_id, &done.turn_id).is_err()
+            && let Some(persisted) = self.reliability.get_in_flight(&done.turn_id)
+            && persisted.node_id == node_id
+        {
+            let _ = self.nodes.restore_in_flight_turn(
+                node_id,
+                PendingTurn {
+                    turn_id: persisted.turn_id.clone(),
+                    event_id: persisted.event_id.clone(),
+                    space_id: persisted.space_id.clone(),
+                    assigned_node_id: persisted.node_id.clone(),
+                    input: TurnInputRef {
+                        from_id: persisted.from_id.clone(),
+                        content: persisted.content.clone(),
+                    },
+                    turn_token_budget: persisted.turn_token_budget,
+                    created_at: persisted.created_at,
+                    phase_traces: Vec::new(),
+                    runtime_control: None,
+                },
+                now_ts,
+            );
+        }
+
         let turn = self.nodes.complete_turn(
             node_id,
             &done.turn_id,
@@ -8547,6 +9029,44 @@ impl HubEngine {
             done.status_code,
             now_ts,
         )?;
+        let exec_snapshot = self.execution.snapshot_state();
+        self.execution.on_turn_completed(
+            node_id,
+            &done.turn_id,
+            &turn.space_id,
+            done.status_code,
+            now_ts,
+        );
+        let (prev_receipts, prev_in_flight, prev_keys) =
+            self.reliability.snapshot_turns_and_receipts();
+        let (all_receipts, remaining_in_flight, dispatch_keys) =
+            self.reliability.commit_turn_receipt(TurnReceipt {
+                turn_id: done.turn_id.clone(),
+                node_id: node_id.to_string(),
+                space_id: turn.space_id.clone(),
+                status_code: done.status_code,
+                output_hash: compute_stable_hash_hex(&done.output),
+                usage: done.usage.clone(),
+                committed_at: now_ts,
+                duplicate_replay_count: 0,
+            })?;
+        let receipts_doc = json!({ "receipts": all_receipts, "updated_at": now_ts });
+        let in_flight_doc = json!({ "turns": remaining_in_flight, "updated_at": now_ts });
+        let keys_doc = json!({ "keys": dispatch_keys, "updated_at": now_ts });
+        if let Err(err) = self.put_internal_ext_docs_batch(
+            &[
+                (RELIABILITY_EXT_NS, TURN_RECEIPTS_EXT_KEY, &receipts_doc),
+                (RELIABILITY_EXT_NS, IN_FLIGHT_TURNS_EXT_KEY, &in_flight_doc),
+                (RELIABILITY_EXT_NS, DISPATCH_KEYS_EXT_KEY, &keys_doc),
+            ],
+            now_ts,
+        ) {
+            self.execution.restore_state(exec_snapshot);
+            self.reliability
+                .restore_turns_and_receipts(prev_receipts, prev_in_flight, prev_keys);
+            let _ = self.nodes.restore_in_flight_turn(node_id, turn, now_ts);
+            return Err(err);
+        }
         if done.phases.is_empty() && !turn.phase_traces.is_empty() {
             done.phases = turn.phase_traces;
         }
@@ -8745,7 +9265,7 @@ impl HubEngine {
                 candidate_meta
             };
 
-            let follow_turn_id = format!("t_{}", self.turn_seq.fetch_add(1, Ordering::Relaxed));
+            let follow_turn_id = self.allocate_turn_id(now_ts)?;
             let turn_token_budget = resolve_turn_budget(
                 dispatch_ctx.remaining_token_budget,
                 target_meta.contract.token_budget_daily,
@@ -8930,25 +9450,102 @@ impl HubEngine {
             .ok()
             .map(|t| t.space_id);
 
+        // P0-3: Explicit deny ALWAYS wins before contract/allowlist/FullAccess checks.
+        if self
+            .security_boundary
+            .is_explicitly_denied(node_id, &req.tool_id, &req.args)
+            .is_some()
+        {
+            self.record_security_audit(
+                node_id,
+                AuditActorRoleCode::Node,
+                &format!("tool:{}", req.tool_id),
+                "tool_exec",
+                SecurityDecisionCode::Deny,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::PermissionDenied),
+                json!({ "turn_id": req.turn_id, "space_id": space_id, "args": req.args }),
+                now_ts,
+            );
+            return Err(ErrCode::PermissionDenied);
+        }
+
+        // P0-3: Cross-space boundary check when space is known.
+        if let Some(ref sp) = space_id
+            && !self.security_boundary.is_space_allowed(node_id, sp)
+        {
+            self.record_security_audit(
+                node_id,
+                AuditActorRoleCode::Node,
+                &format!("space:{sp}:tool:{}", req.tool_id),
+                "tool_exec",
+                SecurityDecisionCode::CrossSpaceDeny,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::PermissionDenied),
+                json!({ "turn_id": req.turn_id, "space_id": sp }),
+                now_ts,
+            );
+            return Err(ErrCode::PermissionDenied);
+        }
+
         let decision = if req.tool_id.starts_with("cli.") {
             ToolGateDecision::RequireApproval
         } else {
             evaluate_tool_gate(&record.meta.contract, &req.tool_id)
         };
         let security_policy = self.get_node_security_policy(node_id)?;
-        let auto_allowed = decision == ToolGateDecision::RequireApproval
+        let grant_expired = self.security_boundary.is_grant_expired(node_id, now_ts);
+        let auto_allowed = !grant_expired
+            && decision == ToolGateDecision::RequireApproval
             && is_auto_approved_by_policy(&req.tool_id, &req.args, &security_policy);
+        let space_approved = !grant_expired
+            && self.approvals.is_space_approved_at(
+                node_id,
+                space_id.as_deref(),
+                &req.tool_id,
+                now_ts,
+            )?;
+        let space_grant_expired = self.approvals.is_space_grant_expired_at(
+            node_id,
+            space_id.as_deref(),
+            &req.tool_id,
+            now_ts,
+        )?;
+        if grant_expired || space_grant_expired {
+            self.record_security_audit(
+                node_id,
+                AuditActorRoleCode::Node,
+                &format!("tool:{}", req.tool_id),
+                "tool_exec",
+                SecurityDecisionCode::ExpiredReject,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::PermissionDenied),
+                json!({
+                    "turn_id": req.turn_id,
+                    "space_id": space_id,
+                    "node_grant_expired": grant_expired,
+                    "space_grant_expired": space_grant_expired
+                }),
+                now_ts,
+            );
+        }
 
         match decision {
-            ToolGateDecision::Deny => Err(ErrCode::PermissionDenied),
-            ToolGateDecision::RequireApproval
-                if !auto_allowed
-                    && !self.approvals.is_space_approved(
-                        node_id,
-                        space_id.as_deref(),
-                        &req.tool_id,
-                    )? =>
-            {
+            ToolGateDecision::Deny => {
+                self.record_security_audit(
+                    node_id,
+                    AuditActorRoleCode::Node,
+                    &format!("tool:{}", req.tool_id),
+                    "tool_exec",
+                    SecurityDecisionCode::Deny,
+                    SecurityExecResultCode::BlockedNotExecuted,
+                    Some(ErrCode::PermissionDenied),
+                    json!({ "turn_id": req.turn_id, "space_id": space_id, "args": req.args }),
+                    now_ts,
+                );
+                Err(ErrCode::PermissionDenied)
+            }
+            ToolGateDecision::RequireApproval if !auto_allowed && !space_approved => {
                 let pending = self.approvals.register_pending(
                     node_id.to_string(),
                     space_id.clone(),
@@ -8957,6 +9554,22 @@ impl HubEngine {
                     req.args.clone(),
                     now_ts,
                 )?;
+                self.record_security_audit(
+                    node_id,
+                    AuditActorRoleCode::Node,
+                    &format!("tool:{}", req.tool_id),
+                    "tool_exec",
+                    SecurityDecisionCode::Deny,
+                    SecurityExecResultCode::PendingApproval,
+                    Some(ErrCode::ApprovalPending),
+                    json!({
+                        "approval_id": pending.approval_id,
+                        "turn_id": req.turn_id,
+                        "space_id": space_id,
+                        "args": req.args
+                    }),
+                    now_ts,
+                );
 
                 self.transition_node_state_current(
                     node_id,
@@ -9289,6 +9902,8 @@ impl HubEngine {
                     #[serde(default)]
                     space_id: Option<String>,
                     content: String,
+                    #[serde(default)]
+                    idempotency_key: Option<String>,
                 }
                 let parsed: PostArgs =
                     serde_json::from_value(args.clone()).map_err(|_| ErrCode::InvalidPayload)?;
@@ -9300,19 +9915,23 @@ impl HubEngine {
                     .or(active_space_id)
                     .ok_or(ErrCode::SpaceNotFoundOrNotMember)?;
 
-                let event_id = self.post_space_event(
-                    node_id,
-                    role,
-                    target_space_id,
-                    Some(turn_id.to_string()),
-                    parsed.content,
-                    now_ts,
-                )?;
+                let (event_id, idempotent_replay, business_executions) = self
+                    .post_space_event_idempotent(
+                        node_id,
+                        role,
+                        target_space_id,
+                        Some(turn_id.to_string()),
+                        parsed.content,
+                        parsed.idempotency_key.as_deref(),
+                        now_ts,
+                    )?;
                 Ok((
                     json!({
                         "executed_by_hub": true,
+                        "idempotent_replay": idempotent_replay,
                         "event_id": event_id,
                         "space_id": target_space_id,
+                        "business_executions": business_executions,
                     }),
                     Vec::new(),
                 ))
@@ -10284,6 +10903,8 @@ impl HubEngine {
                     mention_node_ids: Vec<String>,
                     #[serde(default)]
                     expect_reply: Option<bool>,
+                    #[serde(default)]
+                    idempotency_key: Option<String>,
                 }
                 let parsed: SpeakArgs =
                     serde_json::from_value(args.clone()).map_err(|_| ErrCode::InvalidPayload)?;
@@ -10308,15 +10929,6 @@ impl HubEngine {
                 {
                     return Err(ErrCode::SpaceNotFoundOrNotMember);
                 }
-
-                let event_id = self.post_space_event(
-                    node_id,
-                    role,
-                    target_space_id,
-                    Some(turn_id.to_string()),
-                    content.to_string(),
-                    now_ts,
-                )?;
 
                 let mut explicit_mentions: Vec<String> = Vec::new();
                 if let Some(m) = parsed
@@ -10391,14 +11003,11 @@ impl HubEngine {
                 let should_reply = parsed.expect_reply.unwrap_or(has_any_mention);
                 let is_auto_mention_only =
                     explicit_mentions.is_empty() && !auto_detected_mentions.is_empty();
-
                 let autonomy_paused = self.is_autonomy_paused();
-                let mut dispatches = Vec::new();
-                let mut dispatched_to: Option<String> = None;
-                let mut dispatched_peers: Vec<String> = Vec::new();
-                let mut reply_turn_id: Option<String> = None;
 
-                if should_reply && !autonomy_paused {
+                // Validate reply governance and explicit mention targets BEFORE reserving side
+                // effects or writing any space event.
+                let chosen_peers: Vec<String> = if should_reply && !autonomy_paused {
                     let direct_public_mention =
                         space.space_type == SpaceType::GlobalPublic && has_any_mention;
                     if space.gov_policy != GovPolicy::Autonomous
@@ -10407,7 +11016,7 @@ impl HubEngine {
                     {
                         return Err(ErrCode::PermissionDenied);
                     }
-                    let chosen_peers: Vec<String> = if !explicit_mentions.is_empty() {
+                    if !explicit_mentions.is_empty() {
                         let mut out = Vec::new();
                         for target in explicit_mentions {
                             if target == node_id {
@@ -10450,66 +11059,325 @@ impl HubEngine {
                             }
                         }
                         best_peer.into_iter().map(|(_, id)| id).collect()
-                    };
+                    }
+                } else {
+                    Vec::new()
+                };
 
-                    for peer_id in chosen_peers {
-                        match self.submit_client_input(
-                            node_id,
-                            ClientInputPayload {
-                                space_id: target_space_id.to_string(),
-                                target_node_id: Some(peer_id.clone()),
-                                input_type: 1,
-                                content: content.to_string(),
-                            },
-                            now_ts,
-                        ) {
-                            Ok(mut dispatch) => {
-                                if is_auto_mention_only {
-                                    let no_loop_hint = "peer_chat_reply: reply concisely in 1-2 sentences; do not call khora_speak with expect_reply=true unless further collaboration is needed";
-                                    dispatch.payload.stage_hint =
-                                        Some(match dispatch.payload.stage_hint.take() {
-                                            Some(existing) if !existing.trim().is_empty() => {
-                                                format!("{no_loop_hint} | {existing}")
-                                            }
-                                            _ => no_loop_hint.to_string(),
-                                        });
-                                }
-                                let _ = self.observe_peer_handoff(
-                                    target_space_id,
-                                    node_id,
-                                    &peer_id,
-                                    now_ts,
+                let idem_key = parsed
+                    .idempotency_key
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let _idem_guard = if idem_key.is_some() {
+                    Some(
+                        self.idempotent_post_lock
+                            .lock()
+                            .map_err(|_| ErrCode::InternalError)?,
+                    )
+                } else {
+                    None
+                };
+                if let Some(ref key) = idem_key {
+                    let reserve = self.reserve_side_effect(
+                        &SideEffectReserveRequest {
+                            idempotency_key: key.clone(),
+                            operation: "khora_speak".to_string(),
+                            node_id: node_id.to_string(),
+                            turn_id: Some(turn_id.to_string()),
+                            space_id: Some(target_space_id.to_string()),
+                            payload: json!({
+                                "space_id": target_space_id,
+                                "content": content,
+                                "mention_node_id": parsed.mention_node_id,
+                                "mention_node_ids": parsed.mention_node_ids,
+                                "expect_reply": parsed.expect_reply,
+                            }),
+                            safety: RetrySafety::Idempotent,
+                        },
+                        now_ts,
+                    )?;
+                    match reserve {
+                        SideEffectReserveOutcome::ReplayedCommitted { record } => {
+                            let mut val = record.result.unwrap_or_else(|| {
+                                json!({
+                                    "executed_by_hub": true,
+                                    "event_id": record.external_ref,
+                                    "space_id": target_space_id,
+                                })
+                            });
+                            if let Some(obj) = val.as_object_mut() {
+                                obj.insert("idempotent_replay".to_string(), json!(true));
+                                obj.insert(
+                                    "business_executions".to_string(),
+                                    json!(record.business_executions),
                                 );
-                                if dispatched_to.is_none() {
-                                    dispatched_to = Some(peer_id.clone());
-                                    reply_turn_id = Some(dispatch.payload.turn_id.clone());
-                                }
-                                dispatched_peers.push(peer_id);
-                                dispatches.push(dispatch);
                             }
-                            Err(err) => {
-                                // Only fail hard if an explicit single mention failed; auto-detected
-                                // secondary peers that are busy/offline are skipped gracefully.
-                                if !is_auto_mention_only && dispatched_peers.is_empty() {
-                                    return Err(err);
+                            return Ok((val, Vec::new()));
+                        }
+                        SideEffectReserveOutcome::FrozenPendingHumanVerification { .. } => {
+                            return Err(ErrCode::ApprovalPending);
+                        }
+                        SideEffectReserveOutcome::InFlightConflict { .. } => {
+                            return Err(ErrCode::NodeUnavailable);
+                        }
+                        SideEffectReserveOutcome::ProceedExecute { .. } => {}
+                    }
+                }
+
+                let event_id = self.next_event_id();
+                let stream_payload = TurnStreamPayload {
+                    turn_id: turn_id.to_string(),
+                    space_id: target_space_id.to_string(),
+                    node_id: node_id.to_string(),
+                    event_kind: StreamEventKind::Done,
+                    phase_code: PhaseCode::OutputDelta,
+                    status_code: Some(0),
+                    delta: content.to_string(),
+                    usage: None,
+                };
+                let log_payload =
+                    serde_json::to_value(&stream_payload).map_err(|_| ErrCode::InternalError)?;
+                let event_record = EventLogRecord {
+                    event_id: event_id.clone(),
+                    space_id: Some(target_space_id.to_string()),
+                    actor_id: node_id.to_string(),
+                    op: OpCode::TurnStreamBroadcast,
+                    payload: log_payload,
+                    ts: now_ts,
+                };
+
+                let mut staged_peers: Vec<StagedPeerClientInput> = Vec::new();
+                let mut dispatched_to: Option<String> = None;
+                let mut dispatched_peers: Vec<String> = Vec::new();
+                let mut reply_turn_id: Option<String> = None;
+
+                for peer_id in chosen_peers {
+                    match self.stage_peer_client_input(
+                        node_id,
+                        target_space_id,
+                        &peer_id,
+                        1,
+                        content,
+                        now_ts,
+                    ) {
+                        Ok(mut staged) => {
+                            if is_auto_mention_only {
+                                let no_loop_hint = "peer_chat_reply: reply concisely in 1-2 sentences; do not call khora_speak with expect_reply=true unless further collaboration is needed";
+                                staged.dispatch.payload.stage_hint =
+                                    Some(match staged.dispatch.payload.stage_hint.take() {
+                                        Some(existing) if !existing.trim().is_empty() => {
+                                            format!("{no_loop_hint} | {existing}")
+                                        }
+                                        _ => no_loop_hint.to_string(),
+                                    });
+                            }
+                            if dispatched_to.is_none() {
+                                dispatched_to = Some(peer_id.clone());
+                                reply_turn_id = Some(staged.dispatch.payload.turn_id.clone());
+                            }
+                            dispatched_peers.push(peer_id);
+                            staged_peers.push(staged);
+                        }
+                        Err(err) => {
+                            // Only fail hard if an explicit single mention failed; auto-detected
+                            // secondary peers that are busy/offline are skipped gracefully.
+                            if !is_auto_mention_only && dispatched_peers.is_empty() {
+                                for st in &staged_peers {
+                                    let _ = self.nodes.force_cancel_single_turn(
+                                        &st.dispatch.target_node_id,
+                                        &st.dispatch.payload.turn_id,
+                                        now_ts,
+                                    );
                                 }
+                                if let Some(ref key) = idem_key {
+                                    let _ = self.mark_side_effect_unknown(
+                                        key,
+                                        "khora_speak_peer_dispatch_failed",
+                                        now_ts,
+                                    );
+                                }
+                                return Err(err);
                             }
                         }
                     }
                 }
 
-                Ok((
-                    json!({
-                        "executed_by_hub": true,
-                        "event_id": event_id,
-                        "space_id": target_space_id,
-                        "dispatched_to": dispatched_to,
-                        "dispatched_peers": dispatched_peers,
-                        "reply_turn_id": reply_turn_id,
-                        "autonomy_paused": autonomy_paused,
-                    }),
-                    dispatches,
-                ))
+                let result_val = json!({
+                    "executed_by_hub": true,
+                    "idempotent_replay": false,
+                    "event_id": event_id,
+                    "space_id": target_space_id,
+                    "dispatched_to": dispatched_to,
+                    "dispatched_peers": dispatched_peers,
+                    "reply_turn_id": reply_turn_id,
+                    "autonomy_paused": autonomy_paused,
+                });
+
+                let mut events_to_commit: Vec<EventLogRecord> =
+                    Vec::with_capacity(staged_peers.len() * 2 + 1);
+                for st in &staged_peers {
+                    if let Some((ref wake_ev, _)) = st.wake_event {
+                        events_to_commit.push(wake_ev.clone());
+                    }
+                    events_to_commit.push(st.client_input_event.clone());
+                }
+                events_to_commit.push(event_record);
+
+                let (prev_receipts, prev_in_flight, prev_keys) =
+                    self.reliability.snapshot_turns_and_receipts();
+                let prev_effects = self.reliability.snapshot_side_effects();
+
+                let mut peer_turns_state: Option<(
+                    Vec<PersistedInFlightTurn>,
+                    HashMap<String, DispatchKeyRecord>,
+                    u64,
+                )> = None;
+                for st in &staged_peers {
+                    match self.reliability.record_in_flight(st.in_flight.clone()) {
+                        Ok((inf, keys)) => {
+                            let next_seq = peer_turns_state
+                                .as_ref()
+                                .map_or(st.next_turn_seq, |(_, _, cur)| {
+                                    (*cur).max(st.next_turn_seq)
+                                });
+                            peer_turns_state = Some((inf, keys, next_seq));
+                        }
+                        Err(err) => {
+                            self.reliability.restore_turns_and_receipts(
+                                prev_receipts,
+                                prev_in_flight,
+                                prev_keys,
+                            );
+                            for s in &staged_peers {
+                                let _ = self.nodes.force_cancel_single_turn(
+                                    &s.dispatch.target_node_id,
+                                    &s.dispatch.payload.turn_id,
+                                    now_ts,
+                                );
+                            }
+                            if let Some(ref key) = idem_key {
+                                let _ = self.mark_side_effect_unknown(
+                                    key,
+                                    "khora_speak_peer_record_failed",
+                                    now_ts,
+                                );
+                            }
+                            return Err(err);
+                        }
+                    }
+                }
+
+                let effects_snapshot_opt = if let Some(ref key) = idem_key {
+                    match self.reliability.commit_side_effect(
+                        key,
+                        Some(event_id.clone()),
+                        result_val.clone(),
+                        now_ts,
+                    ) {
+                        Ok((_, snapshot)) => Some(snapshot),
+                        Err(err) => {
+                            self.reliability.restore_side_effects(prev_effects);
+                            self.reliability.restore_turns_and_receipts(
+                                prev_receipts,
+                                prev_in_flight,
+                                prev_keys,
+                            );
+                            for s in &staged_peers {
+                                let _ = self.nodes.force_cancel_single_turn(
+                                    &s.dispatch.target_node_id,
+                                    &s.dispatch.payload.turn_id,
+                                    now_ts,
+                                );
+                            }
+                            return Err(err);
+                        }
+                    }
+                } else {
+                    None
+                };
+
+                let turn_seq_doc = peer_turns_state.as_ref().map(
+                    |(_, _, next_seq)| json!({ "next_turn_seq": next_seq, "updated_at": now_ts }),
+                );
+                let turns_doc = peer_turns_state
+                    .as_ref()
+                    .map(|(inf, _, _)| json!({ "turns": inf, "updated_at": now_ts }));
+                let keys_doc = peer_turns_state
+                    .as_ref()
+                    .map(|(_, keys, _)| json!({ "keys": keys, "updated_at": now_ts }));
+                let ledger_doc = effects_snapshot_opt
+                    .as_ref()
+                    .map(|records| json!({ "records": records, "updated_at": now_ts }));
+
+                let mut docs_to_commit: Vec<(&str, &str, &Value)> = Vec::new();
+                if let Some(ref doc) = turn_seq_doc {
+                    docs_to_commit.push((RELIABILITY_EXT_NS, TURN_SEQ_EXT_KEY, doc));
+                }
+                if let Some(ref doc) = turns_doc {
+                    docs_to_commit.push((RELIABILITY_EXT_NS, IN_FLIGHT_TURNS_EXT_KEY, doc));
+                }
+                if let Some(ref doc) = keys_doc {
+                    docs_to_commit.push((RELIABILITY_EXT_NS, DISPATCH_KEYS_EXT_KEY, doc));
+                }
+                if let Some(ref doc) = ledger_doc {
+                    docs_to_commit.push((SIDE_EFFECTS_EXT_NS, SIDE_EFFECTS_LEDGER_KEY, doc));
+                }
+
+                if let Err(err) = self.append_events_and_put_internal_ext_docs(
+                    &events_to_commit,
+                    &docs_to_commit,
+                    now_ts,
+                ) {
+                    self.reliability.restore_side_effects(prev_effects);
+                    self.reliability.restore_turns_and_receipts(
+                        prev_receipts,
+                        prev_in_flight,
+                        prev_keys,
+                    );
+                    for st in &staged_peers {
+                        let _ = self.nodes.force_cancel_single_turn(
+                            &st.dispatch.target_node_id,
+                            &st.dispatch.payload.turn_id,
+                            now_ts,
+                        );
+                    }
+                    if let Some(ref key) = idem_key {
+                        let _ = self.mark_side_effect_unknown(
+                            key,
+                            "khora_speak_atomic_commit_aborted",
+                            now_ts,
+                        );
+                    }
+                    return Err(err);
+                }
+
+                let mut dispatches = Vec::with_capacity(staged_peers.len());
+                for st in staged_peers {
+                    if !st.recalled_skill_ids.is_empty()
+                        && let Ok(mut guard) = self.recalled_skills_by_turn.lock()
+                    {
+                        guard.insert(st.dispatch.payload.turn_id.clone(), st.recalled_skill_ids);
+                    }
+                    self.execution.on_turn_dispatched(
+                        &st.dispatch.target_node_id,
+                        &st.dispatch.payload.turn_id,
+                        now_ts,
+                    );
+                    let _ = self.observe_peer_handoff(
+                        target_space_id,
+                        node_id,
+                        &st.dispatch.target_node_id,
+                        now_ts,
+                    );
+                    if let Some((_, wake_change)) = st.wake_event {
+                        self.events.publish_node_state(wake_change);
+                    }
+                    dispatches.push(st.dispatch);
+                }
+                self.events.publish_turn_stream(stream_payload);
+                Ok((result_val, dispatches))
             }
             WORLD_TOOL_UPDATE_RELATION => {
                 #[derive(Deserialize)]
@@ -12256,12 +13124,10 @@ impl HubEngine {
             return Err(ErrCode::NodeNotFound);
         }
 
-        let effective_turn_id = turn_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("ext_{}", self.turn_seq.fetch_add(1, Ordering::Relaxed)));
+        let effective_turn_id = match turn_id.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            Some(s) => s.to_string(),
+            None => self.allocate_ext_turn_id(now_ts)?,
+        };
         let resolved_space = space_id
             .as_deref()
             .map(str::trim)
@@ -12275,14 +13141,92 @@ impl HubEngine {
             })
             .or_else(|| Some("sp_global".to_string()));
 
+        // P0-3: Explicit deny ALWAYS wins on external approval requests too (never queues for
+        // model auto-approval or executes).
+        if self
+            .security_boundary
+            .is_explicitly_denied(node_id, trimmed_tool, &args)
+            .is_some()
+        {
+            self.record_security_audit(
+                node_id,
+                AuditActorRoleCode::Node,
+                &format!("tool:{trimmed_tool}"),
+                "approval_request",
+                SecurityDecisionCode::Deny,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::PermissionDenied),
+                json!({ "turn_id": effective_turn_id, "space_id": resolved_space, "args": args }),
+                now_ts,
+            );
+            return Err(ErrCode::PermissionDenied);
+        }
+
+        if let Some(ref sp) = resolved_space
+            && !self.security_boundary.is_space_allowed(node_id, sp)
+        {
+            self.record_security_audit(
+                node_id,
+                AuditActorRoleCode::Node,
+                &format!("space:{sp}:tool:{trimmed_tool}"),
+                "approval_request",
+                SecurityDecisionCode::CrossSpaceDeny,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::PermissionDenied),
+                json!({ "turn_id": effective_turn_id, "space_id": sp }),
+                now_ts,
+            );
+            return Err(ErrCode::PermissionDenied);
+        }
+
         let security_policy = self.get_node_security_policy(node_id)?;
-        let auto_allowed = is_auto_approved_by_policy(trimmed_tool, &args, &security_policy)
-            || self.approvals.is_space_approved(
+        let grant_expired = self.security_boundary.is_grant_expired(node_id, now_ts);
+        let space_approved = !grant_expired
+            && self.approvals.is_space_approved_at(
                 node_id,
                 resolved_space.as_deref(),
                 trimmed_tool,
+                now_ts,
             )?;
+        let space_grant_expired = self.approvals.is_space_grant_expired_at(
+            node_id,
+            resolved_space.as_deref(),
+            trimmed_tool,
+            now_ts,
+        )?;
+        if grant_expired || space_grant_expired {
+            self.record_security_audit(
+                node_id,
+                AuditActorRoleCode::Node,
+                &format!("tool:{trimmed_tool}"),
+                "approval_request",
+                SecurityDecisionCode::ExpiredReject,
+                SecurityExecResultCode::PendingApproval,
+                Some(ErrCode::PermissionDenied),
+                json!({
+                    "turn_id": effective_turn_id,
+                    "space_id": resolved_space,
+                    "node_grant_expired": grant_expired,
+                    "space_grant_expired": space_grant_expired
+                }),
+                now_ts,
+            );
+        }
+        let auto_allowed = !grant_expired
+            && (is_auto_approved_by_policy(trimmed_tool, &args, &security_policy)
+                || space_approved);
         if auto_allowed {
+            self.record_security_audit(
+                node_id,
+                AuditActorRoleCode::Node,
+                &format!("tool:{trimmed_tool}"),
+                "approval_request",
+                SecurityDecisionCode::Allow,
+                SecurityExecResultCode::Executed,
+                None,
+                json!({ "turn_id": effective_turn_id, "space_id": resolved_space, "args": args }),
+                now_ts,
+            );
             let res = ToolExecResPayload {
                 turn_id: effective_turn_id,
                 tool_id: trimmed_tool.to_string(),
@@ -12411,6 +13355,52 @@ impl HubEngine {
             payload: log_payload,
             ts: now_ts,
         })?;
+        let audit_decision = if actor_id == "approval_timeout" || actor_id == "system_timeout" {
+            if req.decision == ApprovalDecision::Reject {
+                SecurityDecisionCode::TimeoutReject
+            } else {
+                SecurityDecisionCode::Allow
+            }
+        } else if req.decision == ApprovalDecision::Reject {
+            SecurityDecisionCode::Deny
+        } else {
+            SecurityDecisionCode::Allow
+        };
+        let audit_exec = if req.decision == ApprovalDecision::Reject {
+            SecurityExecResultCode::BlockedNotExecuted
+        } else {
+            SecurityExecResultCode::Executed
+        };
+        let actor_role_code = if actor_id == "approval_timeout" || actor_id == "system_timeout" {
+            AuditActorRoleCode::System
+        } else if actor_id == "jev_decision" {
+            AuditActorRoleCode::ModelAdvisor
+        } else {
+            AuditActorRoleCode::Admin
+        };
+        self.record_security_audit(
+            actor_id,
+            actor_role_code,
+            &format!("node:{}:tool:{}", pending.node_id, pending.tool_id),
+            "approval_decision",
+            audit_decision,
+            audit_exec,
+            if req.decision == ApprovalDecision::Reject {
+                Some(ErrCode::PermissionDenied)
+            } else {
+                None
+            },
+            json!({
+                "approval_id": req.approval_id,
+                "node_id": pending.node_id,
+                "space_id": pending.space_id,
+                "turn_id": pending.turn_id,
+                "tool_id": pending.tool_id,
+                "decision": req.decision as u8,
+                "args": pending.args,
+            }),
+            now_ts,
+        );
 
         Ok(ApprovalResolutionOutcome {
             approval_id: pending.approval_id,
@@ -12644,11 +13634,38 @@ impl HubEngine {
             }
             return Ok(());
         }
+        if actor_role == TokenRole::Node
+            && !self.security_boundary.is_space_allowed(actor_id, space_id)
+        {
+            self.record_security_audit(
+                actor_id,
+                AuditActorRoleCode::Node,
+                &format!("memory_space:{space_id}"),
+                "memory_access",
+                SecurityDecisionCode::CrossSpaceDeny,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::MemScopeForbidden),
+                json!({ "space_id": space_id }),
+                current_unix_ts(),
+            );
+            return Err(ErrCode::MemScopeForbidden);
+        }
         let allowed = self
             .spaces
             .is_member_or_public(space_id, actor_id)
             .map_err(|_| ErrCode::MemScopeForbidden)?;
         if !allowed {
+            self.record_security_audit(
+                actor_id,
+                role_audit_code(actor_role),
+                &format!("memory_space:{space_id}"),
+                "memory_access",
+                SecurityDecisionCode::CrossSpaceDeny,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::MemScopeForbidden),
+                json!({ "space_id": space_id }),
+                current_unix_ts(),
+            );
             return Err(ErrCode::MemScopeForbidden);
         }
         Ok(())
@@ -13401,6 +14418,1786 @@ fn adaptive_runtime_control_for_turn(
     }
 
     (base.cloned(), None)
+}
+
+fn role_audit_code(role: TokenRole) -> AuditActorRoleCode {
+    match role {
+        TokenRole::Admin => AuditActorRoleCode::Admin,
+        TokenRole::Node => AuditActorRoleCode::Node,
+        TokenRole::Client => AuditActorRoleCode::Client,
+    }
+}
+
+impl HubEngine {
+    // =========================================================================
+    // P0-1 / P0-2 / P0-3: Execution Diagnostics, Reconciliation, Side Effects &
+    // Security Boundary / Sanitized Audit Ledger
+    // =========================================================================
+
+    fn allocate_turn_id(&self, now_ts: i64) -> Result<String, ErrCode> {
+        let seq = self.turn_seq.fetch_add(1, Ordering::SeqCst);
+        self.persist_turn_seq(seq.saturating_add(1), now_ts)?;
+        Ok(format!("t_{seq}"))
+    }
+
+    fn allocate_ext_turn_id(&self, now_ts: i64) -> Result<String, ErrCode> {
+        let seq = self.turn_seq.fetch_add(1, Ordering::SeqCst);
+        self.persist_turn_seq(seq.saturating_add(1), now_ts)?;
+        Ok(format!("ext_{seq}"))
+    }
+
+    fn persist_turn_seq(&self, next_turn_seq: u64, now_ts: i64) -> Result<(), ErrCode> {
+        self.put_internal_ext_doc(
+            RELIABILITY_EXT_NS,
+            TURN_SEQ_EXT_KEY,
+            json!({ "next_turn_seq": next_turn_seq, "updated_at": now_ts }),
+            now_ts,
+        )
+    }
+
+    fn hydrate_reliability_and_security_ledgers(&self) {
+        let mut max_turn_seq = 0_u64;
+
+        if let Ok(doc) = self.get_ext_doc(RELIABILITY_EXT_NS, TURN_SEQ_EXT_KEY)
+            && let Some(next_seq) = doc.data.get("next_turn_seq").and_then(Value::as_u64)
+        {
+            max_turn_seq = max_turn_seq.max(next_seq.saturating_sub(1));
+        }
+
+        if let Ok(doc) = self.get_ext_doc(RELIABILITY_EXT_NS, RECOVERY_AUDIT_EXT_KEY) {
+            let entries = doc
+                .data
+                .get("entries")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<TurnRecoveryAuditRecord>>(v).ok())
+                .unwrap_or_default();
+            let pending_recoveries = doc
+                .data
+                .get("pending_recoveries")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<PendingTurnRecovery>>(v).ok())
+                .unwrap_or_default();
+            let outcomes = doc
+                .data
+                .get("outcomes")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<TurnOutcomeRecord>>(v).ok())
+                .unwrap_or_default();
+            let turn_counters = doc
+                .data
+                .get("turn_recovery_counters")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<PersistedTurnRecoveryCounter>>(v).ok())
+                .unwrap_or_default();
+            let node_attempts = doc
+                .data
+                .get("node_recovery_attempts")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<PersistedNodeRecoveryAttempt>>(v).ok())
+                .unwrap_or_default();
+            let turn_telemetry = doc
+                .data
+                .get("turn_telemetry")
+                .cloned()
+                .and_then(|v| {
+                    serde_json::from_value::<Vec<crate::execution::PersistedTurnTelemetrySnapshot>>(
+                        v,
+                    )
+                    .ok()
+                })
+                .unwrap_or_default();
+            let node_wakes = doc
+                .data
+                .get("node_wake_ts")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<HashMap<String, i64>>(v).ok())
+                .unwrap_or_default();
+            for entry in &entries {
+                if let Some(n) = parse_turn_seq_from_id(&entry.turn_id) {
+                    max_turn_seq = max_turn_seq.max(n);
+                }
+            }
+            for pending in &pending_recoveries {
+                if let Some(n) = parse_turn_seq_from_id(&pending.turn_id) {
+                    max_turn_seq = max_turn_seq.max(n);
+                }
+            }
+            for out in &outcomes {
+                if let Some(n) = parse_turn_seq_from_id(&out.turn_id) {
+                    max_turn_seq = max_turn_seq.max(n);
+                }
+            }
+            for counter in &turn_counters {
+                if let Some(n) = parse_turn_seq_from_id(&counter.turn_id) {
+                    max_turn_seq = max_turn_seq.max(n);
+                }
+            }
+            self.execution
+                .hydrate_persisted_state(entries, pending_recoveries, outcomes);
+            self.execution
+                .hydrate_persisted_recovery_limits(turn_counters, node_attempts);
+            self.execution
+                .hydrate_persisted_turn_telemetry(turn_telemetry);
+            self.execution.hydrate_persisted_node_wakes(node_wakes);
+        }
+
+        let receipts = self
+            .get_ext_doc(RELIABILITY_EXT_NS, TURN_RECEIPTS_EXT_KEY)
+            .ok()
+            .and_then(|d| {
+                d.data
+                    .get("receipts")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<Vec<TurnReceipt>>(v).ok())
+            })
+            .unwrap_or_default();
+        let in_flight = self
+            .get_ext_doc(RELIABILITY_EXT_NS, IN_FLIGHT_TURNS_EXT_KEY)
+            .ok()
+            .and_then(|d| {
+                d.data
+                    .get("turns")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<Vec<PersistedInFlightTurn>>(v).ok())
+            })
+            .unwrap_or_default();
+        let dispatch_keys = self
+            .get_ext_doc(RELIABILITY_EXT_NS, DISPATCH_KEYS_EXT_KEY)
+            .ok()
+            .and_then(|d| d.data.get("keys").map(parse_persisted_dispatch_keys))
+            .unwrap_or_default();
+        let side_effects = self
+            .get_ext_doc(SIDE_EFFECTS_EXT_NS, SIDE_EFFECTS_LEDGER_KEY)
+            .ok()
+            .and_then(|d| {
+                d.data
+                    .get("records")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<Vec<SideEffectRecord>>(v).ok())
+            })
+            .unwrap_or_default();
+        let hydrate_out =
+            self.reliability
+                .hydrate(receipts, in_flight, dispatch_keys, side_effects);
+        if hydrate_out.side_effects_changed {
+            let hydrate_ts = hydrate_out
+                .side_effects_snapshot
+                .iter()
+                .map(|r| r.updated_at)
+                .max()
+                .unwrap_or(0);
+            let _ = self.persist_side_effects(&hydrate_out.side_effects_snapshot, hydrate_ts);
+            for rec in &hydrate_out.frozen_orphans {
+                let _ = self.append_event_log(&EventLogRecord {
+                    event_id: self.next_event_id(),
+                    space_id: rec.space_id.clone(),
+                    actor_id: WORLD_RULE_ACTOR_ID.to_string(),
+                    op: OpCode::WorldStimulus,
+                    payload: json!({
+                        "trajectory_kind": "side_effect_unknown_freeze",
+                        "idempotency_key": rec.idempotency_key,
+                        "operation": rec.operation,
+                        "first_node_id": rec.first_node_id,
+                        "last_attempt_node_id": rec.last_attempt_node_id,
+                        "turn_id": rec.turn_id,
+                        "reason": rec.freeze_reason,
+                    }),
+                    ts: hydrate_ts,
+                });
+            }
+        }
+
+        max_turn_seq = max_turn_seq.max(self.reliability.max_recorded_turn_seq());
+
+        if let Ok(subtasks) = self.lock_memory().and_then(|s| s.list_all_subtasks()) {
+            for st in subtasks {
+                if let Some(ref tid) = st.active_turn_id
+                    && let Some(n) = parse_turn_seq_from_id(tid)
+                {
+                    max_turn_seq = max_turn_seq.max(n);
+                }
+            }
+        }
+        let seeded_next = max_turn_seq.saturating_add(1).max(1);
+        self.turn_seq.fetch_max(seeded_next, Ordering::SeqCst);
+
+        let mut policies = HashMap::new();
+        if let Ok(docs) = self.list_ext_docs(SECURITY_BOUNDARY_EXT_NS) {
+            for doc in docs {
+                if let Ok(pol) = serde_json::from_value::<SecurityBoundaryPolicy>(doc.data) {
+                    policies.insert(doc.key, pol);
+                }
+            }
+        }
+        let sec_audit = self
+            .get_ext_doc(SECURITY_AUDIT_EXT_NS, SECURITY_AUDIT_EXT_KEY)
+            .ok()
+            .and_then(|d| {
+                d.data
+                    .get("entries")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<Vec<SecurityAuditEntry>>(v).ok())
+            })
+            .unwrap_or_default();
+        self.security_boundary.hydrate(policies, sec_audit);
+    }
+
+    /// Fault-injection hook for isolated persistence tests: forces `put_internal_ext_doc`
+    /// to fail with `ErrCode::InternalError` so callers verify storage errors propagate and roll back.
+    pub fn set_ext_write_fault_injection(&self, fail_writes: bool) {
+        self.inject_ext_write_failure
+            .store(fail_writes, Ordering::SeqCst);
+    }
+
+    /// Targeted fault-injection hook for isolated persistence tests: fails writes targeting a
+    /// specific external document `key` (e.g., `in_flight_turns` or `recovery_audit`) to exercise
+    /// multi-stage transactional rollback.
+    pub fn set_ext_write_fault_key(&self, key: Option<&str>) {
+        if let Ok(mut guard) = self.inject_ext_write_failure_key.lock() {
+            *guard = key.map(str::to_string);
+        }
+    }
+
+    fn is_ext_write_faulted(&self, key: &str) -> bool {
+        if self.inject_ext_write_failure.load(Ordering::SeqCst) {
+            return true;
+        }
+        self.inject_ext_write_failure_key
+            .lock()
+            .ok()
+            .is_some_and(|g| g.as_deref() == Some(key))
+    }
+
+    fn put_internal_ext_doc(
+        &self,
+        namespace: &str,
+        key: &str,
+        data: Value,
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
+        if self.is_ext_write_faulted(key) {
+            return Err(ErrCode::InternalError);
+        }
+        let store = self.lock_memory()?;
+        store.put_ext_doc(namespace, key, &data, now_ts)?;
+        Ok(())
+    }
+
+    fn put_internal_ext_docs_batch(
+        &self,
+        docs: &[(&str, &str, &Value)],
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
+        for &(_, key, _) in docs {
+            if self.is_ext_write_faulted(key) {
+                return Err(ErrCode::InternalError);
+            }
+        }
+        let mut store = self.lock_memory()?;
+        store.put_ext_docs_batch(docs, now_ts)?;
+        Ok(())
+    }
+
+    fn build_recovery_state_ext_doc(&self, now_ts: i64) -> Value {
+        let (entries, pending_recoveries, outcomes) = self.execution.export_persisted_state();
+        let (turn_counters, node_attempts) = self.execution.export_persisted_recovery_limits();
+        let turn_telemetry = self.execution.export_persisted_turn_telemetry();
+        let node_wakes = self.execution.export_persisted_node_wakes();
+        json!({
+            "entries": entries,
+            "pending_recoveries": pending_recoveries,
+            "outcomes": outcomes,
+            "turn_recovery_counters": turn_counters,
+            "node_recovery_attempts": node_attempts,
+            "turn_telemetry": turn_telemetry,
+            "node_wake_ts": node_wakes,
+            "updated_at": now_ts,
+        })
+    }
+
+    fn persist_turn_receipts(&self, receipts: &[TurnReceipt], now_ts: i64) -> Result<(), ErrCode> {
+        self.put_internal_ext_doc(
+            RELIABILITY_EXT_NS,
+            TURN_RECEIPTS_EXT_KEY,
+            json!({ "receipts": receipts, "updated_at": now_ts }),
+            now_ts,
+        )
+    }
+
+    fn persist_in_flight_turns(
+        &self,
+        turns: &[PersistedInFlightTurn],
+        dispatch_keys: &HashMap<String, DispatchKeyRecord>,
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
+        let turns_doc = json!({ "turns": turns, "updated_at": now_ts });
+        let keys_doc = json!({ "keys": dispatch_keys, "updated_at": now_ts });
+        self.put_internal_ext_docs_batch(
+            &[
+                (RELIABILITY_EXT_NS, IN_FLIGHT_TURNS_EXT_KEY, &turns_doc),
+                (RELIABILITY_EXT_NS, DISPATCH_KEYS_EXT_KEY, &keys_doc),
+            ],
+            now_ts,
+        )
+    }
+
+    fn persist_side_effects(
+        &self,
+        records: &[SideEffectRecord],
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
+        self.put_internal_ext_doc(
+            SIDE_EFFECTS_EXT_NS,
+            SIDE_EFFECTS_LEDGER_KEY,
+            json!({ "records": records, "updated_at": now_ts }),
+            now_ts,
+        )
+    }
+
+    fn append_event_and_persist_side_effects(
+        &self,
+        event: &EventLogRecord,
+        records: &[SideEffectRecord],
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
+        let ledger_doc = json!({ "records": records, "updated_at": now_ts });
+        self.append_events_and_put_internal_ext_docs(
+            std::slice::from_ref(event),
+            &[(SIDE_EFFECTS_EXT_NS, SIDE_EFFECTS_LEDGER_KEY, &ledger_doc)],
+            now_ts,
+        )
+    }
+
+    fn append_events_and_put_internal_ext_docs(
+        &self,
+        events: &[EventLogRecord],
+        docs: &[(&str, &str, &Value)],
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
+        for (_, key, _) in docs {
+            if self.is_ext_write_faulted(key) {
+                return Err(ErrCode::InternalError);
+            }
+        }
+        let mut store = self.lock_memory()?;
+        store.append_events_and_put_ext_docs(events, docs, now_ts)?;
+        Ok(())
+    }
+
+    /// Returns the execution diagnostics tracker.
+    #[must_use]
+    pub fn execution_tracker(&self) -> &ExecutionTracker {
+        &self.execution
+    }
+
+    /// Returns the reliability & reconciliation ledger.
+    #[must_use]
+    pub fn reliability_ledger(&self) -> &ReliabilityLedger {
+        &self.reliability
+    }
+
+    /// Returns the security boundary & audit manager.
+    #[must_use]
+    pub fn security_boundary_manager(&self) -> &SecurityBoundaryManager {
+        &self.security_boundary
+    }
+
+    /// Records the targeted-recovery capabilities declared by `node_id` on its live `op=101`
+    /// connection (`protocol_caps` bitmask and/or `recovery_protocol_version`).
+    pub fn set_node_connection_recovery_caps(
+        &self,
+        node_id: &str,
+        protocol_caps: Option<u64>,
+        recovery_protocol_version: Option<u8>,
+    ) {
+        self.execution.set_node_connection_recovery_caps(
+            node_id,
+            protocol_caps,
+            recovery_protocol_version,
+        );
+    }
+
+    /// Records the targeted-recovery protocol version advertised by `node_id` on `op=101`.
+    pub fn set_node_recovery_protocol_version(&self, node_id: &str, version: u8) {
+        self.execution
+            .set_node_recovery_protocol_version(node_id, version);
+    }
+
+    /// Returns `true` if `node_id` advertises targeted single-turn recovery support.
+    #[must_use]
+    pub fn node_supports_targeted_recovery(&self, node_id: &str) -> bool {
+        self.nodes
+            .get_node(node_id)
+            .ok()
+            .flatten()
+            .is_some_and(|rec| self.execution.node_supports_targeted_recovery(&rec))
+    }
+
+    /// Updates P0-1 stall classification & auto-recovery thresholds.
+    pub fn set_stall_policy(&self, policy: StallPolicyConfig) -> Result<(), ErrCode> {
+        self.execution.set_policy(policy)
+    }
+
+    /// Returns active P0-1 stall policy configuration.
+    #[must_use]
+    pub fn stall_policy(&self) -> StallPolicyConfig {
+        self.execution.policy()
+    }
+
+    /// Ingests structured [`ExecutionTelemetry`] reported by `node_id`.
+    pub fn ingest_execution_telemetry(
+        &self,
+        node_id: &str,
+        telemetry: &ExecutionTelemetry,
+        now_ts: i64,
+    ) -> Result<NodeExecutionView, ErrCode> {
+        let rec = self.nodes.get_node(node_id)?.ok_or(ErrCode::NodeNotFound)?;
+        if rec.meta.lifecycle_state == LifecycleState::Offboarded {
+            return Err(ErrCode::NodeNotFound);
+        }
+        let advanced = self.execution.ingest_telemetry(node_id, telemetry, now_ts);
+        if advanced {
+            let _ = self.nodes.touch_activity(node_id, now_ts);
+        }
+        let _ = self.put_internal_ext_doc(
+            RELIABILITY_EXT_NS,
+            RECOVERY_AUDIT_EXT_KEY,
+            self.build_recovery_state_ext_doc(now_ts),
+            now_ts,
+        );
+        self.describe_node_execution(node_id, now_ts)
+    }
+
+    /// Returns fine-grained operator execution diagnostics for a single node.
+    pub fn describe_node_execution(
+        &self,
+        node_id: &str,
+        now_ts: i64,
+    ) -> Result<NodeExecutionView, ErrCode> {
+        let rec = self.nodes.get_node(node_id)?.ok_or(ErrCode::NodeNotFound)?;
+        let pending_list = self.approvals.list_pending()?;
+        let mut pending_turns = HashSet::new();
+        let mut node_has_ap = false;
+        for ap in pending_list {
+            if ap.node_id == node_id {
+                node_has_ap = true;
+                pending_turns.insert(ap.turn_id);
+            }
+        }
+        self.execution
+            .describe_node(&rec, &pending_turns, node_has_ap, now_ts)
+    }
+
+    /// Returns fine-grained operator execution diagnostics for all registered nodes.
+    pub fn describe_world_execution(&self, now_ts: i64) -> Result<Vec<NodeExecutionView>, ErrCode> {
+        let records = self.nodes.list_node_records()?;
+        let pending_list = self.approvals.list_pending()?;
+        let mut pending_nodes = HashSet::new();
+        let mut pending_turns = HashSet::new();
+        for ap in pending_list {
+            pending_nodes.insert(ap.node_id);
+            pending_turns.insert(ap.turn_id);
+        }
+        let mut out = Vec::with_capacity(records.len());
+        for rec in &records {
+            let has_ap = pending_nodes.contains(&rec.meta.node_id);
+            out.push(
+                self.execution
+                    .describe_node(rec, &pending_turns, has_ap, now_ts)?,
+            );
+        }
+        Ok(out)
+    }
+
+    /// P0-1 evidence-aware stall sweep: emits at most ONE [`ExecutionStallAlert`] per stalled turn
+    /// within the declared window, with ZERO false alerts on silent long builds, approval waits,
+    /// sleep/wake grace, or active commands.
+    pub fn sweep_execution_stalls(&self, now_ts: i64) -> Result<Vec<ExecutionStallAlert>, ErrCode> {
+        let records = self.nodes.list_node_records()?;
+        let pending_list = self.approvals.list_pending()?;
+        let mut pending_nodes = HashSet::new();
+        let mut pending_turns = HashSet::new();
+        for ap in pending_list {
+            pending_nodes.insert(ap.node_id);
+            pending_turns.insert(ap.turn_id);
+        }
+        let alerts = self.execution.evaluate_stall_alerts(
+            &records,
+            &pending_nodes,
+            &pending_turns,
+            now_ts,
+        )?;
+        if !alerts.is_empty() {
+            let _ = self.put_internal_ext_doc(
+                RELIABILITY_EXT_NS,
+                RECOVERY_AUDIT_EXT_KEY,
+                self.build_recovery_state_ext_doc(now_ts),
+                now_ts,
+            );
+        }
+        for alert in &alerts {
+            let _ = self.append_event_log(&EventLogRecord {
+                event_id: self.next_event_id(),
+                space_id: Some(alert.space_id.clone()),
+                actor_id: WORLD_RULE_ACTOR_ID.to_string(),
+                op: OpCode::WorldStimulus,
+                payload: json!({
+                    "trajectory_kind": "execution_stall_alert",
+                    "node_id": alert.node_id,
+                    "turn_id": alert.turn_id,
+                    "activity": alert.activity,
+                    "silent_sec": alert.silent_sec,
+                    "command_exit_code": alert.command_exit_code,
+                    "sufficient_evidence_for_recovery": alert.sufficient_evidence_for_recovery,
+                    "escalated_to_human": alert.escalated_to_human,
+                    "decision_basis": alert.decision_basis,
+                }),
+                ts: now_ts,
+            });
+        }
+        Ok(alerts)
+    }
+
+    /// Phase 1 of P0-1 two-phase targeted single-turn recovery.
+    ///
+    /// Evaluates evidence, fresh progress, attempt limits, live connection state, and node
+    /// targeted-recovery capability. NEVER releases occupancy or marks `recovered = true` before
+    /// explicit node confirmation (`confirm_stalled_turn_recovery`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn request_stalled_turn_recovery(
+        &self,
+        actor_id: &str,
+        node_id: &str,
+        turn_id: &str,
+        expected_progress_seq: Option<u64>,
+        note: Option<&str>,
+        reset_subtask: bool,
+        node_connected: bool,
+        now_ts: i64,
+    ) -> Result<(Option<PendingTurnRecovery>, TurnRecoveryResult), ErrCode> {
+        let rec = self.nodes.get_node(node_id)?.ok_or(ErrCode::NodeNotFound)?;
+        let turn = rec
+            .active_turns
+            .iter()
+            .find(|t| t.turn_id == turn_id)
+            .cloned()
+            .ok_or(ErrCode::InvalidPayload)?;
+        let pending_list = self.approvals.list_pending()?;
+        let has_ap = pending_list
+            .iter()
+            .any(|ap| ap.node_id == node_id || ap.turn_id == turn_id);
+        let supports_recovery = self.execution.node_supports_targeted_recovery(&rec);
+
+        let exec_snapshot = self.execution.snapshot_state();
+        let (pending_req, result, _audit_snapshot) = self.execution.begin_recovery_request(
+            actor_id,
+            &rec,
+            &turn,
+            has_ap,
+            expected_progress_seq,
+            node_connected,
+            supports_recovery,
+            reset_subtask,
+            note,
+            now_ts,
+        )?;
+
+        if let Err(err) = self.put_internal_ext_doc(
+            RELIABILITY_EXT_NS,
+            RECOVERY_AUDIT_EXT_KEY,
+            self.build_recovery_state_ext_doc(now_ts),
+            now_ts,
+        ) {
+            self.execution.restore_state(exec_snapshot);
+            return Err(err);
+        }
+
+        let _ = self.append_event_log(&EventLogRecord {
+            event_id: self.next_event_id(),
+            space_id: Some(turn.space_id),
+            actor_id: actor_id.to_string(),
+            op: OpCode::WorldStimulus,
+            payload: json!({
+                "trajectory_kind": if pending_req.is_some() {
+                    "turn_recovery_requested"
+                } else if result.escalated_to_human {
+                    "turn_recovery_escalated_to_human"
+                } else {
+                    "turn_recovery_skipped"
+                },
+                "node_id": node_id,
+                "turn_id": turn_id,
+                "recovery_request_id": result.recovery_request_id,
+                "outcome": result.outcome,
+                "escalated_to_human": result.escalated_to_human,
+                "audit_id": result.audit.audit_id,
+            }),
+            ts: now_ts,
+        });
+
+        Ok((pending_req, result))
+    }
+
+    /// Rolls back a pending recovery when delivering `op=107 recover_turn` to the node fails,
+    /// escalating to human while preserving turn occupancy.
+    pub fn mark_recovery_delivery_failed(
+        &self,
+        actor_id: &str,
+        node_id: &str,
+        turn_id: &str,
+        recovery_request_id: &str,
+        now_ts: i64,
+    ) -> Result<TurnRecoveryResult, ErrCode> {
+        let rec = self.nodes.get_node(node_id)?.ok_or(ErrCode::NodeNotFound)?;
+        let turn = rec
+            .active_turns
+            .iter()
+            .find(|t| t.turn_id == turn_id)
+            .cloned()
+            .ok_or(ErrCode::InvalidPayload)?;
+        let pending_list = self.approvals.list_pending()?;
+        let has_ap = pending_list
+            .iter()
+            .any(|ap| ap.node_id == node_id || ap.turn_id == turn_id);
+
+        let exec_snapshot = self.execution.snapshot_state();
+        let (result, _audit_snapshot) = self.execution.mark_recovery_delivery_failed(
+            actor_id,
+            &rec,
+            &turn,
+            has_ap,
+            recovery_request_id,
+            now_ts,
+        )?;
+        if let Err(err) = self.put_internal_ext_doc(
+            RELIABILITY_EXT_NS,
+            RECOVERY_AUDIT_EXT_KEY,
+            self.build_recovery_state_ext_doc(now_ts),
+            now_ts,
+        ) {
+            self.execution.restore_state(exec_snapshot);
+            return Err(err);
+        }
+        Ok(result)
+    }
+
+    /// Phase 2 of P0-1 two-phase targeted single-turn recovery: handles explicit node confirmation
+    /// (`RecoveryConfirmationCode::TargetStopped`, `AbortedNewProgress`, `TargetNotFoundOrUnknown`, etc.).
+    ///
+    /// Releases ONLY `conf.target_turn_id` and unlocks downstream subtasks if and only if the node
+    /// explicitly confirmed `TargetStopped` for the matching `recovery_request_id` with no newer progress.
+    pub fn confirm_stalled_turn_recovery(
+        &self,
+        actor_id: &str,
+        node_id: &str,
+        conf: &TurnRecoveryConfirmation,
+        now_ts: i64,
+    ) -> Result<(TurnRecoveryResult, Vec<DispatchInstruction>), ErrCode> {
+        let rec = self.nodes.get_node(node_id)?.ok_or(ErrCode::NodeNotFound)?;
+        let turn = rec
+            .active_turns
+            .iter()
+            .find(|t| t.turn_id == conf.target_turn_id)
+            .cloned()
+            .ok_or(ErrCode::InvalidPayload)?;
+        let pending_list = self.approvals.list_pending()?;
+        let has_ap = pending_list
+            .iter()
+            .any(|ap| ap.node_id == node_id || ap.turn_id == conf.target_turn_id);
+
+        let exec_snapshot = self.execution.snapshot_state();
+        let (should_release, reset_subtask, result, _audit_snapshot) = self
+            .execution
+            .confirm_recovery_result(actor_id, &rec, &turn, has_ap, conf, now_ts)?;
+
+        let mut dispatches = Vec::new();
+        if should_release {
+            let (prev_receipts, prev_in_flight, prev_keys) =
+                self.reliability.snapshot_turns_and_receipts();
+            let prev_effects = self.reliability.snapshot_side_effects();
+            let remaining = self.reliability.remove_in_flight(&conf.target_turn_id)?;
+            let frozen_dispatch = self
+                .reliability
+                .freeze_unconfirmed_dispatch_for_turn(&conf.target_turn_id, now_ts)?;
+            let (frozen_key_names, dispatch_keys_doc) = match frozen_dispatch {
+                Some((names, keys)) => (names, Some(json!({ "keys": keys, "updated_at": now_ts }))),
+                None => (Vec::new(), None),
+            };
+            let (newly_frozen_effects, effects_snapshot) = self
+                .reliability
+                .freeze_orphan_inflight_side_effects_for_turn(
+                    &conf.target_turn_id,
+                    "turn_recovered_targeted_stop_unknown",
+                    now_ts,
+                )?;
+            let effects_doc = (!newly_frozen_effects.is_empty())
+                .then(|| json!({ "records": effects_snapshot, "updated_at": now_ts }));
+            let audit_doc = self.build_recovery_state_ext_doc(now_ts);
+            let in_flight_doc = json!({ "turns": remaining, "updated_at": now_ts });
+            let mut batch: Vec<(&str, &str, &Value)> = vec![
+                (RELIABILITY_EXT_NS, RECOVERY_AUDIT_EXT_KEY, &audit_doc),
+                (RELIABILITY_EXT_NS, IN_FLIGHT_TURNS_EXT_KEY, &in_flight_doc),
+            ];
+            if let Some(ref dk_doc) = dispatch_keys_doc {
+                batch.push((RELIABILITY_EXT_NS, DISPATCH_KEYS_EXT_KEY, dk_doc));
+            }
+            if let Some(ref fx_doc) = effects_doc {
+                batch.push((SIDE_EFFECTS_EXT_NS, SIDE_EFFECTS_LEDGER_KEY, fx_doc));
+            }
+            if let Err(err) = self.put_internal_ext_docs_batch(&batch, now_ts) {
+                self.reliability.restore_side_effects(prev_effects);
+                self.reliability.restore_turns_and_receipts(
+                    prev_receipts,
+                    prev_in_flight,
+                    prev_keys,
+                );
+                self.execution.restore_state(exec_snapshot);
+                return Err(err);
+            }
+            let (cancelled, broadcast) =
+                match self
+                    .nodes
+                    .force_cancel_single_turn(node_id, &conf.target_turn_id, now_ts)
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.reliability.restore_side_effects(prev_effects);
+                        self.reliability.restore_turns_and_receipts(
+                            prev_receipts,
+                            prev_in_flight,
+                            prev_keys,
+                        );
+                        self.execution.restore_state(exec_snapshot);
+                        return Err(err);
+                    }
+                };
+            for dkey in &frozen_key_names {
+                let _ = self.append_event_log(&EventLogRecord {
+                    event_id: self.next_event_id(),
+                    space_id: Some(cancelled.space_id.clone()),
+                    actor_id: WORLD_RULE_ACTOR_ID.to_string(),
+                    op: OpCode::WorldStimulus,
+                    payload: json!({
+                        "trajectory_kind": "dispatch_unknown_freeze",
+                        "dispatch_key": dkey,
+                        "node_id": node_id,
+                        "turn_id": conf.target_turn_id,
+                        "reason": "turn_recovered_targeted_stop_unconfirmed_business_outcome",
+                    }),
+                    ts: now_ts,
+                });
+            }
+            for rec in &newly_frozen_effects {
+                let _ = self.append_event_log(&EventLogRecord {
+                    event_id: self.next_event_id(),
+                    space_id: rec.space_id.clone(),
+                    actor_id: WORLD_RULE_ACTOR_ID.to_string(),
+                    op: OpCode::WorldStimulus,
+                    payload: json!({
+                        "trajectory_kind": "side_effect_unknown_freeze",
+                        "idempotency_key": rec.idempotency_key,
+                        "operation": rec.operation,
+                        "first_node_id": rec.first_node_id,
+                        "last_attempt_node_id": rec.last_attempt_node_id,
+                        "turn_id": rec.turn_id,
+                        "reason": rec.freeze_reason,
+                    }),
+                    ts: now_ts,
+                });
+            }
+            if let Ok(mut alerted) = self.alerted_stalled_turns.lock() {
+                alerted.remove(&conf.target_turn_id);
+            }
+            if let Some(sc) = broadcast {
+                self.events.publish_node_state(sc);
+            }
+            if let Ok(subtasks) = self.lock_memory().and_then(|s| s.list_all_subtasks()) {
+                for mut st in subtasks {
+                    if st.active_turn_id.as_deref() == Some(conf.target_turn_id.as_str()) {
+                        st.active_turn_id = None;
+                        st.updated_at = now_ts;
+                        st.last_feedback = Some(format!(
+                            "turn_recovered_from_stall({node_id}): command_exit_code={:?} turn_outcome=3",
+                            result.command_exit_code
+                        ));
+                        if reset_subtask && st.status == SubtaskStatus::Running {
+                            st.status = SubtaskStatus::Ready;
+                        }
+                        if let Ok(mut store) = self.lock_memory() {
+                            let _ = store.upsert_subtask(&st);
+                        }
+                    }
+                }
+            }
+            let _ = self.append_event_log(&EventLogRecord {
+                event_id: self.next_event_id(),
+                space_id: Some(cancelled.space_id),
+                actor_id: actor_id.to_string(),
+                op: OpCode::WorldStimulus,
+                payload: json!({
+                    "trajectory_kind": "turn_recovered_from_stall",
+                    "node_id": node_id,
+                    "turn_id": conf.target_turn_id,
+                    "recovery_request_id": conf.recovery_request_id,
+                    "command_exit_code": result.command_exit_code,
+                    "turn_outcome": result.turn_outcome,
+                    "audit_id": result.audit.audit_id,
+                    "decision_basis": result.audit.decision_basis,
+                }),
+                ts: now_ts,
+            });
+            dispatches = self
+                .sweep_goal_boards(now_ts)
+                .map(|o| o.dispatches)
+                .unwrap_or_default();
+        } else {
+            if let Err(err) = self.put_internal_ext_doc(
+                RELIABILITY_EXT_NS,
+                RECOVERY_AUDIT_EXT_KEY,
+                self.build_recovery_state_ext_doc(now_ts),
+                now_ts,
+            ) {
+                self.execution.restore_state(exec_snapshot);
+                return Err(err);
+            }
+            let _ = self.append_event_log(&EventLogRecord {
+                event_id: self.next_event_id(),
+                space_id: Some(turn.space_id),
+                actor_id: actor_id.to_string(),
+                op: OpCode::WorldStimulus,
+                payload: json!({
+                    "trajectory_kind": if result.escalated_to_human {
+                        "turn_recovery_escalated_to_human"
+                    } else {
+                        "turn_recovery_not_applied"
+                    },
+                    "node_id": node_id,
+                    "turn_id": conf.target_turn_id,
+                    "recovery_request_id": conf.recovery_request_id,
+                    "outcome": result.outcome,
+                    "escalated_to_human": result.escalated_to_human,
+                    "audit_id": result.audit.audit_id,
+                }),
+                ts: now_ts,
+            });
+        }
+
+        Ok((result, dispatches))
+    }
+
+    /// Expires pending recovery requests that timed out waiting for explicit node confirmation,
+    /// escalating to human while keeping occupancy held.
+    pub fn sweep_timed_out_recoveries(
+        &self,
+        now_ts: i64,
+    ) -> Result<Vec<TurnRecoveryResult>, ErrCode> {
+        let records = self.nodes.list_node_records()?;
+        let pending_list = self.approvals.list_pending()?;
+        let mut pending_nodes = HashSet::new();
+        let mut pending_turns = HashSet::new();
+        for ap in pending_list {
+            pending_nodes.insert(ap.node_id);
+            pending_turns.insert(ap.turn_id);
+        }
+        let exec_snapshot = self.execution.snapshot_state();
+        let (expired, _audit_snapshot) = self.execution.expire_timed_out_recoveries(
+            &records,
+            &pending_nodes,
+            &pending_turns,
+            now_ts,
+        )?;
+        if !expired.is_empty()
+            && let Err(err) = self.put_internal_ext_doc(
+                RELIABILITY_EXT_NS,
+                RECOVERY_AUDIT_EXT_KEY,
+                self.build_recovery_state_ext_doc(now_ts),
+                now_ts,
+            )
+        {
+            self.execution.restore_state(exec_snapshot);
+            return Err(err);
+        }
+        Ok(expired)
+    }
+
+    /// Evaluates targeted single-turn recovery without a live transport session (`node_connected=false`):
+    /// validates evidence/guards/limits and NEVER releases occupancy without explicit node confirmation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_stalled_turn(
+        &self,
+        actor_id: &str,
+        node_id: &str,
+        turn_id: &str,
+        expected_progress_seq: Option<u64>,
+        note: Option<&str>,
+        reset_subtask: bool,
+        now_ts: i64,
+    ) -> Result<(TurnRecoveryResult, Vec<DispatchInstruction>), ErrCode> {
+        let (_, result) = self.request_stalled_turn_recovery(
+            actor_id,
+            node_id,
+            turn_id,
+            expected_progress_seq,
+            note,
+            reset_subtask,
+            false,
+            now_ts,
+        )?;
+        Ok((result, Vec::new()))
+    }
+
+    /// Returns preserved terminal/recovered [`TurnOutcomeRecord`] for `turn_id`.
+    #[must_use]
+    pub fn get_turn_outcome(&self, turn_id: &str) -> Option<TurnOutcomeRecord> {
+        self.execution.get_turn_outcome(turn_id)
+    }
+
+    /// Lists recent stuck-turn recovery audit records.
+    #[must_use]
+    pub fn list_recovery_audit(&self) -> Vec<TurnRecoveryAuditRecord> {
+        self.execution.list_recovery_audit()
+    }
+
+    /// Advances the monotonic single-active-executor fencing epoch for `node_id`.
+    pub fn next_node_session_epoch(&self, node_id: &str) -> Result<u64, ErrCode> {
+        self.reliability.next_node_epoch(node_id)
+    }
+
+    /// Returns the active fencing epoch for `node_id`.
+    #[must_use]
+    pub fn current_node_session_epoch(&self, node_id: &str) -> u64 {
+        self.reliability.current_node_epoch(node_id)
+    }
+
+    /// Idempotent client-input dispatch returning structured metadata.
+    /// Direct engine callers default to `DispatchDeliveryStatus::Dispatched`; daemon entrypoints
+    /// use [`Self::reserve_client_input_dispatch`] so transport send failures transition to
+    /// `DeliveryFailed` instead of falsely acknowledging an undelivered turn.
+    pub fn submit_client_input_idempotent_with_meta(
+        &self,
+        from_id: &str,
+        req: ClientInputPayload,
+        dispatch_key: &str,
+        now_ts: i64,
+    ) -> Result<IdempotentDispatchOutcome<DispatchInstruction>, ErrCode> {
+        self.submit_client_input_idempotent_inner(
+            from_id,
+            req,
+            dispatch_key,
+            DispatchDeliveryStatus::Dispatched,
+            now_ts,
+        )
+    }
+
+    /// Reserves an idempotent client-input dispatch in `DispatchDeliveryStatus::Reserved` before
+    /// the daemon hands off `op=202` to the live WebSocket transport.
+    pub fn reserve_client_input_dispatch(
+        &self,
+        from_id: &str,
+        req: ClientInputPayload,
+        dispatch_key: &str,
+        now_ts: i64,
+    ) -> Result<IdempotentDispatchOutcome<DispatchInstruction>, ErrCode> {
+        self.submit_client_input_idempotent_inner(
+            from_id,
+            req,
+            dispatch_key,
+            DispatchDeliveryStatus::Reserved,
+            now_ts,
+        )
+    }
+
+    /// Promotes a reserved idempotent dispatch to `Dispatched` after `op=202` is handed off to
+    /// the node's outbound WS transport.
+    pub fn mark_dispatch_delivered(&self, dispatch_key: &str, now_ts: i64) -> Result<(), ErrCode> {
+        let key = dispatch_key.trim();
+        if key.is_empty() {
+            return Ok(());
+        }
+        let _guard = self
+            .idempotent_post_lock
+            .lock()
+            .map_err(|_| ErrCode::InternalError)?;
+        let (prev_receipts, prev_in_flight, prev_keys) =
+            self.reliability.snapshot_turns_and_receipts();
+        let dispatch_keys = self.reliability.set_dispatch_delivery_status(
+            key,
+            DispatchDeliveryStatus::Dispatched,
+            now_ts,
+        )?;
+        if let Err(err) = self.put_internal_ext_doc(
+            RELIABILITY_EXT_NS,
+            DISPATCH_KEYS_EXT_KEY,
+            json!({ "keys": dispatch_keys, "updated_at": now_ts }),
+            now_ts,
+        ) {
+            self.reliability
+                .restore_turns_and_receipts(prev_receipts, prev_in_flight, prev_keys);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// Marks a reserved idempotent dispatch as deterministically `DeliveryFailed` (never entered
+    /// outbound transport), cancels the undelivered turn slot, and persists the retryable state
+    /// while preserving `request_digest` so matching retries re-dispatch once and conflicting
+    /// payloads are still rejected.
+    pub fn mark_dispatch_delivery_failed(
+        &self,
+        dispatch_key: &str,
+        node_id: &str,
+        turn_id: &str,
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
+        let key = dispatch_key.trim();
+        let _guard = self
+            .idempotent_post_lock
+            .lock()
+            .map_err(|_| ErrCode::InternalError)?;
+        let (prev_receipts, prev_in_flight, prev_keys) =
+            self.reliability.snapshot_turns_and_receipts();
+        let (in_flight, dispatch_keys) = if key.is_empty() {
+            let rem = self.reliability.remove_in_flight(turn_id)?;
+            (rem, prev_keys.clone())
+        } else {
+            self.reliability
+                .mark_dispatch_delivery_failed(key, turn_id, now_ts)?
+        };
+        if let Err(err) = self.persist_in_flight_turns(&in_flight, &dispatch_keys, now_ts) {
+            self.reliability
+                .restore_turns_and_receipts(prev_receipts, prev_in_flight, prev_keys);
+            return Err(err);
+        }
+        let _ = self
+            .nodes
+            .force_cancel_single_turn(node_id, turn_id, now_ts);
+        Ok(())
+    }
+
+    fn submit_client_input_idempotent_inner(
+        &self,
+        from_id: &str,
+        req: ClientInputPayload,
+        dispatch_key: &str,
+        initial_status: DispatchDeliveryStatus,
+        now_ts: i64,
+    ) -> Result<IdempotentDispatchOutcome<DispatchInstruction>, ErrCode> {
+        let key = dispatch_key.trim();
+        if key.is_empty() {
+            let inst = self.submit_client_input(from_id, req, now_ts)?;
+            let tid = inst.payload.turn_id.clone();
+            let nid = inst.target_node_id.clone();
+            let sid = inst.payload.space_id.clone();
+            return Ok(IdempotentDispatchOutcome {
+                dispatch: Some(inst),
+                turn_id: tid,
+                node_id: Some(nid),
+                space_id: Some(sid),
+                idempotent_replay: false,
+            });
+        }
+
+        let request_digest =
+            compute_client_input_digest(from_id, &req.space_id, req.input_type, &req.content);
+        let _guard = self
+            .idempotent_post_lock
+            .lock()
+            .map_err(|_| ErrCode::InternalError)?;
+
+        if let Some(existing) = self.reliability.lookup_dispatch_record(key) {
+            let digest_conflict =
+                !existing.request_digest.is_empty() && existing.request_digest != request_digest;
+            let space_conflict = existing
+                .space_id
+                .as_deref()
+                .is_some_and(|s| s.trim() != req.space_id.trim());
+            if digest_conflict || space_conflict {
+                return Err(ErrCode::InvalidPayload);
+            }
+            match existing.delivery_status {
+                DispatchDeliveryStatus::Dispatched | DispatchDeliveryStatus::Completed => {
+                    return Ok(IdempotentDispatchOutcome {
+                        dispatch: None,
+                        turn_id: existing.turn_id,
+                        node_id: existing.node_id,
+                        space_id: existing.space_id,
+                        idempotent_replay: true,
+                    });
+                }
+                DispatchDeliveryStatus::Reserved | DispatchDeliveryStatus::UnknownFrozen => {
+                    // Delivery or execution outcome is unknown (e.g., crash or write fault between
+                    // reserve and send confirmation, or empty reconcile without proof of non-execution):
+                    // never blindly replay and never falsely acknowledge until human verification!
+                    return Err(ErrCode::NodeUnavailable);
+                }
+                DispatchDeliveryStatus::DeliveryFailed => {
+                    // Previous attempt deterministically failed before entering transport;
+                    // safe to allocate & dispatch a fresh turn for this key.
+                }
+            }
+        }
+
+        let inst = self.submit_client_input(from_id, req, now_ts)?;
+        let tid = inst.payload.turn_id.clone();
+        let nid = inst.target_node_id.clone();
+        let sid = inst.payload.space_id.clone();
+        let (prev_receipts, prev_in_flight, prev_keys) =
+            self.reliability.snapshot_turns_and_receipts();
+        let (in_flight, dispatch_keys) = self.reliability.record_in_flight_with_dispatch(
+            PersistedInFlightTurn {
+                turn_id: tid.clone(),
+                event_id: inst.payload.event_id.clone(),
+                space_id: sid.clone(),
+                node_id: nid.clone(),
+                from_id: inst.payload.input.from_id.clone(),
+                content: inst.payload.input.content.clone(),
+                turn_token_budget: inst.payload.turn_token_budget,
+                created_at: now_ts,
+                dispatch_idempotency_key: Some(key.to_string()),
+                linked_side_effect_key: None,
+            },
+            Some(request_digest),
+            initial_status,
+            now_ts,
+        )?;
+        if let Err(err) = self.persist_in_flight_turns(&in_flight, &dispatch_keys, now_ts) {
+            self.reliability
+                .restore_turns_and_receipts(prev_receipts, prev_in_flight, prev_keys);
+            let _ = self.nodes.force_cancel_single_turn(&nid, &tid, now_ts);
+            return Err(err);
+        }
+        Ok(IdempotentDispatchOutcome {
+            dispatch: Some(inst),
+            turn_id: tid,
+            node_id: Some(nid),
+            space_id: Some(sid),
+            idempotent_replay: false,
+        })
+    }
+
+    /// Operator resolution of an uncertain (`Reserved` or `UnknownFrozen`) dispatch key after
+    /// out-of-band human verification.
+    ///
+    /// Persists ledger changes atomically first (including a committed `TurnReceipt` on
+    /// `ConfirmCommitted`) and then releases the stale active turn slot from node occupancy and
+    /// execution tracking so retries or subsequent dispatches never leak duplicate active slots.
+    pub fn resolve_frozen_dispatch(
+        &self,
+        dispatch_key: &str,
+        actor_id: &str,
+        resolution: SideEffectHumanResolution,
+        now_ts: i64,
+    ) -> Result<DispatchKeyRecord, ErrCode> {
+        let _guard = self
+            .idempotent_post_lock
+            .lock()
+            .map_err(|_| ErrCode::InternalError)?;
+        let (prev_r, prev_inf, prev_k) = self.reliability.snapshot_turns_and_receipts();
+        let (updated, all_receipts, remaining_in_flight, updated_keys) = self
+            .reliability
+            .resolve_frozen_dispatch(dispatch_key, resolution, now_ts)?;
+        let persist_res = match resolution {
+            SideEffectHumanResolution::ConfirmCommitted => {
+                let receipts_doc = json!({ "receipts": all_receipts, "updated_at": now_ts });
+                let turns_doc = json!({ "turns": remaining_in_flight, "updated_at": now_ts });
+                let keys_doc = json!({ "keys": updated_keys, "updated_at": now_ts });
+                self.put_internal_ext_docs_batch(
+                    &[
+                        (RELIABILITY_EXT_NS, TURN_RECEIPTS_EXT_KEY, &receipts_doc),
+                        (RELIABILITY_EXT_NS, IN_FLIGHT_TURNS_EXT_KEY, &turns_doc),
+                        (RELIABILITY_EXT_NS, DISPATCH_KEYS_EXT_KEY, &keys_doc),
+                    ],
+                    now_ts,
+                )
+            }
+            SideEffectHumanResolution::ConfirmNotAppliedAllowRetry => {
+                self.persist_in_flight_turns(&remaining_in_flight, &updated_keys, now_ts)
+            }
+        };
+        if let Err(err) = persist_res {
+            self.reliability
+                .restore_turns_and_receipts(prev_r, prev_inf, prev_k);
+            return Err(err);
+        }
+
+        let target_node_id = updated
+            .node_id
+            .clone()
+            .or_else(|| {
+                prev_inf
+                    .iter()
+                    .find(|t| t.turn_id == updated.turn_id)
+                    .map(|t| t.node_id.clone())
+            })
+            .or_else(|| {
+                self.nodes.list_node_records().ok().and_then(|recs| {
+                    recs.into_iter().find_map(|r| {
+                        r.active_turns
+                            .iter()
+                            .any(|t| t.turn_id == updated.turn_id)
+                            .then_some(r.meta.node_id)
+                    })
+                })
+            });
+        if let Some(ref nid) = target_node_id {
+            let _ = self
+                .nodes
+                .force_cancel_single_turn(nid, &updated.turn_id, now_ts);
+            match resolution {
+                SideEffectHumanResolution::ConfirmCommitted => {
+                    let sid = updated.space_id.as_deref().unwrap_or("");
+                    self.execution
+                        .on_turn_completed(nid, &updated.turn_id, sid, 0, now_ts);
+                }
+                SideEffectHumanResolution::ConfirmNotAppliedAllowRetry => {
+                    self.execution.on_turn_cancelled(nid, &updated.turn_id);
+                }
+            }
+        }
+
+        let _ = self.append_event_log(&EventLogRecord {
+            event_id: self.next_event_id(),
+            space_id: updated.space_id.clone(),
+            actor_id: actor_id.to_string(),
+            op: OpCode::WorldStimulus,
+            payload: json!({
+                "trajectory_kind": "dispatch_human_resolved",
+                "dispatch_key": dispatch_key.trim(),
+                "turn_id": updated.turn_id,
+                "node_id": target_node_id,
+                "resolution": resolution,
+                "delivery_status": updated.delivery_status,
+            }),
+            ts: now_ts,
+        });
+        Ok(updated)
+    }
+
+    /// Looks up a persisted dispatch key record by `dispatch_key`.
+    #[must_use]
+    pub fn get_dispatch_record(&self, dispatch_key: &str) -> Option<DispatchKeyRecord> {
+        self.reliability.lookup_dispatch_record(dispatch_key.trim())
+    }
+
+    /// Lists persisted dispatch key records, optionally filtered by `delivery_status`.
+    #[must_use]
+    pub fn list_dispatch_records(
+        &self,
+        status_filter: Option<DispatchDeliveryStatus>,
+    ) -> Vec<(String, DispatchKeyRecord)> {
+        self.reliability.list_dispatch_records(status_filter)
+    }
+
+    /// Idempotent client-input dispatch: if `dispatch_key` already maps to an active or completed
+    /// turn, returns `(None, existing_turn_id, true)` without creating duplicate turns.
+    pub fn submit_client_input_idempotent(
+        &self,
+        from_id: &str,
+        req: ClientInputPayload,
+        dispatch_key: &str,
+        now_ts: i64,
+    ) -> Result<(Option<DispatchInstruction>, String, bool), ErrCode> {
+        let out =
+            self.submit_client_input_idempotent_with_meta(from_id, req, dispatch_key, now_ts)?;
+        Ok((out.dispatch, out.turn_id, out.idempotent_replay))
+    }
+
+    /// P0-2 Node-Hub state reconciliation after network disconnect, late-starting proxy,
+    /// Hub restart, or node restart (defaults to authoritative in-flight snapshot).
+    pub fn reconcile_node_state(
+        &self,
+        node_id: &str,
+        req: NodeReconcileRequest,
+        now_ts: i64,
+    ) -> Result<(NodeReconcileReport, Vec<DispatchInstruction>), ErrCode> {
+        self.reconcile_node_state_with_mode(node_id, req, true, now_ts)
+    }
+
+    /// P0-2 Node-Hub state reconciliation distinguishing authoritative in-flight snapshots
+    /// (`authoritative_in_flight_snapshot = true`, e.g. HTTP `/reconcile` or explicit
+    /// `in_flight_turn_ids: [...]` / `[]`) from omitted `in_flight_turn_ids` on WS `op=101`
+    /// (which may come either from a B-style node with 0 running turns or a legacy node).
+    ///
+    /// In BOTH modes, missing keyed (`Reserved`/`Dispatched`/`UnknownFrozen`) or side-effect
+    /// turns are conservatively frozen into `UnknownFrozen` (never falsely marked completed,
+    /// never blindly replayed, while still accepting late `TurnDone` if a legacy node finishes).
+    /// When `authoritative_in_flight_snapshot = false`, an unkeyed turn that is STILL live in
+    /// `NodeRegistry` on a running Hub is preserved instead of force-cancelling a legacy node's
+    /// active turn across a transient WS blip.
+    pub fn reconcile_node_state_with_mode(
+        &self,
+        node_id: &str,
+        req: NodeReconcileRequest,
+        authoritative_in_flight_snapshot: bool,
+        now_ts: i64,
+    ) -> Result<(NodeReconcileReport, Vec<DispatchInstruction>), ErrCode> {
+        let rec = self.nodes.get_node(node_id)?.ok_or(ErrCode::NodeNotFound)?;
+        if rec.meta.lifecycle_state == LifecycleState::Offboarded {
+            return Err(ErrCode::NodeNotFound);
+        }
+
+        let mut report = NodeReconcileReport {
+            node_id: node_id.to_string(),
+            session_epoch: self.reliability.current_node_epoch(node_id),
+            ..Default::default()
+        };
+        let mut all_dispatches = Vec::new();
+
+        for done in req.completed_turns {
+            let tid = done.turn_id.clone();
+            if self.reliability.get_turn_receipt(&tid).is_some()
+                && self.nodes.get_active_turn(node_id, &tid).is_err()
+            {
+                let _ = self.handle_turn_done_with_flows(node_id, done, now_ts)?;
+                report.reconciled_idempotent_replays.push(tid);
+            } else {
+                match self.handle_turn_done_with_flows(node_id, done, now_ts) {
+                    Ok(dispatches) => {
+                        report.reconciled_completed.push(tid);
+                        all_dispatches.extend(dispatches);
+                    }
+                    Err(ErrCode::InvalidPayload) => {
+                        report.stale_turn_ids.push(tid);
+                    }
+                    Err(err) => return Err(err),
+                }
+            }
+        }
+
+        let reported_in_flight: HashSet<String> = req
+            .in_flight_turn_ids
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+
+        let hub_persisted = self.reliability.list_in_flight_for_node(node_id);
+        let hub_ids: HashSet<String> = hub_persisted.iter().map(|t| t.turn_id.clone()).collect();
+
+        for persisted in hub_persisted {
+            if reported_in_flight.contains(&persisted.turn_id) {
+                let _ = self.nodes.restore_in_flight_turn(
+                    node_id,
+                    PendingTurn {
+                        turn_id: persisted.turn_id.clone(),
+                        event_id: persisted.event_id.clone(),
+                        space_id: persisted.space_id.clone(),
+                        assigned_node_id: persisted.node_id.clone(),
+                        input: TurnInputRef {
+                            from_id: persisted.from_id.clone(),
+                            content: persisted.content.clone(),
+                        },
+                        turn_token_budget: persisted.turn_token_budget,
+                        created_at: persisted.created_at,
+                        phase_traces: Vec::new(),
+                        runtime_control: None,
+                    },
+                    now_ts,
+                );
+                if let Ok(Some(updated_keys)) = self
+                    .reliability
+                    .promote_reserved_dispatch_for_turn(&persisted.turn_id, now_ts)
+                {
+                    let _ = self.put_internal_ext_doc(
+                        RELIABILITY_EXT_NS,
+                        DISPATCH_KEYS_EXT_KEY,
+                        json!({ "keys": updated_keys, "updated_at": now_ts }),
+                        now_ts,
+                    );
+                }
+                report.reconciled_running.push(persisted.turn_id);
+            } else {
+                // First, freeze any orphaned InFlight non-idempotent side effects linked to this
+                // missing turn so retries cannot double-execute and operators can verify them.
+                let prev_effects = self.reliability.snapshot_side_effects();
+                let (newly_frozen_effects, effects_snapshot) = self
+                    .reliability
+                    .freeze_orphan_inflight_side_effects_for_turn(
+                        &persisted.turn_id,
+                        "node_reconcile_missing_turn_unknown",
+                        now_ts,
+                    )?;
+                if !newly_frozen_effects.is_empty() {
+                    if let Err(err) = self.persist_side_effects(&effects_snapshot, now_ts) {
+                        self.reliability.restore_side_effects(prev_effects);
+                        return Err(err);
+                    }
+                    for rec in &newly_frozen_effects {
+                        let _ = self.append_event_log(&EventLogRecord {
+                            event_id: self.next_event_id(),
+                            space_id: rec.space_id.clone(),
+                            actor_id: WORLD_RULE_ACTOR_ID.to_string(),
+                            op: OpCode::WorldStimulus,
+                            payload: json!({
+                                "trajectory_kind": "side_effect_unknown_freeze",
+                                "idempotency_key": rec.idempotency_key,
+                                "operation": rec.operation,
+                                "first_node_id": rec.first_node_id,
+                                "last_attempt_node_id": rec.last_attempt_node_id,
+                                "turn_id": rec.turn_id,
+                                "reason": rec.freeze_reason,
+                            }),
+                            ts: now_ts,
+                        });
+                    }
+                }
+
+                let has_frozen_side_effect = persisted
+                    .linked_side_effect_key
+                    .as_deref()
+                    .is_some_and(|k| self.reliability.is_side_effect_frozen(k))
+                    || self
+                        .reliability
+                        .has_frozen_side_effect_for_turn(&persisted.turn_id);
+                let uncertain_dispatch =
+                    persisted
+                        .dispatch_idempotency_key
+                        .as_deref()
+                        .and_then(|dkey| {
+                            self.reliability
+                                .lookup_dispatch_record(dkey)
+                                .filter(|r| {
+                                    matches!(
+                                        r.delivery_status,
+                                        DispatchDeliveryStatus::Reserved
+                                            | DispatchDeliveryStatus::Dispatched
+                                            | DispatchDeliveryStatus::UnknownFrozen
+                                    )
+                                })
+                                .map(|r| (dkey.to_string(), r.delivery_status))
+                        });
+
+                if has_frozen_side_effect || uncertain_dispatch.is_some() {
+                    if let Some((ref dkey, status)) = uncertain_dispatch
+                        && matches!(
+                            status,
+                            DispatchDeliveryStatus::Reserved | DispatchDeliveryStatus::Dispatched
+                        )
+                    {
+                        let (prev_r, prev_inf, prev_k) =
+                            self.reliability.snapshot_turns_and_receipts();
+                        let updated_keys = self.reliability.freeze_unknown_dispatch(
+                            dkey,
+                            &persisted.turn_id,
+                            now_ts,
+                        )?;
+                        if let Err(err) = self.put_internal_ext_doc(
+                            RELIABILITY_EXT_NS,
+                            DISPATCH_KEYS_EXT_KEY,
+                            json!({ "keys": updated_keys, "updated_at": now_ts }),
+                            now_ts,
+                        ) {
+                            self.reliability
+                                .restore_turns_and_receipts(prev_r, prev_inf, prev_k);
+                            return Err(err);
+                        }
+                        let freeze_reason = if status == DispatchDeliveryStatus::Dispatched {
+                            "node_reconcile_missing_dispatched_turn_no_receipt"
+                        } else {
+                            "node_reconcile_missing_reserved_dispatch_unknown"
+                        };
+                        let _ = self.append_event_log(&EventLogRecord {
+                            event_id: self.next_event_id(),
+                            space_id: Some(persisted.space_id.clone()),
+                            actor_id: WORLD_RULE_ACTOR_ID.to_string(),
+                            op: OpCode::WorldStimulus,
+                            payload: json!({
+                                "trajectory_kind": "dispatch_unknown_freeze",
+                                "dispatch_key": dkey,
+                                "node_id": node_id,
+                                "turn_id": persisted.turn_id,
+                                "reason": freeze_reason,
+                            }),
+                            ts: now_ts,
+                        });
+                    }
+                    report.reconciled_frozen_unknown.push(persisted.turn_id);
+                } else if !authoritative_in_flight_snapshot
+                    && self
+                        .nodes
+                        .get_active_turn(node_id, &persisted.turn_id)
+                        .is_ok()
+                {
+                    // Legacy node omitted `in_flight_turn_ids` on a transient WS reconnect while
+                    // this unkeyed turn is still live in Hub memory: preserve occupancy rather
+                    // than force-cancelling an in-progress legacy turn.
+                    report.reconciled_running.push(persisted.turn_id);
+                } else {
+                    let _ =
+                        self.nodes
+                            .force_cancel_single_turn(node_id, &persisted.turn_id, now_ts);
+                    let (prev_r, prev_inf, prev_k) = self.reliability.snapshot_turns_and_receipts();
+                    let rem = self.reliability.remove_in_flight(&persisted.turn_id)?;
+                    if let Err(err) = self.persist_in_flight_turns(&rem, &prev_k, now_ts) {
+                        self.reliability
+                            .restore_turns_and_receipts(prev_r, prev_inf, prev_k);
+                        return Err(err);
+                    }
+                    report
+                        .reconciled_missing_requeueable
+                        .push(persisted.turn_id);
+                }
+            }
+        }
+
+        let mut stale: Vec<String> = reported_in_flight
+            .into_iter()
+            .filter(|tid| !hub_ids.contains(tid))
+            .collect();
+        stale.sort();
+        report.stale_turn_ids.extend(stale);
+        report.reconciled_running.sort();
+        report.reconciled_completed.sort();
+        report.reconciled_idempotent_replays.sort();
+        report.reconciled_missing_requeueable.sort();
+        report.reconciled_frozen_unknown.sort();
+
+        Ok((report, all_dispatches))
+    }
+
+    /// Reserves a cross-node side-effect key with durable SQLite persistence (transactional rollback on DB error).
+    pub fn reserve_side_effect(
+        &self,
+        req: &SideEffectReserveRequest,
+        now_ts: i64,
+    ) -> Result<SideEffectReserveOutcome, ErrCode> {
+        let prev = self.reliability.snapshot_side_effects();
+        let (outcome, snapshot) = self.reliability.reserve_side_effect(req, now_ts)?;
+        if let Err(err) = self.persist_side_effects(&snapshot, now_ts) {
+            self.reliability.restore_side_effects(prev);
+            return Err(err);
+        }
+        Ok(outcome)
+    }
+
+    /// Commits a reserved side-effect key after the business effect succeeded once (transactional rollback on DB error).
+    pub fn commit_side_effect(
+        &self,
+        idempotency_key: &str,
+        external_ref: Option<String>,
+        result: Value,
+        now_ts: i64,
+    ) -> Result<SideEffectRecord, ErrCode> {
+        let prev = self.reliability.snapshot_side_effects();
+        let (record, snapshot) =
+            self.reliability
+                .commit_side_effect(idempotency_key, external_ref, result, now_ts)?;
+        if let Err(err) = self.persist_side_effects(&snapshot, now_ts) {
+            self.reliability.restore_side_effects(prev);
+            return Err(err);
+        }
+        Ok(record)
+    }
+
+    /// Marks an `InFlight` side effect whose outcome is unknown (freezes non-idempotent effects
+    /// and logs a `side_effect_unknown_freeze` event for human verification).
+    pub fn mark_side_effect_unknown(
+        &self,
+        idempotency_key: &str,
+        reason: &str,
+        now_ts: i64,
+    ) -> Result<Option<SideEffectRecord>, ErrCode> {
+        let prev = self.reliability.snapshot_side_effects();
+        let (maybe_rec, snapshot) =
+            self.reliability
+                .mark_side_effect_unknown(idempotency_key, reason, now_ts)?;
+        if let Err(err) = self.persist_side_effects(&snapshot, now_ts) {
+            self.reliability.restore_side_effects(prev);
+            return Err(err);
+        }
+        if let Some(ref rec) = maybe_rec
+            && rec.status == crate::reliability::SideEffectStatus::UnknownFrozen
+        {
+            let _ = self.append_event_log(&EventLogRecord {
+                event_id: self.next_event_id(),
+                space_id: rec.space_id.clone(),
+                actor_id: WORLD_RULE_ACTOR_ID.to_string(),
+                op: OpCode::WorldStimulus,
+                payload: json!({
+                    "trajectory_kind": "side_effect_unknown_freeze",
+                    "idempotency_key": rec.idempotency_key,
+                    "operation": rec.operation,
+                    "first_node_id": rec.first_node_id,
+                    "last_attempt_node_id": rec.last_attempt_node_id,
+                    "reason": rec.freeze_reason,
+                }),
+                ts: now_ts,
+            });
+        }
+        Ok(maybe_rec)
+    }
+
+    /// Resolves an `UnknownFrozen` side effect after explicit human verification.
+    pub fn resolve_frozen_side_effect(
+        &self,
+        idempotency_key: &str,
+        actor_id: &str,
+        resolution: SideEffectHumanResolution,
+        external_ref: Option<String>,
+        result: Option<Value>,
+        now_ts: i64,
+    ) -> Result<SideEffectRecord, ErrCode> {
+        let prev = self.reliability.snapshot_side_effects();
+        let (record, snapshot) = self.reliability.resolve_frozen_side_effect(
+            idempotency_key,
+            actor_id,
+            resolution,
+            external_ref,
+            result,
+            now_ts,
+        )?;
+        if let Err(err) = self.persist_side_effects(&snapshot, now_ts) {
+            self.reliability.restore_side_effects(prev);
+            return Err(err);
+        }
+        Ok(record)
+    }
+
+    /// Reads a side-effect record by `idempotency_key`.
+    #[must_use]
+    pub fn get_side_effect(&self, idempotency_key: &str) -> Option<SideEffectRecord> {
+        self.reliability.get_side_effect(idempotency_key)
+    }
+
+    /// Lists all cross-node side-effect records.
+    #[must_use]
+    pub fn list_side_effects(&self) -> Vec<SideEffectRecord> {
+        self.reliability.list_side_effects()
+    }
+
+    /// Returns a node's P0-3 [`SecurityBoundaryPolicy`].
+    #[must_use]
+    pub fn get_security_boundary(&self, node_id: &str) -> SecurityBoundaryPolicy {
+        self.security_boundary.get_policy(node_id)
+    }
+
+    /// Persists a node's P0-3 [`SecurityBoundaryPolicy`] to SQLite.
+    pub fn set_security_boundary(
+        &self,
+        node_id: &str,
+        policy: SecurityBoundaryPolicy,
+        now_ts: i64,
+    ) -> Result<SecurityBoundaryPolicy, ErrCode> {
+        let prev = self.security_boundary.get_policy(node_id);
+        let saved = self.security_boundary.set_policy(node_id, policy)?;
+        let val = serde_json::to_value(&saved).map_err(|_| ErrCode::InternalError)?;
+        if let Err(err) = self.put_internal_ext_doc(SECURITY_BOUNDARY_EXT_NS, node_id, val, now_ts)
+        {
+            let _ = self.security_boundary.set_policy(node_id, prev);
+            return Err(err);
+        }
+        Ok(saved)
+    }
+
+    /// Grants a space-scoped tool approval with an explicit optional TTL (`expires_at_ts`).
+    pub fn grant_space_approval_with_expiry(
+        &self,
+        node_id: &str,
+        space_id: &str,
+        tool_id: &str,
+        expires_at: Option<i64>,
+    ) -> Result<(), ErrCode> {
+        self.approvals
+            .grant_space_with_expiry(node_id, space_id, tool_id, expires_at)
+    }
+
+    /// Evaluates whether a model suggestion (System One / JEV / LLM) is permitted to auto-approve
+    /// a pending tool request without violating explicit deny, expired grants, or authorized scope.
+    /// Always records a sanitized pure-numeric audit entry when the model suggestion is blocked!
+    pub fn evaluate_model_approval_boundary(
+        &self,
+        node_id: &str,
+        space_id: Option<&str>,
+        tool_id: &str,
+        args: &Value,
+        now_ts: i64,
+    ) -> ModelBoundaryVerdict {
+        let contract = self
+            .nodes
+            .get_node(node_id)
+            .ok()
+            .flatten()
+            .map(|r| r.meta.contract);
+        let sec_pol = self.get_node_security_policy(node_id).unwrap_or_default();
+        let verdict = self.security_boundary.evaluate_model_suggestion_boundary(
+            node_id,
+            space_id,
+            tool_id,
+            args,
+            contract.as_ref(),
+            &sec_pol,
+            now_ts,
+        );
+        if !verdict.allowed_to_auto_approve {
+            self.record_security_audit(
+                "model_advisor",
+                AuditActorRoleCode::ModelAdvisor,
+                &format!("node:{node_id}:tool:{tool_id}"),
+                "model_approval_suggestion",
+                SecurityDecisionCode::ModelAdvisoryBlocked,
+                SecurityExecResultCode::BlockedNotExecuted,
+                Some(ErrCode::PermissionDenied),
+                json!({
+                    "node_id": node_id,
+                    "space_id": space_id,
+                    "tool_id": tool_id,
+                    "authorization_level": verdict.authorization_level,
+                    "explicitly_denied": verdict.explicitly_denied,
+                    "grant_expired": verdict.grant_expired,
+                    "outside_authorized_scope": verdict.outside_authorized_scope,
+                    "args": args,
+                }),
+                now_ts,
+            );
+        }
+        verdict
+    }
+
+    /// Appends a redacted pure-numeric [`SecurityAuditEntry`] and persists it to SQLite.
+    #[allow(clippy::too_many_arguments)]
+    pub fn record_security_audit(
+        &self,
+        actor_id: &str,
+        actor_role_code: AuditActorRoleCode,
+        auth_scope: &str,
+        action: &str,
+        decision_code: SecurityDecisionCode,
+        execution_result_code: SecurityExecResultCode,
+        err_code: Option<ErrCode>,
+        raw_context: Value,
+        now_ts: i64,
+    ) {
+        if let Ok((_, snapshot)) = self.security_boundary.record_audit(
+            actor_id,
+            actor_role_code,
+            auth_scope,
+            action,
+            decision_code,
+            execution_result_code,
+            err_code,
+            raw_context,
+            now_ts,
+        ) {
+            let _ = self.put_internal_ext_doc(
+                SECURITY_AUDIT_EXT_NS,
+                SECURITY_AUDIT_EXT_KEY,
+                json!({ "entries": snapshot, "updated_at": now_ts }),
+                now_ts,
+            );
+        }
+    }
+
+    /// Lists sanitized security audit evidence entries.
+    #[must_use]
+    pub fn list_security_audit(
+        &self,
+        actor_id: Option<&str>,
+        decision_code: Option<SecurityDecisionCode>,
+        limit: usize,
+    ) -> Vec<SecurityAuditEntry> {
+        self.security_boundary
+            .list_audit(actor_id, decision_code, limit)
+    }
 }
 
 #[cfg(test)]
@@ -15300,14 +18097,18 @@ mod tests {
         hub.patch_node_meta(
             "n_alpha",
             khora_proto::NodeMetaPatchPayload {
-                capability_note: Some("\u{65e5}\u{5e38}\u{7b54}\u{7591}\u{60c5}\u{7eea}\u{4ef7}\u{503c}".to_string()),
+                capability_note: Some(
+                    "\u{65e5}\u{5e38}\u{7b54}\u{7591}\u{60c5}\u{7eea}\u{4ef7}\u{503c}".to_string(),
+                ),
                 ..Default::default()
             },
         )?;
         hub.patch_node_meta(
             "n_gamma",
             khora_proto::NodeMetaPatchPayload {
-                capability_note: Some("\u{6838}\u{5fc3}\u{5f00}\u{53d1}\u{67b6}\u{6784}\u{9a8c}\u{6536}".to_string()),
+                capability_note: Some(
+                    "\u{6838}\u{5fc3}\u{5f00}\u{53d1}\u{67b6}\u{6784}\u{9a8c}\u{6536}".to_string(),
+                ),
                 ..Default::default()
             },
         )?;
@@ -15447,7 +18248,12 @@ mod tests {
         let body: Value =
             serde_json::from_str(&p1[0].payload.input.content).expect("pulse json body");
         assert_eq!(body["active_goals"].as_array().map(Vec::len), Some(1));
-        assert!(body["idle_options"].as_str().unwrap_or("").contains("khora_skill_publish"));
+        assert!(
+            body["idle_options"]
+                .as_str()
+                .unwrap_or("")
+                .contains("khora_skill_publish")
+        );
 
         // Node replies empty -> empty streak becomes 1 (next cooldown = 240s, not 120s)
         hub.handle_turn_done(
@@ -15474,7 +18280,8 @@ mod tests {
             TurnDonePayload {
                 turn_id: p2[0].payload.turn_id.clone(),
                 status_code: 0,
-                output: "Prepped joint acceptance replay script and published playbook.".to_string(),
+                output: "Prepped joint acceptance replay script and published playbook."
+                    .to_string(),
                 usage: UsageStats {
                     in_tokens: 100,
                     cached_in_tokens: 0,
@@ -15523,13 +18330,8 @@ mod tests {
             },
             1_011,
         )?;
-        let (in_review, verify_dispatches) = hub.complete_subtask(
-            "n_owner",
-            &st.subtask_id,
-            true,
-            "done".to_string(),
-            1_020,
-        )?;
+        let (in_review, verify_dispatches) =
+            hub.complete_subtask("n_owner", &st.subtask_id, true, "done".to_string(), 1_020)?;
         assert_eq!(in_review.status, SubtaskStatus::InReview);
         assert_eq!(verify_dispatches.len(), 1);
         assert_eq!(verify_dispatches[0].target_node_id, "n_verifier");
@@ -15559,8 +18361,7 @@ mod tests {
     }
 
     #[test]
-    fn recover_blocked_node_restores_quota_exhausted_node_without_restart() -> Result<(), ErrCode>
-    {
+    fn recover_blocked_node_restores_quota_exhausted_node_without_restart() -> Result<(), ErrCode> {
         let hub = HubEngine::new()?;
         hub.create_space(make_space("sp_rec", vec!["n_dp"]))?;
         hub.handle_node_register(make_reg("n_dp"), 1_000)?;
@@ -15621,8 +18422,8 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_weight_prioritizes_primary_nodes_over_light_and_passive_peers() -> Result<(), ErrCode>
-    {
+    fn dispatch_weight_prioritizes_primary_nodes_over_light_and_passive_peers()
+    -> Result<(), ErrCode> {
         let hub = HubEngine::new()?;
         let mut sp = make_space("sp_w", vec!["n_light", "n_primary_a", "n_primary_b"]);
         sp.gov_policy = GovPolicy::Autonomous;
@@ -15632,8 +18433,14 @@ mod tests {
         hub.handle_node_register(make_reg("n_primary_b"), 1_000)?;
 
         assert_eq!(hub.set_node_dispatch_weight("n_light", 15, 1_001)?, 15);
-        assert_eq!(hub.set_node_dispatch_weight("n_primary_a", 160, 1_001)?, 160);
-        assert_eq!(hub.set_node_dispatch_weight("n_primary_b", 150, 1_001)?, 150);
+        assert_eq!(
+            hub.set_node_dispatch_weight("n_primary_a", 160, 1_001)?,
+            160
+        );
+        assert_eq!(
+            hub.set_node_dispatch_weight("n_primary_b", 150, 1_001)?,
+            150
+        );
 
         // Auto-selection for both owner and verifier must pick primary peers over n_light.
         let (owner, verifier) = hub
@@ -15655,7 +18462,8 @@ mod tests {
             1_012,
         )?;
         assert_eq!(
-            hub.select_distinct_verifier("sp_w", "n_primary_a", 1_013).as_deref(),
+            hub.select_distinct_verifier("sp_w", "n_primary_a", 1_013)
+                .as_deref(),
             Some("n_primary_b")
         );
 

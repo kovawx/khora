@@ -35,7 +35,9 @@ pub const DEFAULT_NODE_OUTBOUND_CAPACITY: usize = 256;
 #[derive(Debug, Clone)]
 struct LiveNodeConn {
     conn_id: u64,
+    session_epoch: u64,
     tx: mpsc::Sender<Envelope>,
+    shutdown_tx: Arc<Mutex<Option<oneshot::Sender<()>>>>,
 }
 
 /// Shared application state for `khorad` HTTP and WebSocket handlers.
@@ -55,6 +57,7 @@ pub struct HubState {
     outbound_capacity: usize,
     out_seq: AtomicU64,
     conn_seq: AtomicU64,
+    idempotent_dispatch_lock: Mutex<()>,
 }
 
 pub const PROVISIONED_TOKENS_EXT_NS: &str = "khora.auth";
@@ -124,6 +127,7 @@ impl HubState {
             outbound_capacity: outbound_capacity.max(1),
             out_seq: AtomicU64::new(1),
             conn_seq: AtomicU64::new(1),
+            idempotent_dispatch_lock: Mutex::new(()),
         };
         crate::access::hydrate_access_passes(&state);
         state
@@ -260,13 +264,68 @@ impl HubState {
         conn_id: u64,
         tx: mpsc::Sender<Envelope>,
     ) -> Result<(), ErrCode> {
-        let mut map = self.node_conns.write().map_err(|_| {
-            tracing::error!(node_id, conn_id, "node_conns_rwlock_poisoned");
-            ErrCode::InternalError
-        })?;
-        map.insert(node_id.to_string(), LiveNodeConn { conn_id, tx });
-        tracing::info!(node_id, conn_id, "node_conn_bound");
+        let (shutdown_tx, _shutdown_rx) = oneshot::channel();
+        let epoch = self.engine.next_node_session_epoch(node_id).unwrap_or(1);
+        let _ = self.bind_node_conn_with_fencing(node_id, conn_id, epoch, tx, shutdown_tx)?;
         Ok(())
+    }
+
+    /// Registers a bounded live node WS outbound sender with single-active-executor fencing:
+    /// if `node_id` already has a live connection, immediately triggers its `shutdown_tx` so
+    /// only ONE executor connection can ever be active for a given `node_id`.
+    /// Returns `true` if a superseded connection was evicted.
+    pub fn bind_node_conn_with_fencing(
+        &self,
+        node_id: &str,
+        conn_id: u64,
+        session_epoch: u64,
+        tx: mpsc::Sender<Envelope>,
+        shutdown_tx: oneshot::Sender<()>,
+    ) -> Result<bool, ErrCode> {
+        let prev = {
+            let mut map = self.node_conns.write().map_err(|_| {
+                tracing::error!(node_id, conn_id, "node_conns_rwlock_poisoned");
+                ErrCode::InternalError
+            })?;
+            map.insert(
+                node_id.to_string(),
+                LiveNodeConn {
+                    conn_id,
+                    session_epoch,
+                    tx,
+                    shutdown_tx: Arc::new(Mutex::new(Some(shutdown_tx))),
+                },
+            )
+        };
+        let mut evicted = false;
+        if let Some(old) = prev
+            && old.conn_id != conn_id
+        {
+            evicted = true;
+            if let Ok(mut slot) = old.shutdown_tx.lock()
+                && let Some(tx_close) = slot.take()
+            {
+                let _ = tx_close.send(());
+            }
+            tracing::warn!(
+                node_id,
+                old_conn_id = old.conn_id,
+                old_epoch = old.session_epoch,
+                new_conn_id = conn_id,
+                new_epoch = session_epoch,
+                "node_conn_fenced_superseded_connection"
+            );
+        }
+        tracing::info!(node_id, conn_id, session_epoch, evicted, "node_conn_bound");
+        Ok(evicted)
+    }
+
+    /// Returns `true` iff `(node_id, conn_id)` is still the sole active live connection for `node_id`.
+    #[must_use]
+    pub fn is_active_node_conn(&self, node_id: &str, conn_id: u64) -> bool {
+        self.node_conns
+            .read()
+            .is_ok_and(|map| map.get(node_id).is_some_and(|c| c.conn_id == conn_id))
     }
 
     /// Returns a snapshot of all currently connected live node IDs.
@@ -781,14 +840,25 @@ impl HubState {
                             if let Ok(mut waiters) = self.approval_waiters.lock() {
                                 waiters.remove(&pending.approval_id);
                             }
+                            let timeout_now = self.now_ts();
+                            let denied_or_expired = self
+                                .engine
+                                .security_boundary_manager()
+                                .is_explicitly_denied(node_id, tool_id, &args)
+                                .is_some()
+                                || self
+                                    .engine
+                                    .security_boundary_manager()
+                                    .is_grant_expired(node_id, timeout_now);
                             let timeout_dec = self
                                 .engine
                                 .get_node_security_policy(node_id)
                                 .map(|p| match p.approval_timeout_action {
                                     ApprovalTimeoutAction::AutoAllowAllowlisted
-                                        if p.tool_allowlist
-                                            .iter()
-                                            .any(|t| t.trim().eq_ignore_ascii_case(tool_id)) =>
+                                        if !denied_or_expired
+                                            && p.tool_allowlist.iter().any(|t| {
+                                                t.trim().eq_ignore_ascii_case(tool_id)
+                                            }) =>
                                     {
                                         ApprovalDecision::AllowOnce
                                     }
@@ -837,35 +907,116 @@ impl HubState {
         }
     }
 
-    /// Submits a client `op=201` input through `HubEngine` and delivers `op=202` to the live node.
-    pub fn submit_and_dispatch(
+    /// Submits a client `op=201` input with optional `idempotency_key` deduplication and delivers
+    /// `op=202` to the live node ONLY on initial execution (never duplicating turns on retry).
+    ///
+    /// Separates reservation, transport delivery, and completion:
+    /// - Deterministic pre-transport send failures (`Closed` / `Full` / `NodeUnavailable`) roll
+    ///   back the undelivered turn and mark the key `DeliveryFailed` so a matching retry after
+    ///   node reconnect actually delivers `op=202` once.
+    /// - Once handed to outbound WS transport, the key advances to `Dispatched` (and `Completed`
+    ///   on `TurnDone`). If status persistence fails after send, the key stays `Reserved` so
+    ///   ambiguous deliveries are never blindly replayed or falsely acknowledged.
+    pub fn submit_and_dispatch_idempotent(
         &self,
         from_id: &str,
         input: ClientInputPayload,
-    ) -> Result<DispatchInstruction, ErrCode> {
+        dispatch_key: Option<&str>,
+    ) -> Result<khora_core::IdempotentDispatchOutcome<DispatchInstruction>, ErrCode> {
         let now_ts = self.now_ts();
-        let dispatch = self.engine.submit_client_input(from_id, input, now_ts)?;
-        if let Err(err) = self.send_dispatch(&dispatch) {
+        let clean_key = dispatch_key.map(str::trim).filter(|s| !s.is_empty());
+        if let Some(key) = clean_key {
+            let _guard = self
+                .idempotent_dispatch_lock
+                .lock()
+                .map_err(|_| ErrCode::InternalError)?;
+            let out = self
+                .engine
+                .reserve_client_input_dispatch(from_id, input, key, now_ts)?;
+            if let Some(ref dispatch) = out.dispatch {
+                if let Err(err) = self.send_dispatch(dispatch) {
+                    tracing::warn!(
+                        node_id = %dispatch.target_node_id,
+                        turn_id = %dispatch.payload.turn_id,
+                        err_code = err as u16,
+                        "turn_dispatch_delivery_failed_marking_retryable_and_disconnected"
+                    );
+                    if let Err(rb_err) = self.engine.mark_dispatch_delivery_failed(
+                        key,
+                        &dispatch.target_node_id,
+                        &dispatch.payload.turn_id,
+                        now_ts,
+                    ) {
+                        tracing::warn!(
+                            node_id = %dispatch.target_node_id,
+                            turn_id = %dispatch.payload.turn_id,
+                            err_code = rb_err as u16,
+                            "dispatch_delivery_failed_rollback_error"
+                        );
+                    }
+                    if let Err(disc_err) = self.engine.handle_node_disconnect(
+                        &dispatch.target_node_id,
+                        ReasonCode::HeartbeatTimeout,
+                        now_ts,
+                    ) {
+                        tracing::warn!(
+                            node_id = %dispatch.target_node_id,
+                            err_code = disc_err as u16,
+                            "disconnect_fallback_failed"
+                        );
+                    }
+                    return Err(err);
+                }
+                self.engine.mark_dispatch_delivered(key, now_ts)?;
+            }
+            return Ok(out);
+        }
+
+        let disp = self.engine.submit_client_input(from_id, input, now_ts)?;
+        let tid = disp.payload.turn_id.clone();
+        let nid = disp.target_node_id.clone();
+        let sid = disp.payload.space_id.clone();
+        if let Err(err) = self.send_dispatch(&disp) {
             tracing::warn!(
-                node_id = %dispatch.target_node_id,
-                turn_id = %dispatch.payload.turn_id,
+                node_id = %disp.target_node_id,
+                turn_id = %disp.payload.turn_id,
                 err_code = err as u16,
                 "turn_dispatch_delivery_failed_marking_disconnected"
             );
+            let _ = self
+                .engine
+                .mark_dispatch_delivery_failed("", &nid, &tid, now_ts);
             if let Err(disc_err) = self.engine.handle_node_disconnect(
-                &dispatch.target_node_id,
+                &disp.target_node_id,
                 ReasonCode::HeartbeatTimeout,
                 now_ts,
             ) {
                 tracing::warn!(
-                    node_id = %dispatch.target_node_id,
+                    node_id = %disp.target_node_id,
                     err_code = disc_err as u16,
                     "disconnect_fallback_failed"
                 );
             }
             return Err(err);
         }
-        Ok(dispatch)
+        Ok(khora_core::IdempotentDispatchOutcome {
+            dispatch: Some(disp),
+            turn_id: tid,
+            node_id: Some(nid),
+            space_id: Some(sid),
+            idempotent_replay: false,
+        })
+    }
+
+    /// Submits a client `op=201` input through `HubEngine` and delivers `op=202` to the live node.
+    pub fn submit_and_dispatch(
+        &self,
+        from_id: &str,
+        input: ClientInputPayload,
+    ) -> Result<DispatchInstruction, ErrCode> {
+        self.submit_and_dispatch_idempotent(from_id, input, None)?
+            .dispatch
+            .ok_or(ErrCode::InternalError)
     }
 
     /// Attempts to forward any auto-handed-off turns to live peer nodes.
@@ -1293,6 +1444,187 @@ impl HubState {
         let dispatched = dispatches.len();
         self.forward_handoffs(&dispatches);
         Ok((cancelled_ids, dispatched))
+    }
+
+    /// Phase 1 of P0-1 targeted single-turn recovery: validates evidence, live connection, and
+    /// targeted-recovery capability, then delivers `op=107` (`action="recover_turn"`, explicit
+    /// `target_turn_id`, `recovery_request_id`, `expected_progress_seq` — NEVER abusing
+    /// `source_commit`). Occupancy is NOT released until explicit Phase 2 node confirmation
+    /// (`confirm_stalled_turn_recovery`).
+    #[allow(clippy::too_many_arguments)]
+    pub fn recover_stalled_turn(
+        &self,
+        actor_id: &str,
+        node_id: &str,
+        turn_id: &str,
+        expected_progress_seq: Option<u64>,
+        note: Option<&str>,
+        reset_subtask: bool,
+        now_ts: i64,
+    ) -> Result<(khora_core::TurnRecoveryResult, usize), ErrCode> {
+        let connected = self.is_node_connected(node_id);
+        let (pending_opt, result) = self.engine.request_stalled_turn_recovery(
+            actor_id,
+            node_id,
+            turn_id,
+            expected_progress_seq,
+            note,
+            reset_subtask,
+            connected,
+            now_ts,
+        )?;
+        if let Some(pending) = pending_opt {
+            let ctrl_payload = json!({
+                "node_id": node_id,
+                "command_id": format!("recover:{}:{}", turn_id, pending.recovery_request_id),
+                "action": "recover_turn",
+                "target_turn_id": turn_id,
+                "recovery_request_id": pending.recovery_request_id,
+                "expected_progress_seq": pending.expected_progress_seq,
+                "allow_source_build": false,
+                "force": false,
+            });
+            if self
+                .send_node_envelope(node_id, OpCode::NodeControl, &ctrl_payload)
+                .is_err()
+            {
+                let failed = self.engine.mark_recovery_delivery_failed(
+                    actor_id,
+                    node_id,
+                    turn_id,
+                    &pending.recovery_request_id,
+                    now_ts,
+                )?;
+                self.emit_webhook_event(
+                    "agent_notify_human",
+                    format!("Turn {turn_id} on {node_id} recovery delivery failed"),
+                    format!("outcome={}", failed.outcome as u8),
+                    json!({
+                        "kind": "turn_recovery_escalated",
+                        "node_id": node_id,
+                        "turn_id": turn_id,
+                        "outcome": failed.outcome,
+                        "command_exit_code": failed.command_exit_code,
+                        "decision_basis": failed.audit.decision_basis,
+                    }),
+                );
+                return Ok((failed, 0));
+            }
+            return Ok((result, 0));
+        }
+
+        if result.escalated_to_human {
+            self.emit_webhook_event(
+                "agent_notify_human",
+                format!("Turn {turn_id} on {node_id} escalated to human verification"),
+                format!("outcome={}", result.outcome as u8),
+                json!({
+                    "kind": "turn_recovery_escalated",
+                    "node_id": node_id,
+                    "turn_id": turn_id,
+                    "outcome": result.outcome,
+                    "command_exit_code": result.command_exit_code,
+                    "decision_basis": result.audit.decision_basis,
+                }),
+            );
+        }
+        Ok((result, 0))
+    }
+
+    /// Phase 2 of P0-1 targeted single-turn recovery: processes explicit node confirmation
+    /// (`RecoveryConfirmationCode::TargetStopped`, `AbortedNewProgress`, etc.) and releases
+    /// occupancy + unlocks downstream ONLY on confirmed `TargetStopped`.
+    pub fn confirm_stalled_turn_recovery(
+        &self,
+        actor_id: &str,
+        node_id: &str,
+        conf: &khora_core::TurnRecoveryConfirmation,
+        now_ts: i64,
+    ) -> Result<(khora_core::TurnRecoveryResult, usize), ErrCode> {
+        let (result, dispatches) = self
+            .engine
+            .confirm_stalled_turn_recovery(actor_id, node_id, conf, now_ts)?;
+        if result.escalated_to_human {
+            self.emit_webhook_event(
+                "agent_notify_human",
+                format!(
+                    "Turn {} on {node_id} recovery unconfirmed; escalated to human",
+                    conf.target_turn_id
+                ),
+                format!("outcome={}", result.outcome as u8),
+                json!({
+                    "kind": "turn_recovery_escalated",
+                    "node_id": node_id,
+                    "turn_id": conf.target_turn_id,
+                    "recovery_request_id": conf.recovery_request_id,
+                    "outcome": result.outcome,
+                    "command_exit_code": result.command_exit_code,
+                    "decision_basis": result.audit.decision_basis,
+                }),
+            );
+        }
+        let dispatched = dispatches.len();
+        self.forward_handoffs(&dispatches);
+        Ok((result, dispatched))
+    }
+
+    /// Expires pending two-phase recovery requests that timed out waiting for explicit node
+    /// confirmation, keeping turn occupancy held and notifying human operators at most once.
+    pub fn sweep_timed_out_recoveries(&self, now_ts: i64) -> Result<usize, ErrCode> {
+        let expired = self.engine.sweep_timed_out_recoveries(now_ts)?;
+        let count = expired.len();
+        for item in expired {
+            self.emit_webhook_event(
+                "agent_notify_human",
+                format!(
+                    "Turn {} on {} recovery confirmation timed out; escalated to human",
+                    item.turn_id, item.node_id
+                ),
+                format!("outcome={}", item.outcome as u8),
+                json!({
+                    "kind": "turn_recovery_confirm_timeout",
+                    "node_id": item.node_id,
+                    "turn_id": item.turn_id,
+                    "recovery_request_id": item.recovery_request_id,
+                    "outcome": item.outcome,
+                    "command_exit_code": item.command_exit_code,
+                    "decision_basis": item.audit.decision_basis,
+                }),
+            );
+        }
+        Ok(count)
+    }
+
+    /// P0-1 evidence-aware execution stall sweep: expires any timed-out recovery confirmations
+    /// and emits at most one alert per stuck turn, with zero alerts on silent long builds,
+    /// approval waits, or sleep-wake grace.
+    pub fn sweep_execution_stalls(&self, now_ts: i64) -> Result<usize, ErrCode> {
+        let _ = self.sweep_timed_out_recoveries(now_ts)?;
+        let alerts = self.engine.sweep_execution_stalls(now_ts)?;
+        let count = alerts.len();
+        for alert in alerts {
+            self.emit_webhook_event(
+                "agent_notify_human",
+                format!(
+                    "Execution alert: {} turn {} (activity={})",
+                    alert.node_id, alert.turn_id, alert.activity as u8
+                ),
+                format!("rule_code={}", alert.decision_basis.rule_code as u16),
+                json!({
+                    "kind": "execution_stall_alert",
+                    "node_id": alert.node_id,
+                    "turn_id": alert.turn_id,
+                    "space_id": alert.space_id,
+                    "activity": alert.activity,
+                    "silent_sec": alert.silent_sec,
+                    "command_exit_code": alert.command_exit_code,
+                    "sufficient_evidence_for_recovery": alert.sufficient_evidence_for_recovery,
+                    "escalated_to_human": alert.escalated_to_human,
+                    "decision_basis": alert.decision_basis,
+                }),
+            );
+        }
+        Ok(count)
     }
 
     /// Runs the built-in 0-Token turn-stall watchdog and dispatches outbound webhooks when any

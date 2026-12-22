@@ -110,6 +110,8 @@ struct SpacePostArgs {
     #[serde(default)]
     turn_id: Option<String>,
     content: String,
+    #[serde(default)]
+    idempotency_key: Option<String>,
 }
 
 #[derive(Debug)]
@@ -362,10 +364,30 @@ pub async fn handle_mcp_post(
     headers: HeaderMap,
     body: Bytes,
 ) -> Result<Response, ApiError> {
-    let principal = state
+    let principal = match state
         .tokens()
         .authorize(&headers, &[TokenRole::Node, TokenRole::Admin])
-        .map_err(ApiError)?;
+    {
+        Ok(p) => p,
+        Err(code) => {
+            state.engine().record_security_audit(
+                "anonymous_or_invalid",
+                khora_core::AuditActorRoleCode::System,
+                "endpoint:/v1/mcp",
+                "token_auth",
+                if code == ErrCode::AuthInvalid {
+                    khora_core::SecurityDecisionCode::ExpiredReject
+                } else {
+                    khora_core::SecurityDecisionCode::Deny
+                },
+                khora_core::SecurityExecResultCode::BlockedNotExecuted,
+                Some(code),
+                json!({ "endpoint": "/v1/mcp" }),
+                state.now_ts(),
+            );
+            return Err(ApiError(code));
+        }
+    };
 
     let req: JsonRpcRequest = match serde_json::from_slice(&body) {
         Ok(parsed) => parsed,
@@ -452,6 +474,35 @@ pub async fn handle_mcp_post(
                         detail = err.detail.as_deref().unwrap_or(""),
                         "mcp_tool_call_failed"
                     );
+                    if matches!(
+                        err.err_code,
+                        ErrCode::PermissionDenied
+                            | ErrCode::SpaceNotFoundOrNotMember
+                            | ErrCode::MemScopeForbidden
+                    ) {
+                        state.engine().record_security_audit(
+                            &principal.id,
+                            if principal.role == TokenRole::Admin {
+                                khora_core::AuditActorRoleCode::Admin
+                            } else {
+                                khora_core::AuditActorRoleCode::Node
+                            },
+                            &format!("mcp:{}", call.name),
+                            "mcp_tool_call",
+                            if matches!(
+                                err.err_code,
+                                ErrCode::SpaceNotFoundOrNotMember | ErrCode::MemScopeForbidden
+                            ) {
+                                khora_core::SecurityDecisionCode::CrossSpaceDeny
+                            } else {
+                                khora_core::SecurityDecisionCode::Deny
+                            },
+                            khora_core::SecurityExecResultCode::BlockedNotExecuted,
+                            Some(err.err_code),
+                            json!({ "tool": call.name, "err_code": err.err_code as u16 }),
+                            state.now_ts(),
+                        );
+                    }
                     build_tool_error(err.err_code, err.detail.as_deref())
                 }
             };
@@ -632,15 +683,22 @@ async fn dispatch_tool(
         "khora_space_post" => {
             let args: SpacePostArgs = serde_json::from_value(arguments)
                 .map_err(|e| McpToolError::invalid(format!("invalid khora_space_post args: {e}")))?;
-            let event_id = state.engine().post_space_event(
-                &principal.id,
-                principal.role,
-                &args.space_id,
-                args.turn_id,
-                args.content,
-                now_ts,
-            )?;
-            Ok(json!({ "event_id": event_id, "ts": now_ts }))
+            let (event_id, idempotent_replay, business_executions) =
+                state.engine().post_space_event_idempotent(
+                    &principal.id,
+                    principal.role,
+                    &args.space_id,
+                    args.turn_id,
+                    args.content,
+                    args.idempotency_key.as_deref(),
+                    now_ts,
+                )?;
+            Ok(json!({
+                "event_id": event_id,
+                "idempotent_replay": idempotent_replay,
+                "business_executions": business_executions,
+                "ts": now_ts
+            }))
         }
         "khora_mem_search" => {
             let req = parse_mem_search_req(&arguments).map_err(McpToolError::invalid)?;
@@ -961,7 +1019,8 @@ fn tool_definitions() -> Value {
                 "properties": {
                     "space_id": { "type": "string" },
                     "turn_id": { "type": "string" },
-                    "content": { "type": "string" }
+                    "content": { "type": "string" },
+                    "idempotency_key": { "type": "string" }
                 },
                 "required": ["space_id", "content"],
                 "additionalProperties": false
@@ -1110,7 +1169,8 @@ fn tool_definitions() -> Value {
                         "type": "array",
                         "items": { "type": "string" }
                     },
-                    "expect_reply": { "type": "boolean" }
+                    "expect_reply": { "type": "boolean" },
+                    "idempotency_key": { "type": "string" }
                 },
                 "required": ["content"],
                 "additionalProperties": false
