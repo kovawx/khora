@@ -212,7 +212,10 @@ async fn setup_engine_with_node(
 
 #[tokio::test]
 async fn p0_1_execution_states_zero_false_kills_targeted_recovery_and_hash_invariance() {
-    let base_ts = 1_797_900_000_i64;
+    let base_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("system clock")
+        .as_secs() as i64;
     let (engine, state, app, _host_port, _server) =
         setup_engine_with_node("n_worker_win", PROTOCOL_CAP_TARGETED_TURN_RECOVERY, base_ts).await;
 
