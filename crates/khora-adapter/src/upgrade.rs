@@ -527,8 +527,13 @@ impl PreparedHandover {
             .current_exe
             .with_extension(format!("rejected-{digest}"))
             != self.quarantine
-            || self.backup_exe.exists()
         {
+            return Err("handover_conflict".into());
+        }
+        // On Windows, the old parent process locks `<exe>.prev` while exiting after a successful
+        // upgrade, leaving a stale `.prev` file behind once exited. Reclaim an unlocked stale
+        // backup before reporting a live handover conflict.
+        if self.backup_exe.exists() && fs::remove_file(&self.backup_exe).is_err() {
             return Err("handover_conflict".into());
         }
         atomic_swap_binary(&self.current_exe, &self.staging, &self.backup_exe)
@@ -834,6 +839,55 @@ mod tests {
 
         rollback_binary(&cur, &bak)?;
         assert_eq!(fs::read(&cur)?, b"v1");
+        fs::remove_dir_all(&dir)?;
+        Ok(())
+    }
+
+    #[test]
+    fn consecutive_install_reclaims_unlocked_prev_backup() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = env::temp_dir().join(format!(
+            "khora_upg_consec_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir)?;
+        let cur = dir.join("khora-adapter.exe");
+        let stg = dir.join("khora-adapter.new");
+        let bak = backup_path_for(&cur);
+
+        // Simulate state after Upgrade #1 on Windows: v2 is current, stale unlocked v1 `.prev` remains.
+        fs::write(&cur, b"v2-binary")?;
+        fs::write(&bak, b"v1-stale-backup")?;
+        fs::write(&stg, b"v3-binary")?;
+        let digest = sha256_hex(b"v3-binary");
+        let handover = PreparedHandover {
+            staging: stg.clone(),
+            quarantine: cur.with_extension(format!("rejected-{digest}")),
+            current_exe: cur.clone(),
+            backup_exe: bak.clone(),
+            from_version: "0.2.0".to_string(),
+            to_version: "0.3.0".to_string(),
+            method: "github_release".to_string(),
+            command_id: Some("cmd_2".to_string()),
+        };
+
+        // Upgrade #2 must reclaim the unlocked stale `.prev` and install v3 cleanly.
+        handover.install()?;
+        assert_eq!(fs::read(&cur)?, b"v3-binary");
+        assert_eq!(fs::read(&bak)?, b"v2-binary");
+
+        // Mismatched quarantine digest must still return handover_conflict.
+        fs::write(&stg, b"v4-tampered")?;
+        assert!(matches!(
+            handover.install(),
+            Err(ref msg) if msg == "handover_conflict"
+        ));
+
+        drop(handover);
         fs::remove_dir_all(&dir)?;
         Ok(())
     }

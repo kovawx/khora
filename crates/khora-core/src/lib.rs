@@ -1,16 +1,29 @@
 //! Headless Khora world kernel: lifecycle state machine, permission gates, budget guards,
 //! node registry, space manager, and real-time event bus.
 
+pub mod delivery;
 pub mod event_bus;
 pub mod execution;
 pub mod flow_router;
 pub mod hub;
 pub mod node_registry;
 pub mod reliability;
+pub mod scheduling;
 pub mod security_boundary;
 pub mod space_manager;
 pub mod supervisor;
 pub mod tools;
+
+pub use delivery::{
+    ArtifactEvidenceRef, AttemptVerificationRecord, CheckpointResumePlan, CheckpointStep,
+    CheckpointStepSpec, CheckpointStepStatus, CommandEvidence, ConfirmCheckpointStepRequest,
+    DeliveryAttemptRecord, DeliveryLifecycleState, DeliveryTracker, DevCompletionStage,
+    EvidenceFailureReason, EvidenceValidationResult, IndependentVerificationStage, MergeStage,
+    RecordDeliveryEvidenceRequest, ReleaseStage, StepResumeAction, StepResumeDecision,
+    SubtaskCheckpointPlan, SubtaskDeliveryLedger, SubtaskDeliveryReport, VerificationStageStatus,
+    VerificationVerdict, WORLD_DELIVERY_CHECKPOINTS_EXT_NS, WORLD_DELIVERY_EVIDENCE_EXT_NS,
+    WORLD_DELIVERY_LIFECYCLE_EXT_NS,
+};
 
 pub use event_bus::{DEFAULT_EVENT_BUS_CAPACITY, EventBus, HubEvent};
 pub use execution::{
@@ -33,18 +46,18 @@ pub use hub::{
     WORLD_ACCESS_EXT_NS, WORLD_ARTIFACTS_EXT_NS, WORLD_FOLLOWUPS_EXT_NS, WORLD_GOAL_BUDGETS_EXT_NS,
     WORLD_GUARDRAILS_EXT_NS, WORLD_IDENTITIES_EXT_NS, WORLD_MANIFEST_EXT_NS, WORLD_OBJECTS_EXT_NS,
     WORLD_PLACEMENT_EXT_NS, WORLD_RETENTION_EXT_NS, WORLD_RULE_ACTOR_ID, WORLD_SKILLS_EXT_NS,
-    WORLD_STIMULUS_ACTOR_ID,
-    WORLD_SUBTASK_PROGRESS_EXT_NS, WORLD_TOOL_ARTIFACT_GET, WORLD_TOOL_ARTIFACT_LIST,
-    WORLD_TOOL_ARTIFACT_PUT, WORLD_TOOL_CONVENE_MEETING, WORLD_TOOL_DISMISS_MEETING,
-    WORLD_TOOL_EVOLVE_SELF, WORLD_TOOL_EXPRESS_ACTION, WORLD_TOOL_GOAL_ADD_SUBTASK,
-    WORLD_TOOL_GOAL_CREATE, WORLD_TOOL_GOAL_STATUS, WORLD_TOOL_HANDOFF, WORLD_TOOL_INNER_THOUGHT,
-    WORLD_TOOL_MEM_SEARCH, WORLD_TOOL_MEM_WRITE, WORLD_TOOL_MOVE_SPACE, WORLD_TOOL_NOTIFY_HUMAN,
-    WORLD_TOOL_SCHEDULE_CANCEL, WORLD_TOOL_SCHEDULE_LIST, WORLD_TOOL_SCHEDULE_TASK,
-    WORLD_TOOL_SCHEDULE_UPDATE, WORLD_TOOL_SKILL_PUBLISH, WORLD_TOOL_SKILL_SEARCH,
-    WORLD_TOOL_SPACE_POST, WORLD_TOOL_SPEAK, WORLD_TOOL_STEP_ASIDE, WORLD_TOOL_SUBTASK_CLAIM,
-    WORLD_TOOL_SUBTASK_COMPLETE, WORLD_TOOL_SUBTASK_PROGRESS, WORLD_TOOL_SUBTASK_VERIFY,
-    WORLD_TOOL_UPDATE_RELATION, WORLD_TOOL_WORLD_INTERACT, WORLD_TOOL_WORLD_OBSERVE,
-    WORLD_WEBHOOKS_EXT_NS, default_guest_allowed_tools, is_system_service_actor,
+    WORLD_STIMULUS_ACTOR_ID, WORLD_SUBTASK_PROGRESS_EXT_NS, WORLD_TOOL_ARTIFACT_GET,
+    WORLD_TOOL_ARTIFACT_LIST, WORLD_TOOL_ARTIFACT_PUT, WORLD_TOOL_CONVENE_MEETING,
+    WORLD_TOOL_DISMISS_MEETING, WORLD_TOOL_EVOLVE_SELF, WORLD_TOOL_EXPRESS_ACTION,
+    WORLD_TOOL_GOAL_ADD_SUBTASK, WORLD_TOOL_GOAL_CREATE, WORLD_TOOL_GOAL_STATUS,
+    WORLD_TOOL_HANDOFF, WORLD_TOOL_INNER_THOUGHT, WORLD_TOOL_MEM_SEARCH, WORLD_TOOL_MEM_WRITE,
+    WORLD_TOOL_MOVE_SPACE, WORLD_TOOL_NOTIFY_HUMAN, WORLD_TOOL_SCHEDULE_CANCEL,
+    WORLD_TOOL_SCHEDULE_LIST, WORLD_TOOL_SCHEDULE_TASK, WORLD_TOOL_SCHEDULE_UPDATE,
+    WORLD_TOOL_SKILL_PUBLISH, WORLD_TOOL_SKILL_SEARCH, WORLD_TOOL_SPACE_POST, WORLD_TOOL_SPEAK,
+    WORLD_TOOL_STEP_ASIDE, WORLD_TOOL_SUBTASK_CLAIM, WORLD_TOOL_SUBTASK_COMPLETE,
+    WORLD_TOOL_SUBTASK_PROGRESS, WORLD_TOOL_SUBTASK_VERIFY, WORLD_TOOL_UPDATE_RELATION,
+    WORLD_TOOL_WORLD_INTERACT, WORLD_TOOL_WORLD_OBSERVE, WORLD_WEBHOOKS_EXT_NS,
+    default_guest_allowed_tools, is_system_service_actor,
 };
 pub use khora_memory::{
     DecayConfig, NamespaceStorageStat, RuleConsolidator, SleepConsolidator, StoragePruneReport,
@@ -62,6 +75,13 @@ pub use reliability::{
     SideEffectReserveOutcome, SideEffectReserveRequest, SideEffectStatus, TURN_RECEIPTS_EXT_KEY,
     TURN_SEQ_EXT_KEY, TurnReceipt, compute_client_input_digest, parse_persisted_dispatch_keys,
     parse_turn_seq_from_id,
+};
+pub use scheduling::{
+    BilledTurnRecord, CostReconciliationCheck, GoalSchedulingCostReport, NodeSchedulingCostSummary,
+    PricingStatus, SCHEDULING_COST_LEDGER_KEY, SchedulingCostSnapshot, SchedulingCostTracker,
+    SchedulingDecision, SchedulingDeferReason, SchedulingOutcomeKind, TaskSchedulingCostSummary,
+    TurnCostEstimate, WORLD_SCHEDULING_COST_EXT_NS, classify_pricing_tier,
+    compute_uncached_input_tokens, evaluate_turn_cost, is_pricing_known,
 };
 pub use security_boundary::{
     AuditActorRoleCode, ModelBoundaryVerdict, SECURITY_AUDIT_EXT_KEY, SECURITY_AUDIT_EXT_NS,

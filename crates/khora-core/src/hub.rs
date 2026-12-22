@@ -34,6 +34,14 @@ use khora_proto::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
+use crate::delivery::{
+    AttemptVerificationRecord, CheckpointResumePlan, CheckpointStepSpec,
+    ConfirmCheckpointStepRequest, DeliveryAttemptRecord, DeliveryLifecycleState, DeliveryTracker,
+    EvidenceValidationResult, RecordDeliveryEvidenceRequest, SubtaskCheckpointPlan,
+    SubtaskDeliveryLedger, SubtaskDeliveryReport, VerificationStageStatus, VerificationVerdict,
+    WORLD_DELIVERY_CHECKPOINTS_EXT_NS, WORLD_DELIVERY_EVIDENCE_EXT_NS,
+    WORLD_DELIVERY_LIFECYCLE_EXT_NS,
+};
 use crate::event_bus::EventBus;
 use crate::execution::{
     ExecutionStallAlert, ExecutionTelemetry, ExecutionTracker, NodeExecutionView,
@@ -50,6 +58,11 @@ use crate::reliability::{
     SideEffectHumanResolution, SideEffectRecord, SideEffectReserveOutcome,
     SideEffectReserveRequest, TURN_RECEIPTS_EXT_KEY, TURN_SEQ_EXT_KEY, TurnReceipt,
     compute_client_input_digest, parse_persisted_dispatch_keys, parse_turn_seq_from_id,
+};
+use crate::scheduling::{
+    GoalSchedulingCostReport, SCHEDULING_COST_LEDGER_KEY, SchedulingCostSnapshot,
+    SchedulingCostTracker, SchedulingDeferReason, TurnCostEstimate, WORLD_SCHEDULING_COST_EXT_NS,
+    classify_pricing_tier, evaluate_turn_cost, is_pricing_known,
 };
 use crate::security_boundary::{
     AuditActorRoleCode, ModelBoundaryVerdict, SECURITY_AUDIT_EXT_KEY, SECURITY_AUDIT_EXT_NS,
@@ -101,8 +114,12 @@ pub struct GoalFollowupItem {
     pub created_at: i64,
 }
 
+const fn default_cost_complete_true() -> bool {
+    true
+}
+
 /// Per-goal cost guardrail configuration and live accumulated spend (`world.goal_budgets/<goal_id>`).
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GoalBudgetState {
     pub goal_id: String,
     #[serde(default)]
@@ -114,11 +131,35 @@ pub struct GoalBudgetState {
     #[serde(default)]
     pub turns: u64,
     #[serde(default)]
+    pub unknown_price_turns: u64,
+    #[serde(default)]
+    pub unknown_price_tokens: u64,
+    #[serde(default = "default_cost_complete_true")]
+    pub cost_complete: bool,
+    #[serde(default)]
     pub soft_alerted: bool,
     #[serde(default)]
     pub hard_paused: bool,
     #[serde(default)]
     pub updated_at: i64,
+}
+
+impl Default for GoalBudgetState {
+    fn default() -> Self {
+        Self {
+            goal_id: String::new(),
+            soft_usd: 0.0,
+            hard_usd: 0.0,
+            spent_usd: 0.0,
+            turns: 0,
+            unknown_price_turns: 0,
+            unknown_price_tokens: 0,
+            cost_complete: true,
+            soft_alerted: false,
+            hard_paused: false,
+            updated_at: 0,
+        }
+    }
 }
 
 /// Engine-enforced sandbox rules for temporary external guest agent passes (`khg_*`).
@@ -515,6 +556,8 @@ pub struct HubEngine {
     flows: FlowRouter,
     execution: ExecutionTracker,
     reliability: ReliabilityLedger,
+    delivery: DeliveryTracker,
+    scheduling: SchedulingCostTracker,
     security_boundary: SecurityBoundaryManager,
     memory: Arc<Mutex<SqliteMemoryStore>>,
     consolidator: Arc<dyn SleepConsolidator>,
@@ -620,6 +663,8 @@ impl HubEngine {
             flows: FlowRouter::new(),
             execution: ExecutionTracker::new(),
             reliability: ReliabilityLedger::new(),
+            delivery: DeliveryTracker::new(),
+            scheduling: SchedulingCostTracker::new(),
             security_boundary: SecurityBoundaryManager::new(),
             memory: Arc::new(Mutex::new(store)),
             consolidator: Arc::new(RuleConsolidator::default()),
@@ -1163,6 +1208,8 @@ impl HubEngine {
 
         // Hydrate P0-1/P0-2/P0-3 durable reliability & security boundary ledgers from SQLite.
         self.hydrate_reliability_and_security_ledgers();
+        // Hydrate P1-1/P1-2/P1-3 delivery checkpoints, evidence, lifecycle & scheduling/cost ledgers.
+        self.hydrate_p1_delivery_and_scheduling_ledgers();
 
         Ok(())
     }
@@ -1444,11 +1491,7 @@ impl HubEngine {
 
     /// Runs a 0-Token storage retention & garbage-collection sweep using the active policy.
     /// Automatically protects artifact keys linked to active (`InProgress` / `Active`) goals.
-    pub fn prune_storage(
-        &self,
-        now_ts: i64,
-        vacuum: bool,
-    ) -> Result<StoragePruneReport, ErrCode> {
+    pub fn prune_storage(&self, now_ts: i64, vacuum: bool) -> Result<StoragePruneReport, ErrCode> {
         let policy = self.get_retention_policy();
         let mut protected_keys = HashSet::new();
         {
@@ -1941,7 +1984,12 @@ impl HubEngine {
         } else {
             root.remove(node_id);
         }
-        let _ = self.put_ext_doc(WORLD_IDENTITIES_EXT_NS, "default", Value::Object(root), now_ts)?;
+        let _ = self.put_ext_doc(
+            WORLD_IDENTITIES_EXT_NS,
+            "default",
+            Value::Object(root),
+            now_ts,
+        )?;
         Ok(cleaned)
     }
 
@@ -2955,6 +3003,24 @@ impl HubEngine {
             // dispatches and emit a single alert so one runaway goal never exhausts the daily budget.
             let mut goal_budget = self.get_goal_budget(&goal.goal_id);
             if goal_budget.hard_usd > 0.0 && goal_budget.spent_usd >= goal_budget.hard_usd {
+                for st in &subtasks {
+                    if st.status == SubtaskStatus::Ready {
+                        self.record_scheduling_defer(
+                            &goal.goal_id,
+                            &st.subtask_id,
+                            SchedulingDeferReason::GoalBudgetExceeded {
+                                goal_id: goal.goal_id.clone(),
+                                spent_usd: goal_budget.spent_usd,
+                                hard_usd: goal_budget.hard_usd,
+                            },
+                            format!(
+                                "goal_budget_exceeded: spent_usd={:.4} >= hard_usd={:.4}",
+                                goal_budget.spent_usd, goal_budget.hard_usd
+                            ),
+                            now_ts,
+                        );
+                    }
+                }
                 if !goal_budget.hard_paused {
                     goal_budget.hard_paused = true;
                     goal_budget.updated_at = now_ts;
@@ -3090,11 +3156,12 @@ impl HubEngine {
                                     })
                             })
                     });
-                    let turn_held_in_reliability = st.active_turn_id.as_deref().is_some_and(|tid| {
-                        self.reliability.get_in_flight(tid).is_some()
-                            || self.reliability.has_frozen_side_effect_for_turn(tid)
-                            || self.reliability.has_frozen_dispatch_for_turn(tid)
-                    });
+                    let turn_held_in_reliability =
+                        st.active_turn_id.as_deref().is_some_and(|tid| {
+                            self.reliability.get_in_flight(tid).is_some()
+                                || self.reliability.has_frozen_side_effect_for_turn(tid)
+                                || self.reliability.has_frozen_dispatch_for_turn(tid)
+                        });
                     if !owner_alive_on_turn && !turn_held_in_reliability {
                         let prev_owner = st.owner_node_id.clone();
                         let owner_unhealthy = prev_owner.as_deref().is_some_and(|owner_id| {
@@ -3150,11 +3217,12 @@ impl HubEngine {
                                 })
                             })
                         });
-                    let turn_held_in_reliability = st.active_turn_id.as_deref().is_some_and(|tid| {
-                        self.reliability.get_in_flight(tid).is_some()
-                            || self.reliability.has_frozen_side_effect_for_turn(tid)
-                            || self.reliability.has_frozen_dispatch_for_turn(tid)
-                    });
+                    let turn_held_in_reliability =
+                        st.active_turn_id.as_deref().is_some_and(|tid| {
+                            self.reliability.get_in_flight(tid).is_some()
+                                || self.reliability.has_frozen_side_effect_for_turn(tid)
+                                || self.reliability.has_frozen_dispatch_for_turn(tid)
+                        });
                     if !verifier_alive_on_turn && !turn_held_in_reliability {
                         st.active_turn_id = None;
                         st.updated_at = now_ts;
@@ -3171,9 +3239,12 @@ impl HubEngine {
                     if deps_done {
                         st.status = SubtaskStatus::Ready;
                         st.updated_at = now_ts;
+                        self.scheduling.mark_subtask_ready(&st.subtask_id, now_ts);
                         let mut store = self.lock_memory()?;
                         store.upsert_subtask(st)?;
                     }
+                } else if st.status == SubtaskStatus::Ready {
+                    self.scheduling.mark_subtask_ready(&st.subtask_id, now_ts);
                 }
 
                 if st.status == SubtaskStatus::Running {
@@ -3190,31 +3261,124 @@ impl HubEngine {
         // work closes out and unlocks downstream DAG stages first. Never stack onto a `Busy` node.
         for (goal, subtasks) in &mut active_boards {
             for st in subtasks.iter_mut() {
-                if st.status == SubtaskStatus::InReview
-                    && st.active_turn_id.is_none()
-                    && let Some(ref verifier) = st.verifier_node_id
-                    && self.nodes.is_node_free_for_goal_turn(verifier, allow_wake)
-                    && let Ok(dispatch) =
-                        self.dispatch_subtask_verification(goal, st, verifier, now_ts)
+                if st.status != SubtaskStatus::InReview || st.active_turn_id.is_some() {
+                    continue;
+                }
+                // If an `InReview` subtask was parked waiting for any qualified distinct verifier
+                // (e.g. `require_independent_verify = true` when no peer was online), late-bind now.
+                if st.verifier_node_id.is_none()
+                    && let Some(ref owner) = st.owner_node_id
+                    && let Some(late_v) = self.select_distinct_verifier(&st.space_id, owner, now_ts)
                 {
-                    st.active_turn_id = Some(dispatch.payload.turn_id.clone());
+                    st.verifier_node_id = Some(late_v);
                     st.updated_at = now_ts;
-                    let mut store = self.lock_memory()?;
-                    store.upsert_subtask(st)?;
-                    outcome.dispatches.push(dispatch);
+                    {
+                        let mut store = self.lock_memory()?;
+                        store.upsert_subtask(st)?;
+                    }
+                }
+                if let Some(ref verifier) = st.verifier_node_id {
+                    if st.owner_node_id.as_deref() == Some(verifier.as_str()) {
+                        self.record_scheduling_defer(
+                            &goal.goal_id,
+                            &st.subtask_id,
+                            SchedulingDeferReason::NoQualifiedVerifier,
+                            "author_cannot_self_verify: waiting for distinct verifier".to_string(),
+                            now_ts,
+                        );
+                        continue;
+                    }
+                    if self.nodes.is_node_free_for_goal_turn(verifier, allow_wake) {
+                        if let Ok(dispatch) =
+                            self.dispatch_subtask_verification(goal, st, verifier, now_ts)
+                        {
+                            st.active_turn_id = Some(dispatch.payload.turn_id.clone());
+                            st.updated_at = now_ts;
+                            {
+                                let mut store = self.lock_memory()?;
+                                store.upsert_subtask(st)?;
+                            }
+                            let _ = self.update_subtask_lifecycle_stage(
+                                &st.subtask_id,
+                                &goal.goal_id,
+                                now_ts,
+                                |lc| {
+                                    lc.independent_verified.status =
+                                        VerificationStageStatus::PendingVerifier;
+                                    lc.independent_verified.verifier_node_id =
+                                        Some(verifier.clone());
+                                },
+                            );
+                            outcome.dispatches.push(dispatch);
+                        }
+                    } else if self.is_node_offline_or_unregistered(verifier) {
+                        let _ = self.update_subtask_lifecycle_stage(
+                            &st.subtask_id,
+                            &goal.goal_id,
+                            now_ts,
+                            |lc| {
+                                lc.independent_verified.status =
+                                    VerificationStageStatus::WaitingVerifierOffline;
+                                lc.independent_verified.verifier_node_id = Some(verifier.clone());
+                            },
+                        );
+                        self.record_scheduling_defer(
+                            &goal.goal_id,
+                            &st.subtask_id,
+                            SchedulingDeferReason::VerifierOffline {
+                                verifier_node_id: verifier.clone(),
+                            },
+                            format!("verifier_offline({verifier}): retaining InReview without author fallback"),
+                            now_ts,
+                        );
+                    }
+                } else {
+                    let _ = self.update_subtask_lifecycle_stage(
+                        &st.subtask_id,
+                        &goal.goal_id,
+                        now_ts,
+                        |lc| {
+                            lc.independent_verified.status =
+                                VerificationStageStatus::WaitingNoQualifiedVerifier;
+                        },
+                    );
+                    self.record_scheduling_defer(
+                        &goal.goal_id,
+                        &st.subtask_id,
+                        SchedulingDeferReason::NoQualifiedVerifier,
+                        "no_qualified_verifier_available: retaining InReview".to_string(),
+                        now_ts,
+                    );
                 }
             }
         }
 
         // Pass 2: Dispatch `Ready` subtasks respecting opaque `resource_locks`, hard
-        // `required_caps`, and strict 1-in-flight autonomous turn per node (zero queue stacking).
+        // `required_caps`, node budgets, and strict 1-in-flight autonomous turn per node.
         for (goal, subtasks) in &mut active_boards {
             for st in subtasks.iter_mut() {
                 if st.status != SubtaskStatus::Ready {
                     continue;
                 }
-                if st.resource_locks.iter().any(|l| held_locks.contains(l)) {
-                    // Wait cleanly in `Ready` until the active holder releases the opaque lock.
+                let conflicting_locks: Vec<String> = st
+                    .resource_locks
+                    .iter()
+                    .filter(|l| held_locks.contains(*l))
+                    .cloned()
+                    .collect();
+                if !conflicting_locks.is_empty() {
+                    self.record_scheduling_defer(
+                        &goal.goal_id,
+                        &st.subtask_id,
+                        SchedulingDeferReason::ResourceLockConflict {
+                            conflicting_locks: conflicting_locks.clone(),
+                        },
+                        format!(
+                            "resource_lock_conflict: waiting on locks [{}]",
+                            conflicting_locks.join(",")
+                        ),
+                        now_ts,
+                    );
                     continue;
                 }
                 // Enforce hard `required_caps` constraint on pre-assigned owner so a subtask
@@ -3232,10 +3396,12 @@ impl HubEngine {
                 {
                     st.owner_node_id = None;
                 }
-                // Phase 2: Self-organizing capability + empirical reputation assignment when
-                // no owner was manually hardcoded (`owner_node_id == None`).
-                if st.owner_node_id.is_none()
-                    && let Some((chosen_owner, chosen_verifier)) = self
+                // Phase 2: Self-organizing capability + empirical reputation + cost-aware assignment
+                // when no owner was manually hardcoded (`owner_node_id == None`).
+                let mut selection_mode = "explicit_owner";
+                if st.owner_node_id.is_none() {
+                    selection_mode = "auto_capability_cost_score";
+                    if let Some((chosen_owner, chosen_verifier)) = self
                         .select_best_owner_and_verifier_with_caps(
                             &st.space_id,
                             &st.content,
@@ -3243,40 +3409,86 @@ impl HubEngine {
                             &st.required_caps,
                             now_ts,
                         )
-                {
-                    st.owner_node_id = Some(chosen_owner.clone());
-                    if st.verifier_node_id.is_none() {
-                        st.verifier_node_id = chosen_verifier.clone();
+                    {
+                        st.owner_node_id = Some(chosen_owner.clone());
+                        if st.verifier_node_id.is_none() {
+                            st.verifier_node_id = chosen_verifier.clone();
+                        }
+                        st.updated_at = now_ts;
+                        let _ = self.append_event_log(&EventLogRecord {
+                            event_id: self.next_event_id(),
+                            space_id: Some(st.space_id.clone()),
+                            actor_id: WORLD_RULE_ACTOR_ID.to_string(),
+                            op: OpCode::WorldStimulus,
+                            payload: json!({
+                                "trajectory_kind": "self_organize_assign",
+                                "goal_id": goal.goal_id,
+                                "subtask_id": st.subtask_id,
+                                "owner_node_id": chosen_owner,
+                                "verifier_node_id": chosen_verifier,
+                                "required_caps": st.required_caps,
+                            }),
+                            ts: now_ts,
+                        });
                     }
-                    st.updated_at = now_ts;
-                    let _ = self.append_event_log(&EventLogRecord {
-                        event_id: self.next_event_id(),
-                        space_id: Some(st.space_id.clone()),
-                        actor_id: WORLD_RULE_ACTOR_ID.to_string(),
-                        op: OpCode::WorldStimulus,
-                        payload: json!({
-                            "trajectory_kind": "self_organize_assign",
-                            "goal_id": goal.goal_id,
-                            "subtask_id": st.subtask_id,
-                            "owner_node_id": chosen_owner,
-                            "verifier_node_id": chosen_verifier,
-                            "required_caps": st.required_caps,
-                        }),
-                        ts: now_ts,
-                    });
                 }
                 if !st.required_caps.is_empty() && st.owner_node_id.is_none() {
-                    // No node currently satisfies hard `required_caps`; keep Ready without misrouting.
+                    let (defer_reason, rationale) = self.diagnose_unschedulable_ready_subtask(
+                        &st.space_id,
+                        &st.required_caps,
+                        now_ts,
+                    );
+                    self.record_scheduling_defer(
+                        &goal.goal_id,
+                        &st.subtask_id,
+                        defer_reason,
+                        rationale,
+                        now_ts,
+                    );
                     continue;
                 }
                 if let Some(ref owner) = st.owner_node_id {
+                    if self.is_autonomous_budget_exhausted(owner, now_ts) {
+                        self.record_scheduling_defer(
+                            &goal.goal_id,
+                            &st.subtask_id,
+                            SchedulingDeferReason::NodeBudgetExhausted {
+                                node_id: owner.clone(),
+                            },
+                            format!("node_budget_exhausted({owner}): deferring dispatch"),
+                            now_ts,
+                        );
+                        continue;
+                    }
                     if !self.nodes.is_node_free_for_goal_turn(owner, allow_wake) {
-                        // Owner is currently Busy or unavailable; wait cleanly in `Ready`
-                        // without stacking stale turns onto its serial queue.
+                        let (defer_reason, rationale) = if self
+                            .is_node_offline_or_unregistered(owner)
+                        {
+                            (
+                                SchedulingDeferReason::NodeOffline {
+                                    candidate_nodes: vec![owner.clone()],
+                                },
+                                format!("node_offline({owner}): waiting for owner reconnect"),
+                            )
+                        } else {
+                            (
+                                SchedulingDeferReason::NodeBusy {
+                                    node_id: owner.clone(),
+                                },
+                                format!("node_busy({owner}): waiting for active turn to finish"),
+                            )
+                        };
+                        self.record_scheduling_defer(
+                            &goal.goal_id,
+                            &st.subtask_id,
+                            defer_reason,
+                            rationale,
+                            now_ts,
+                        );
                         continue;
                     }
                 } else {
-                    // Auto-route fallback: only dispatch if at least one space member is free.
+                    // Auto-route fallback: only dispatch if at least one space member is free and within budget.
                     let any_free = self
                         .spaces
                         .get_space(&st.space_id)
@@ -3287,21 +3499,40 @@ impl HubEngine {
                             {
                                 self.list_nodes().ok().is_some_and(|ns| {
                                     ns.iter().any(|n| {
-                                        self.nodes
-                                            .is_node_free_for_goal_turn(&n.node_id, allow_wake)
+                                        !self.is_autonomous_budget_exhausted(&n.node_id, now_ts)
+                                            && self
+                                                .nodes
+                                                .is_node_free_for_goal_turn(&n.node_id, allow_wake)
                                     })
                                 })
                             } else {
-                                sp.member_ids
-                                    .iter()
-                                    .any(|m| self.nodes.is_node_free_for_goal_turn(m, allow_wake))
+                                sp.member_ids.iter().any(|m| {
+                                    !self.is_autonomous_budget_exhausted(m, now_ts)
+                                        && self.nodes.is_node_free_for_goal_turn(m, allow_wake)
+                                })
                             }
                         });
                     if !any_free {
+                        let (defer_reason, rationale) = self.diagnose_unschedulable_ready_subtask(
+                            &st.space_id,
+                            &st.required_caps,
+                            now_ts,
+                        );
+                        self.record_scheduling_defer(
+                            &goal.goal_id,
+                            &st.subtask_id,
+                            defer_reason,
+                            rationale,
+                            now_ts,
+                        );
                         continue;
                     }
                 }
-                let prompt = json!({
+                let resume_plan = self
+                    .get_subtask_checkpoint_resume_plan(&st.subtask_id, None, now_ts)
+                    .ok()
+                    .flatten();
+                let mut prompt_val = json!({
                     "kind": "goal_subtask",
                     "goal_id": goal.goal_id,
                     "objective": goal.objective,
@@ -3313,8 +3544,13 @@ impl HubEngine {
                     "last_feedback": st.last_feedback,
                     "complete_tool": WORLD_TOOL_SUBTASK_COMPLETE,
                     "artifact_tool": WORLD_TOOL_ARTIFACT_PUT,
-                })
-                .to_string();
+                });
+                if let Some(ref plan) = resume_plan
+                    && let Some(obj) = prompt_val.as_object_mut()
+                {
+                    obj.insert("checkpoint_resume_plan".to_string(), json!(plan));
+                }
+                let prompt = prompt_val.to_string();
                 let req = ClientInputPayload {
                     space_id: st.space_id.clone(),
                     target_node_id: st.owner_node_id.clone(),
@@ -3327,6 +3563,23 @@ impl HubEngine {
                     st.reasoning_effort,
                     now_ts,
                 ) {
+                    let chosen_node = dispatch.target_node_id.clone();
+                    let pricing = self.get_node_pricing(&chosen_node).unwrap_or_default();
+                    let tier = classify_pricing_tier(&pricing, now_ts).to_string();
+                    let rationale = format!(
+                        "{selection_mode}: selected={chosen_node}, caps=[{}], locks=[{}], pricing_tier={tier}",
+                        st.required_caps.join(","),
+                        st.resource_locks.join(",")
+                    );
+                    self.record_scheduling_dispatch(
+                        &goal.goal_id,
+                        &st.subtask_id,
+                        &chosen_node,
+                        &dispatch.payload.turn_id,
+                        rationale,
+                        Some(tier),
+                        now_ts,
+                    );
                     st.status = SubtaskStatus::Running;
                     st.active_turn_id = Some(dispatch.payload.turn_id.clone());
                     st.updated_at = now_ts;
@@ -3512,17 +3765,42 @@ impl HubEngine {
             return Err(ErrCode::InvalidPayload);
         }
 
+        if st.owner_node_id.is_none() && !Self::is_admin_actor(actor_id) {
+            st.owner_node_id = Some(actor_id.to_string());
+        }
         st.result_summary = Some(summary.clone());
         st.active_turn_id = None;
         st.updated_at = now_ts;
 
         if ok {
-            // Track 1: Late-binding independent peer verifier when `require_independent_verify`
-            // guardrail is enabled (or `verifier_node_id == None / self`), preventing self-review
-            // whenever another live/sleeping/busy peer exists in the space.
+            let latest_attempt_meta = self
+                .delivery
+                .get_delivery_ledger(&st.subtask_id)
+                .and_then(|l| l.attempts.last().cloned());
+            let _ =
+                self.update_subtask_lifecycle_stage(&st.subtask_id, &goal.goal_id, now_ts, |lc| {
+                    lc.dev_completed.done = true;
+                    lc.dev_completed.actor_id = Some(actor_id.to_string());
+                    lc.dev_completed.at = Some(now_ts);
+                    lc.dev_completed.summary = Some(summary.clone());
+                    if let Some(ref att) = latest_attempt_meta {
+                        lc.dev_completed.attempt_no = Some(att.attempt_no);
+                        lc.dev_completed.code_baseline = Some(att.code_baseline.clone());
+                    }
+                });
+
+            // Track 1 + P1-2: Never allow author self-verification and never fall back to Done
+            // when independent verification is required or a verifier was assigned.
+            let had_self_verifier = st.verifier_node_id.as_deref() == Some(actor_id);
+            if had_self_verifier {
+                st.verifier_node_id = None;
+            }
             let mut effective_verifier = st.verifier_node_id.clone().filter(|v| v != actor_id);
+            let must_verify_independently = self.is_independent_verify_required()
+                || effective_verifier.is_some()
+                || had_self_verifier;
             if effective_verifier.is_none()
-                && self.is_independent_verify_required()
+                && must_verify_independently
                 && let Some(late_v) = self.select_distinct_verifier(&st.space_id, actor_id, now_ts)
             {
                 st.verifier_node_id = Some(late_v.clone());
@@ -3547,6 +3825,7 @@ impl HubEngine {
                 st.status = SubtaskStatus::InReview;
                 let mut dispatches = Vec::new();
                 let allow_wake = !self.is_strict_sleep_guard_enabled();
+                let verifier_offline = self.is_node_offline_or_unregistered(&verifier);
                 if !self.is_autonomy_paused()
                     && self.nodes.is_node_free_for_goal_turn(&verifier, allow_wake)
                     && let Ok(dispatch) =
@@ -3554,10 +3833,90 @@ impl HubEngine {
                 {
                     st.active_turn_id = Some(dispatch.payload.turn_id.clone());
                     dispatches.push(dispatch);
+                    let _ = self.update_subtask_lifecycle_stage(
+                        &st.subtask_id,
+                        &goal.goal_id,
+                        now_ts,
+                        |lc| {
+                            lc.independent_verified.status =
+                                VerificationStageStatus::PendingVerifier;
+                            lc.independent_verified.verifier_node_id = Some(verifier.clone());
+                        },
+                    );
+                } else {
+                    let stage_status = if verifier_offline {
+                        VerificationStageStatus::WaitingVerifierOffline
+                    } else {
+                        VerificationStageStatus::PendingVerifier
+                    };
+                    let _ = self.update_subtask_lifecycle_stage(
+                        &st.subtask_id,
+                        &goal.goal_id,
+                        now_ts,
+                        |lc| {
+                            lc.independent_verified.status = stage_status;
+                            lc.independent_verified.verifier_node_id = Some(verifier.clone());
+                        },
+                    );
+                    if verifier_offline {
+                        self.record_scheduling_defer(
+                            &goal.goal_id,
+                            &st.subtask_id,
+                            SchedulingDeferReason::VerifierOffline {
+                                verifier_node_id: verifier.clone(),
+                            },
+                            format!(
+                                "verifier_offline({verifier}): keeping subtask InReview until verifier returns"
+                            ),
+                            now_ts,
+                        );
+                    }
                 }
                 let mut store = self.lock_memory()?;
                 store.upsert_subtask(&st)?;
                 return Ok((st, dispatches));
+            }
+            if must_verify_independently {
+                // P1-2 invariant: no qualified distinct verifier available -> stay InReview (待验),
+                // NEVER fall back to author self-verification or mark Done!
+                st.status = SubtaskStatus::InReview;
+                st.active_turn_id = None;
+                let _ = self.update_subtask_lifecycle_stage(
+                    &st.subtask_id,
+                    &goal.goal_id,
+                    now_ts,
+                    |lc| {
+                        lc.independent_verified.status =
+                            VerificationStageStatus::WaitingNoQualifiedVerifier;
+                        lc.independent_verified.verifier_node_id = None;
+                    },
+                );
+                self.record_scheduling_defer(
+                    &goal.goal_id,
+                    &st.subtask_id,
+                    SchedulingDeferReason::NoQualifiedVerifier,
+                    "no_qualified_verifier: holding subtask in InReview without author self-verification"
+                        .to_string(),
+                    now_ts,
+                );
+                self.events
+                    .publish_world_stimulus(WorldStimulusBroadcastPayload {
+                        event_id: self.next_event_id(),
+                        target_node_id: goal.created_by.clone(),
+                        source_node_id: Some(WORLD_RULE_ACTOR_ID.to_string()),
+                        stimulus_kind: None,
+                        trajectory_kind: "verification_waiting_verifier".to_string(),
+                        room_id: Some(st.space_id.clone()),
+                        data: json!({
+                            "goal_id": goal.goal_id,
+                            "subtask_id": st.subtask_id,
+                            "owner_node_id": actor_id,
+                            "reason": "no_qualified_verifier",
+                        }),
+                    });
+                let mut store = self.lock_memory()?;
+                store.upsert_subtask(&st)?;
+                return Ok((st, Vec::new()));
             }
             st.status = SubtaskStatus::Done;
             {
@@ -3673,7 +4032,14 @@ impl HubEngine {
         followups: &[String],
         arbitrated_by: Option<&str>,
         now_ts: i64,
-    ) -> Result<(SubtaskRecord, Vec<DispatchInstruction>, Vec<GoalFollowupItem>), ErrCode> {
+    ) -> Result<
+        (
+            SubtaskRecord,
+            Vec<DispatchInstruction>,
+            Vec<GoalFollowupItem>,
+        ),
+        ErrCode,
+    > {
         let mut st = {
             let store = self.lock_memory()?;
             store
@@ -3683,10 +4049,63 @@ impl HubEngine {
         if st.status != SubtaskStatus::InReview {
             return Err(ErrCode::InvalidPayload);
         }
+        // P1-2 invariant: author can NEVER self-verify their own subtask.
+        let dev_author_matches = self
+            .delivery
+            .get_lifecycle(&st.subtask_id)
+            .and_then(|lc| lc.dev_completed.actor_id)
+            .as_deref()
+            == Some(verifier_id);
+        if st.owner_node_id.as_deref() == Some(verifier_id) || dev_author_matches {
+            self.record_security_audit(
+                verifier_id,
+                AuditActorRoleCode::Node,
+                &format!("subtask:{}", st.subtask_id),
+                "subtask_self_verify_blocked",
+                SecurityDecisionCode::Deny,
+                SecurityExecResultCode::BlockedNotExecuted,
+                None,
+                json!({
+                    "goal_id": st.goal_id,
+                    "subtask_id": st.subtask_id,
+                    "owner_node_id": st.owner_node_id,
+                }),
+                now_ts,
+            );
+            return Err(ErrCode::PermissionDenied);
+        }
         if st.verifier_node_id.as_deref() != Some(verifier_id) && !Self::is_admin_actor(verifier_id)
         {
             return Err(ErrCode::PermissionDenied);
         }
+
+        // P1-1 invariant: stale, expired, missing, failed-command, or drifted delivery evidence
+        // cannot pass acceptance when evidence tracking is enabled for this subtask.
+        let evidence_validation = if let Some(ledger) =
+            self.delivery.get_delivery_ledger(&st.subtask_id)
+            && ledger.require_evidence
+        {
+            let live_artifacts = self.collect_live_artifact_digests();
+            let check = ledger.validate_latest_evidence(None, &live_artifacts, now_ts);
+            if approved && !check.valid {
+                let _ = self.update_subtask_lifecycle_stage(
+                    &st.subtask_id,
+                    &st.goal_id,
+                    now_ts,
+                    |lc| {
+                        lc.independent_verified.evidence_valid = Some(false);
+                        lc.independent_verified.feedback = Some(format!(
+                            "evidence_validation_failed: {:?}",
+                            check.failure_reasons
+                        ));
+                    },
+                );
+                return Err(ErrCode::InvalidPayload);
+            }
+            Some(check)
+        } else {
+            None
+        };
 
         st.active_turn_id = None;
         st.updated_at = now_ts;
@@ -3694,7 +4113,7 @@ impl HubEngine {
         if approved {
             st.status = SubtaskStatus::Done;
             if !feedback.trim().is_empty() {
-                st.last_feedback = Some(feedback);
+                st.last_feedback = Some(feedback.clone());
             }
             let recorded_followups = self
                 .record_goal_followups(
@@ -3706,6 +4125,42 @@ impl HubEngine {
                     now_ts,
                 )
                 .unwrap_or_default();
+            let verdict = if recorded_followups.is_empty() {
+                VerificationVerdict::Approved
+            } else {
+                VerificationVerdict::ApprovedWithFollowups
+            };
+            let check_for_record = evidence_validation.unwrap_or(EvidenceValidationResult {
+                valid: true,
+                attempt_no: None,
+                failure_reasons: Vec::new(),
+                checked_at: now_ts,
+            });
+            if let Ok(Some(updated_ledger)) = self.delivery.attach_attempt_verification(
+                &st.subtask_id,
+                AttemptVerificationRecord {
+                    verifier_node_id: verifier_id.to_string(),
+                    verdict,
+                    feedback: feedback.clone(),
+                    followups: followups.to_vec(),
+                    verified_at: now_ts,
+                    evidence_validation: check_for_record.clone(),
+                },
+                now_ts,
+            ) {
+                let _ = self.persist_delivery_ledger(&updated_ledger, now_ts);
+            }
+            let _ =
+                self.update_subtask_lifecycle_stage(&st.subtask_id, &st.goal_id, now_ts, |lc| {
+                    lc.independent_verified.status = VerificationStageStatus::Passed;
+                    lc.independent_verified.verifier_node_id = Some(verifier_id.to_string());
+                    lc.independent_verified.at = Some(now_ts);
+                    lc.independent_verified.rounds =
+                        lc.independent_verified.rounds.saturating_add(1);
+                    lc.independent_verified.feedback = Some(feedback.clone());
+                    lc.independent_verified.evidence_valid = Some(check_for_record.valid);
+                    // P1-2: Passing independent verification NEVER automatically marks merged/released!
+                });
             {
                 let mut store = self.lock_memory()?;
                 store.upsert_subtask(&st)?;
@@ -3714,7 +4169,39 @@ impl HubEngine {
             return Ok((st, sweep.dispatches, recorded_followups));
         }
 
-        let (latest, dispatches) = self.handle_subtask_failure_or_rejection(st, feedback, now_ts)?;
+        let check_for_reject = evidence_validation.unwrap_or(EvidenceValidationResult {
+            valid: false,
+            attempt_no: None,
+            failure_reasons: Vec::new(),
+            checked_at: now_ts,
+        });
+        if let Ok(Some(updated_ledger)) = self.delivery.attach_attempt_verification(
+            &st.subtask_id,
+            AttemptVerificationRecord {
+                verifier_node_id: verifier_id.to_string(),
+                verdict: VerificationVerdict::Rejected,
+                feedback: feedback.clone(),
+                followups: Vec::new(),
+                verified_at: now_ts,
+                evidence_validation: check_for_reject,
+            },
+            now_ts,
+        ) {
+            let _ = self.persist_delivery_ledger(&updated_ledger, now_ts);
+        }
+        let _ = self.update_subtask_lifecycle_stage(&st.subtask_id, &st.goal_id, now_ts, |lc| {
+            lc.dev_completed.done = false;
+            lc.independent_verified.status = VerificationStageStatus::Rejected;
+            lc.independent_verified.verifier_node_id = Some(verifier_id.to_string());
+            lc.independent_verified.at = Some(now_ts);
+            lc.independent_verified.rounds = lc.independent_verified.rounds.saturating_add(1);
+            lc.independent_verified.rejection_count =
+                lc.independent_verified.rejection_count.saturating_add(1);
+            lc.independent_verified.feedback = Some(feedback.clone());
+        });
+
+        let (latest, dispatches) =
+            self.handle_subtask_failure_or_rejection(st, feedback, now_ts)?;
         Ok((latest, dispatches, Vec::new()))
     }
 
@@ -3811,23 +4298,23 @@ impl HubEngine {
         Ok(cur)
     }
 
-    fn record_goal_turn_cost(
-        &self,
-        goal_id: &str,
-        node_id: &str,
-        usage: &UsageStats,
-        now_ts: i64,
-    ) {
+    fn record_goal_turn_cost(&self, goal_id: &str, node_id: &str, usage: &UsageStats, now_ts: i64) {
         let pricing = self.get_node_pricing(node_id).unwrap_or_default();
-        let cost = estimate_usage_cost_usd(
-            usage.in_tokens,
-            usage.cached_in_tokens,
-            usage.out_tokens,
-            &pricing,
-        );
+        let est = evaluate_turn_cost(usage, &pricing, now_ts);
         let mut cur = self.get_goal_budget(goal_id);
         cur.goal_id = goal_id.to_string();
-        cur.spent_usd += cost;
+        match est.cost_usd {
+            Some(cost) => {
+                cur.spent_usd += cost;
+            }
+            None => {
+                cur.unknown_price_turns = cur.unknown_price_turns.saturating_add(1);
+                cur.unknown_price_tokens = cur
+                    .unknown_price_tokens
+                    .saturating_add(usage.in_tokens.saturating_add(usage.out_tokens));
+            }
+        }
+        cur.cost_complete = cur.unknown_price_turns == 0;
         cur.turns = cur.turns.saturating_add(1);
         cur.updated_at = now_ts;
         let emit_soft = cur.soft_usd > 0.0 && cur.spent_usd >= cur.soft_usd && !cur.soft_alerted;
@@ -4726,7 +5213,8 @@ impl HubEngine {
             .unwrap_or_default();
         for (aid, c) in sys_entries {
             let pricing = self.get_node_pricing(&aid).unwrap_or_default();
-            total += estimate_usage_cost_usd(c.in_tokens, c.cached_in_tokens, c.out_tokens, &pricing);
+            total +=
+                estimate_usage_cost_usd(c.in_tokens, c.cached_in_tokens, c.out_tokens, &pricing);
         }
         (total * 10_000.0).round() / 10_000.0
     }
@@ -5112,7 +5600,9 @@ impl HubEngine {
             .map(|m| {
                 let mut v: Vec<_> = m
                     .iter()
-                    .filter(|(aid, c)| is_system_service_actor(aid) && c.utc_day == day && c.turns > 0)
+                    .filter(|(aid, c)| {
+                        is_system_service_actor(aid) && c.utc_day == day && c.turns > 0
+                    })
                     .map(|(aid, c)| (aid.clone(), *c))
                     .collect();
                 v.sort_by(|a, b| a.0.cmp(&b.0));
@@ -5599,7 +6089,9 @@ impl HubEngine {
         let mut object_mutations_count: u64 = 0;
         let mut evolutions_count: u64 = 0;
 
-        let recent_events = self.recent_events_since(cutoff_ts, 4_000).unwrap_or_default();
+        let recent_events = self
+            .recent_events_since(cutoff_ts, 4_000)
+            .unwrap_or_default();
         for ev in &recent_events {
             if ev.ts < cutoff_ts {
                 continue;
@@ -5952,7 +6444,8 @@ impl HubEngine {
             if !is_system_service_actor(aid) {
                 continue;
             }
-            let (in_t, cached_t, out_t, turns, lat_sum) = (*in_t, *cached_t, *out_t, *turns, *lat_sum);
+            let (in_t, cached_t, out_t, turns, lat_sum) =
+                (*in_t, *cached_t, *out_t, *turns, *lat_sum);
             let spent = in_t.saturating_add(out_t);
             let pricing = self.get_node_pricing(aid).unwrap_or_default();
             let cost_usd = estimate_usage_cost_usd(in_t, cached_t, out_t, &pricing);
@@ -6246,9 +6739,29 @@ impl HubEngine {
             } else {
                 ((f64::from(weight) - 100.0) / 100.0) * 8.0
             };
+            // Gentle cost-efficiency tie-breaker: prefers known lower-cost pricing (including
+            // active off-peak PricingWindow discounts) without overriding hard capabilities,
+            // keyword specialization (+4.0), or explicit dispatch_weight (±8.0).
+            let pricing = self.get_node_pricing(&nid).unwrap_or_default();
+            let cost_bonus = if is_pricing_known(&pricing) {
+                let bps = f64::from(pricing.current_cost_bps(now_ts)) / 10_000.0;
+                let blended = (pricing.base_in_micros_per_1m as f64
+                    + pricing.base_out_micros_per_1m as f64)
+                    * 0.5
+                    * bps;
+                if blended <= 1_000_000.0 {
+                    0.35
+                } else if blended <= 5_000_000.0 {
+                    0.20
+                } else {
+                    0.05
+                }
+            } else {
+                -0.10
+            };
             scored.push((
                 nid,
-                kw_score + rep_score + energy_score + awake_bonus + weight_bonus,
+                kw_score + rep_score + energy_score + awake_bonus + weight_bonus + cost_bonus,
                 rep_score + weight_bonus,
                 rec.last_activity_ts,
                 caps_ok,
@@ -8988,6 +9501,12 @@ impl HubEngine {
                     );
                     return Err(err);
                 }
+                if let Ok(Some(snap)) = self
+                    .scheduling
+                    .record_duplicate_receipt_ignored(&done.turn_id)
+                {
+                    self.persist_scheduling_snapshot(&snap, now_ts);
+                }
                 if receipt.node_id != node_id {
                     self.record_security_audit(
                         node_id,
@@ -9087,11 +9606,55 @@ impl HubEngine {
         self.persist_node_by_id(node_id, now_ts)?;
         self.spaces.record_turn_usage(&turn.space_id, &done.usage)?;
         self.record_daily_node_usage(node_id, &done.usage, now_ts);
-        if let Ok(input_val) = serde_json::from_str::<Value>(&turn.input.content)
-            && let Some(gid) = input_val.get("goal_id").and_then(Value::as_str)
-            && !gid.trim().is_empty()
-        {
+        let parsed_turn_input = serde_json::from_str::<Value>(&turn.input.content).ok();
+        let turn_goal_id = parsed_turn_input
+            .as_ref()
+            .and_then(|v| v.get("goal_id").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let turn_subtask_id = parsed_turn_input
+            .as_ref()
+            .and_then(|v| v.get("subtask_id").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let (attempt_no, is_retry) = if let Some(ref input_val) = parsed_turn_input {
+            let kind = input_val.get("kind").and_then(Value::as_str).unwrap_or("");
+            if kind == "goal_subtask_verify" {
+                let round = input_val
+                    .get("verify_round")
+                    .and_then(Value::as_u64)
+                    .and_then(|r| u32::try_from(r).ok())
+                    .unwrap_or(1)
+                    .max(1);
+                (round, round > 1)
+            } else {
+                let retry = input_val
+                    .get("retry")
+                    .and_then(Value::as_u64)
+                    .and_then(|r| u32::try_from(r).ok())
+                    .unwrap_or(0);
+                (retry.saturating_add(1), retry > 0)
+            }
+        } else {
+            (1, false)
+        };
+        if let Some(gid) = turn_goal_id {
             self.record_goal_turn_cost(gid, node_id, &done.usage, now_ts);
+        }
+        let node_pricing = self.get_node_pricing(node_id).unwrap_or_default();
+        if let Ok((_, _, snap)) = self.scheduling.record_billed_turn(
+            &done.turn_id,
+            turn_goal_id,
+            turn_subtask_id,
+            node_id,
+            attempt_no,
+            is_retry,
+            done.status_code,
+            &done.usage,
+            &node_pricing,
+            now_ts,
+        ) {
+            self.persist_scheduling_snapshot(&snap, now_ts);
         }
         if let Ok(mut guard) = self.alerted_stalled_turns.lock() {
             guard.remove(&done.turn_id);
@@ -11641,7 +12204,9 @@ impl HubEngine {
                     .map(str::to_ascii_lowercase)
                     .as_deref()
                 {
-                    Some("approve" | "approved" | "approve_with_followups" | "conditional_approve") => true,
+                    Some(
+                        "approve" | "approved" | "approve_with_followups" | "conditional_approve",
+                    ) => true,
                     Some("reject" | "rejected") => false,
                     _ => parsed.approved.ok_or(ErrCode::InvalidPayload)?,
                 };
@@ -12058,7 +12623,8 @@ impl HubEngine {
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .map(|s| s.chars().take(400).collect());
-                if trimmed_essence.is_none() && trimmed_display_name.is_none() && next_cap.is_none() {
+                if trimmed_essence.is_none() && trimmed_display_name.is_none() && next_cap.is_none()
+                {
                     return Err(ErrCode::InvalidPayload);
                 }
                 let record = self.nodes.get_node(node_id)?.ok_or(ErrCode::NodeNotFound)?;
@@ -16326,6 +16892,531 @@ impl HubEngine {
     ) -> Vec<SecurityAuditEntry> {
         self.security_boundary
             .list_audit(actor_id, decision_code, limit)
+    }
+
+    // =========================================================================
+    // P1-1 / P1-2 / P1-3: Checkpoints, Delivery Evidence, 4-Stage Lifecycle,
+    // Scheduling Quality & Cost Accounting
+    // =========================================================================
+
+    fn hydrate_p1_delivery_and_scheduling_ledgers(&self) {
+        let checkpoints: Vec<SubtaskCheckpointPlan> = self
+            .list_ext_docs(WORLD_DELIVERY_CHECKPOINTS_EXT_NS)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|doc| serde_json::from_value::<SubtaskCheckpointPlan>(doc.data).ok())
+            .collect();
+        let ledgers: Vec<SubtaskDeliveryLedger> = self
+            .list_ext_docs(WORLD_DELIVERY_EVIDENCE_EXT_NS)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|doc| serde_json::from_value::<SubtaskDeliveryLedger>(doc.data).ok())
+            .collect();
+        let lifecycles: Vec<DeliveryLifecycleState> = self
+            .list_ext_docs(WORLD_DELIVERY_LIFECYCLE_EXT_NS)
+            .unwrap_or_default()
+            .into_iter()
+            .filter_map(|doc| serde_json::from_value::<DeliveryLifecycleState>(doc.data).ok())
+            .collect();
+        self.delivery.hydrate(checkpoints, ledgers, lifecycles);
+
+        if let Ok(doc) = self.get_ext_doc(WORLD_SCHEDULING_COST_EXT_NS, SCHEDULING_COST_LEDGER_KEY)
+            && let Ok(snap) = serde_json::from_value::<SchedulingCostSnapshot>(doc.data)
+        {
+            self.scheduling.hydrate(snap);
+        }
+    }
+
+    fn persist_checkpoint_plan(
+        &self,
+        plan: &SubtaskCheckpointPlan,
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
+        let val = serde_json::to_value(plan).map_err(|_| ErrCode::InternalError)?;
+        self.put_internal_ext_doc(
+            WORLD_DELIVERY_CHECKPOINTS_EXT_NS,
+            &plan.subtask_id,
+            val,
+            now_ts,
+        )?;
+        Ok(())
+    }
+
+    fn persist_delivery_ledger(
+        &self,
+        ledger: &SubtaskDeliveryLedger,
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
+        let val = serde_json::to_value(ledger).map_err(|_| ErrCode::InternalError)?;
+        self.put_internal_ext_doc(
+            WORLD_DELIVERY_EVIDENCE_EXT_NS,
+            &ledger.subtask_id,
+            val,
+            now_ts,
+        )?;
+        Ok(())
+    }
+
+    fn persist_delivery_lifecycle(
+        &self,
+        lc: &DeliveryLifecycleState,
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
+        let val = serde_json::to_value(lc).map_err(|_| ErrCode::InternalError)?;
+        self.put_internal_ext_doc(WORLD_DELIVERY_LIFECYCLE_EXT_NS, &lc.subtask_id, val, now_ts)?;
+        Ok(())
+    }
+
+    fn update_subtask_lifecycle_stage<F>(
+        &self,
+        subtask_id: &str,
+        goal_id: &str,
+        now_ts: i64,
+        f: F,
+    ) -> Result<DeliveryLifecycleState, ErrCode>
+    where
+        F: FnOnce(&mut DeliveryLifecycleState),
+    {
+        let lc = self
+            .delivery
+            .update_lifecycle(subtask_id, goal_id, now_ts, f)?;
+        self.persist_delivery_lifecycle(&lc, now_ts)?;
+        Ok(lc)
+    }
+
+    fn persist_scheduling_snapshot(&self, snap: &SchedulingCostSnapshot, now_ts: i64) {
+        if let Ok(val) = serde_json::to_value(snap) {
+            let _ = self.put_internal_ext_doc(
+                WORLD_SCHEDULING_COST_EXT_NS,
+                SCHEDULING_COST_LEDGER_KEY,
+                val,
+                now_ts,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn record_scheduling_dispatch(
+        &self,
+        goal_id: &str,
+        subtask_id: &str,
+        selected_node_id: &str,
+        turn_id: &str,
+        rationale: String,
+        pricing_tier: Option<String>,
+        now_ts: i64,
+    ) {
+        if let Ok((_, snap)) = self.scheduling.record_dispatch(
+            goal_id,
+            subtask_id,
+            selected_node_id,
+            turn_id,
+            rationale,
+            pricing_tier,
+            now_ts,
+        ) {
+            self.persist_scheduling_snapshot(&snap, now_ts);
+        }
+    }
+
+    fn record_scheduling_defer(
+        &self,
+        goal_id: &str,
+        subtask_id: &str,
+        reason: SchedulingDeferReason,
+        rationale: String,
+        now_ts: i64,
+    ) {
+        if let Ok(Some(snap)) = self
+            .scheduling
+            .record_defer(goal_id, subtask_id, reason, rationale, now_ts)
+        {
+            self.persist_scheduling_snapshot(&snap, now_ts);
+        }
+    }
+
+    fn is_node_offline_or_unregistered(&self, node_id: &str) -> bool {
+        match self.nodes.get_node(node_id).ok().flatten() {
+            None => true,
+            Some(rec) => matches!(
+                rec.meta.lifecycle_state,
+                LifecycleState::Offline
+                    | LifecycleState::Offboarded
+                    | LifecycleState::Unregistered
+                    | LifecycleState::Blocked
+            ),
+        }
+    }
+
+    fn diagnose_unschedulable_ready_subtask(
+        &self,
+        space_id: &str,
+        required_caps: &[String],
+        now_ts: i64,
+    ) -> (SchedulingDeferReason, String) {
+        let candidate_ids: Vec<String> = self
+            .spaces
+            .get_space(space_id)
+            .ok()
+            .flatten()
+            .map(|sp| {
+                if sp.space_type == SpaceType::GlobalPublic && sp.member_ids.is_empty() {
+                    self.list_nodes()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|n| n.node_id)
+                        .collect()
+                } else {
+                    sp.member_ids
+                }
+            })
+            .unwrap_or_default();
+
+        let mut capable_nodes: Vec<(String, LifecycleState, bool)> = Vec::new();
+        for nid in candidate_ids {
+            let Ok(Some(rec)) = self.nodes.get_node(&nid) else {
+                continue;
+            };
+            if required_caps.is_empty() || Self::node_satisfies_required_caps(&rec, required_caps) {
+                capable_nodes.push((
+                    nid.clone(),
+                    rec.meta.lifecycle_state,
+                    self.is_autonomous_budget_exhausted(&nid, now_ts),
+                ));
+            }
+        }
+
+        if capable_nodes.is_empty() {
+            return (
+                SchedulingDeferReason::CapabilityMismatch {
+                    required_caps: required_caps.to_vec(),
+                },
+                format!(
+                    "capability_mismatch: no node in space satisfies required_caps=[{}]",
+                    required_caps.join(",")
+                ),
+            );
+        }
+
+        if let Some((budget_node, _, _)) = capable_nodes.iter().find(|(_, st, exhausted)| {
+            *exhausted && matches!(st, LifecycleState::Idle | LifecycleState::Sleeping)
+        }) {
+            return (
+                SchedulingDeferReason::NodeBudgetExhausted {
+                    node_id: budget_node.clone(),
+                },
+                format!(
+                    "node_budget_exhausted({budget_node}): capable node exhausted daily token budget"
+                ),
+            );
+        }
+
+        if let Some((busy_node, _, _)) = capable_nodes
+            .iter()
+            .find(|(_, st, exhausted)| !*exhausted && *st == LifecycleState::Busy)
+        {
+            return (
+                SchedulingDeferReason::NodeBusy {
+                    node_id: busy_node.clone(),
+                },
+                format!("node_busy({busy_node}): capable node currently executing active turn"),
+            );
+        }
+
+        let offline_ids: Vec<String> = capable_nodes.into_iter().map(|(id, _, _)| id).collect();
+        (
+            SchedulingDeferReason::NodeOffline {
+                candidate_nodes: offline_ids.clone(),
+            },
+            format!(
+                "node_offline: all capable nodes [{}] are offline or unavailable",
+                offline_ids.join(",")
+            ),
+        )
+    }
+
+    fn collect_live_artifact_digests(&self) -> HashMap<String, (u32, String)> {
+        let mut out = HashMap::new();
+        for doc in self
+            .list_ext_docs(WORLD_ARTIFACTS_EXT_NS)
+            .unwrap_or_default()
+        {
+            let art_id = doc
+                .data
+                .get("artifact_id")
+                .and_then(Value::as_str)
+                .unwrap_or(&doc.key)
+                .to_string();
+            let version = doc
+                .data
+                .get("version")
+                .and_then(Value::as_u64)
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(1);
+            let hash = doc
+                .data
+                .get("content_hash")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            out.insert(art_id, (version, hash));
+        }
+        out
+    }
+
+    /// Initializes or updates a structured multi-step checkpoint plan for `subtask_id`.
+    pub fn upsert_subtask_checkpoint_plan(
+        &self,
+        subtask_id: &str,
+        code_baseline: &str,
+        steps: Vec<CheckpointStepSpec>,
+        now_ts: i64,
+    ) -> Result<SubtaskCheckpointPlan, ErrCode> {
+        let st = self
+            .get_subtask(subtask_id)?
+            .ok_or(ErrCode::InvalidPayload)?;
+        let plan = self.delivery.upsert_checkpoint_plan(
+            subtask_id,
+            &st.goal_id,
+            code_baseline,
+            steps,
+            now_ts,
+        )?;
+        self.persist_checkpoint_plan(&plan, now_ts)?;
+        Ok(plan)
+    }
+
+    /// Confirms completion of one step within a subtask's checkpoint plan with verifiable proof.
+    pub fn confirm_subtask_checkpoint_step(
+        &self,
+        subtask_id: &str,
+        req: ConfirmCheckpointStepRequest,
+        now_ts: i64,
+    ) -> Result<SubtaskCheckpointPlan, ErrCode> {
+        let _ = self
+            .get_subtask(subtask_id)?
+            .ok_or(ErrCode::InvalidPayload)?;
+        let plan = self
+            .delivery
+            .confirm_checkpoint_step(subtask_id, req, now_ts)?;
+        self.persist_checkpoint_plan(&plan, now_ts)?;
+        Ok(plan)
+    }
+
+    /// Computes a verifiable resume plan indicating which completed steps can be safely skipped
+    /// and which remaining/invalidated steps must be executed.
+    pub fn get_subtask_checkpoint_resume_plan(
+        &self,
+        subtask_id: &str,
+        current_baseline: Option<&str>,
+        now_ts: i64,
+    ) -> Result<Option<CheckpointResumePlan>, ErrCode> {
+        let Some(plan) = self.delivery.get_checkpoint_plan(subtask_id) else {
+            return Ok(None);
+        };
+        let baseline = current_baseline
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&plan.code_baseline);
+        let live_hashes: HashMap<String, String> = self
+            .collect_live_artifact_digests()
+            .into_iter()
+            .map(|(k, (_, h))| (k, h))
+            .collect();
+        Ok(Some(plan.compute_resume_plan(
+            baseline,
+            &live_hashes,
+            now_ts,
+        )))
+    }
+
+    /// Configures mandatory evidence validation and optional pinned baseline for `subtask_id`.
+    pub fn configure_subtask_evidence_policy(
+        &self,
+        subtask_id: &str,
+        require_evidence: bool,
+        expected_baseline: Option<String>,
+        now_ts: i64,
+    ) -> Result<SubtaskDeliveryLedger, ErrCode> {
+        let st = self
+            .get_subtask(subtask_id)?
+            .ok_or(ErrCode::InvalidPayload)?;
+        let ledger = self.delivery.configure_evidence_policy(
+            subtask_id,
+            &st.goal_id,
+            require_evidence,
+            expected_baseline,
+            now_ts,
+        )?;
+        self.persist_delivery_ledger(&ledger, now_ts)?;
+        Ok(ledger)
+    }
+
+    /// Records immutable traceable delivery evidence for an execution attempt of `subtask_id`.
+    pub fn record_subtask_delivery_evidence(
+        &self,
+        subtask_id: &str,
+        req: RecordDeliveryEvidenceRequest,
+        now_ts: i64,
+    ) -> Result<(DeliveryAttemptRecord, SubtaskDeliveryLedger), ErrCode> {
+        let st = self
+            .get_subtask(subtask_id)?
+            .ok_or(ErrCode::InvalidPayload)?;
+        let (attempt, ledger) =
+            self.delivery
+                .record_attempt_evidence(subtask_id, &st.goal_id, req, now_ts)?;
+        self.persist_delivery_ledger(&ledger, now_ts)?;
+        Ok((attempt, ledger))
+    }
+
+    /// Validates the latest delivery evidence for `subtask_id` against freshness, baseline,
+    /// command exit codes, and live Hub artifact digests.
+    pub fn validate_subtask_delivery_evidence(
+        &self,
+        subtask_id: &str,
+        required_baseline: Option<&str>,
+        now_ts: i64,
+    ) -> Result<EvidenceValidationResult, ErrCode> {
+        let _ = self
+            .get_subtask(subtask_id)?
+            .ok_or(ErrCode::InvalidPayload)?;
+        let live_artifacts = self.collect_live_artifact_digests();
+        let Some(ledger) = self.delivery.get_delivery_ledger(subtask_id) else {
+            return Ok(EvidenceValidationResult {
+                valid: false,
+                attempt_no: None,
+                failure_reasons: vec![crate::delivery::EvidenceFailureReason::MissingEvidence],
+                checked_at: now_ts,
+            });
+        };
+        Ok(ledger.validate_latest_evidence(required_baseline, &live_artifacts, now_ts))
+    }
+
+    /// Explicitly marks Stage 3 (`merged`) for `subtask_id`.
+    /// Requires Stage 2 (`independent_verified == Passed`).
+    pub fn record_subtask_merge(
+        &self,
+        actor_id: &str,
+        subtask_id: &str,
+        target_branch: String,
+        merge_commit_sha: String,
+        note: Option<String>,
+        now_ts: i64,
+    ) -> Result<DeliveryLifecycleState, ErrCode> {
+        let st = self
+            .get_subtask(subtask_id)?
+            .ok_or(ErrCode::InvalidPayload)?;
+        let cur = self.delivery.get_lifecycle(subtask_id).unwrap_or_else(|| {
+            DeliveryLifecycleState::new(st.subtask_id.clone(), st.goal_id.clone(), now_ts)
+        });
+        if cur.independent_verified.status != VerificationStageStatus::Passed {
+            return Err(ErrCode::PermissionDenied);
+        }
+        if target_branch.trim().is_empty() || merge_commit_sha.trim().is_empty() {
+            return Err(ErrCode::InvalidPayload);
+        }
+        self.update_subtask_lifecycle_stage(&st.subtask_id, &st.goal_id, now_ts, |lc| {
+            lc.merged.done = true;
+            lc.merged.actor_id = Some(actor_id.to_string());
+            lc.merged.at = Some(now_ts);
+            lc.merged.target_branch = Some(target_branch.trim().to_string());
+            lc.merged.merge_commit_sha = Some(merge_commit_sha.trim().to_string());
+            lc.merged.note = note;
+        })
+    }
+
+    /// Explicitly marks Stage 4 (`released`) for `subtask_id`.
+    /// Requires Stage 2 (`independent_verified == Passed`) AND Stage 3 (`merged.done == true`).
+    pub fn record_subtask_release(
+        &self,
+        actor_id: &str,
+        subtask_id: &str,
+        release_tag: String,
+        artifact_digest: Option<String>,
+        note: Option<String>,
+        now_ts: i64,
+    ) -> Result<DeliveryLifecycleState, ErrCode> {
+        let st = self
+            .get_subtask(subtask_id)?
+            .ok_or(ErrCode::InvalidPayload)?;
+        let cur = self.delivery.get_lifecycle(subtask_id).unwrap_or_else(|| {
+            DeliveryLifecycleState::new(st.subtask_id.clone(), st.goal_id.clone(), now_ts)
+        });
+        if cur.independent_verified.status != VerificationStageStatus::Passed || !cur.merged.done {
+            return Err(ErrCode::PermissionDenied);
+        }
+        if release_tag.trim().is_empty() {
+            return Err(ErrCode::InvalidPayload);
+        }
+        self.update_subtask_lifecycle_stage(&st.subtask_id, &st.goal_id, now_ts, |lc| {
+            lc.released.done = true;
+            lc.released.actor_id = Some(actor_id.to_string());
+            lc.released.at = Some(now_ts);
+            lc.released.release_tag = Some(release_tag.trim().to_string());
+            lc.released.artifact_digest = artifact_digest;
+            lc.released.note = note;
+        })
+    }
+
+    /// Returns the combined P1-1 / P1-2 delivery report (4-stage lifecycle, checkpoint plan,
+    /// resume plan, attempt ledger, and live evidence validation) for `subtask_id`.
+    pub fn get_subtask_delivery_report(
+        &self,
+        subtask_id: &str,
+        current_baseline: Option<&str>,
+        now_ts: i64,
+    ) -> Result<SubtaskDeliveryReport, ErrCode> {
+        let st = self
+            .get_subtask(subtask_id)?
+            .ok_or(ErrCode::InvalidPayload)?;
+        let lifecycle = self.delivery.get_lifecycle(subtask_id).unwrap_or_else(|| {
+            DeliveryLifecycleState::new(st.subtask_id.clone(), st.goal_id.clone(), now_ts)
+        });
+        let checkpoints = self.delivery.get_checkpoint_plan(subtask_id);
+        let resume_plan =
+            self.get_subtask_checkpoint_resume_plan(subtask_id, current_baseline, now_ts)?;
+        let ledger = self.delivery.get_delivery_ledger(subtask_id);
+        let latest_evidence_validation = ledger.as_ref().map(|l| {
+            let live = self.collect_live_artifact_digests();
+            l.validate_latest_evidence(current_baseline, &live, now_ts)
+        });
+        Ok(SubtaskDeliveryReport {
+            subtask_id: st.subtask_id,
+            goal_id: st.goal_id,
+            lifecycle,
+            checkpoints,
+            resume_plan,
+            ledger,
+            latest_evidence_validation,
+        })
+    }
+
+    /// Evaluates turn cost for `node_id`, returning `PricingStatus::Unknown` and `cost_usd = None`
+    /// whenever pricing is not configured (never defaulting unknown pricing to `$0.00`).
+    pub fn evaluate_node_turn_cost(
+        &self,
+        node_id: &str,
+        usage: &UsageStats,
+        unix_ts: i64,
+    ) -> Result<TurnCostEstimate, ErrCode> {
+        let pricing = self.get_node_pricing(node_id)?;
+        Ok(evaluate_turn_cost(usage, &pricing, unix_ts))
+    }
+
+    /// Returns the reconcilable P1-3 Goal scheduling quality & cost audit report
+    /// broken down by task and by node.
+    pub fn goal_scheduling_cost_report(
+        &self,
+        goal_id: &str,
+        now_ts: i64,
+    ) -> Result<GoalSchedulingCostReport, ErrCode> {
+        let subtasks = {
+            let store = self.lock_memory()?;
+            let _ = store.get_goal(goal_id)?.ok_or(ErrCode::InvalidPayload)?;
+            store.list_subtasks_for_goal(goal_id)?
+        };
+        self.scheduling
+            .build_goal_report(goal_id, &subtasks, now_ts)
     }
 }
 

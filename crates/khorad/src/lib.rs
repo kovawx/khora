@@ -145,6 +145,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/v1/goals/{goal_id}/followups",
             get(get_goal_followups_handler),
         )
+        .route(
+            "/v1/goals/{goal_id}/scheduling-cost",
+            get(get_goal_scheduling_cost_handler),
+        )
         .route("/v1/goals/{goal_id}/subtasks", post(create_goal_subtask))
         .route("/v1/goals/{goal_id}/advance", post(advance_goal_board))
         .route("/v1/goals/{goal_id}/plan", post(plan_goal_board))
@@ -156,6 +160,38 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route(
             "/v1/subtasks/{subtask_id}/accept",
             post(accept_subtask_override_handler),
+        )
+        .route(
+            "/v1/subtasks/{subtask_id}/checkpoints",
+            post(post_subtask_checkpoints_handler),
+        )
+        .route(
+            "/v1/subtasks/{subtask_id}/checkpoints/confirm",
+            post(post_subtask_checkpoint_confirm_handler),
+        )
+        .route(
+            "/v1/subtasks/{subtask_id}/checkpoints/resume-plan",
+            get(get_subtask_checkpoint_resume_plan_handler),
+        )
+        .route(
+            "/v1/subtasks/{subtask_id}/evidence-policy",
+            put(put_subtask_evidence_policy_handler),
+        )
+        .route(
+            "/v1/subtasks/{subtask_id}/evidence",
+            post(post_subtask_evidence_handler),
+        )
+        .route(
+            "/v1/subtasks/{subtask_id}/delivery",
+            get(get_subtask_delivery_report_handler),
+        )
+        .route(
+            "/v1/subtasks/{subtask_id}/merge",
+            post(post_subtask_merge_handler),
+        )
+        .route(
+            "/v1/subtasks/{subtask_id}/release",
+            post(post_subtask_release_handler),
         )
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/provision", post(provision_node))
@@ -372,7 +408,10 @@ async fn observer_guard_middleware(
     let path = req.uri().path().to_string();
     let is_observer = state
         .tokens()
-        .authorize(req.headers(), &[TokenRole::Admin, TokenRole::Client, TokenRole::Node])
+        .authorize(
+            req.headers(),
+            &[TokenRole::Admin, TokenRole::Client, TokenRole::Node],
+        )
         .map(|p| p.read_only_observer)
         .unwrap_or(false);
     if is_observer {
@@ -2069,13 +2108,8 @@ async fn create_goal_subtask(
         .map(str::trim)
         .is_none_or(str::is_empty);
     if owner_missing
-        && let Some((picked_owner, picked_eff)) = decision::pick_subtask_owner(
-            &state,
-            &goal_id,
-            &req.content,
-            &req.required_caps,
-        )
-        .await
+        && let Some((picked_owner, picked_eff)) =
+            decision::pick_subtask_owner(&state, &goal_id, &req.content, &req.required_caps).await
     {
         req.owner_node_id = Some(picked_owner);
         if req.reasoning_effort.is_none() {
@@ -4437,7 +4471,10 @@ async fn get_auth_me(
 ) -> Result<Json<Value>, ApiError> {
     let p = state
         .tokens()
-        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client, TokenRole::Node])
+        .authorize(
+            &headers,
+            &[TokenRole::Admin, TokenRole::Client, TokenRole::Node],
+        )
         .map_err(ApiError)?;
     let guest_policy = if p.is_guest {
         state.engine().get_guest_policy(&p.id)
@@ -4552,7 +4589,9 @@ async fn delete_goal_handler(
         .engine()
         .delete_goal(&goal_id, query.force)
         .map_err(|code| DaemonError::new(code, "goal_delete"))?;
-    Ok(Json(json!({ "ok": true, "goal_id": goal_id, "deleted": deleted })))
+    Ok(Json(
+        json!({ "ok": true, "goal_id": goal_id, "deleted": deleted }),
+    ))
 }
 
 async fn get_goal_budget_handler(
@@ -4583,7 +4622,9 @@ async fn get_goal_followups_handler(
             item.summary = access::redact_text_for_observer(&item.summary);
         }
     }
-    Ok(Json(json!({ "ok": true, "goal_id": goal_id, "followups": items })))
+    Ok(Json(
+        json!({ "ok": true, "goal_id": goal_id, "followups": items }),
+    ))
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -4920,4 +4961,248 @@ async fn resolve_renewal_handler(
         "renewal": resolved,
         "pass": updated_pass,
     })))
+}
+
+// ============================================================================
+// P1-1 / P1-2 / P1-3 Delivery Checkpoints, Evidence, 4-Stage Lifecycle & Cost
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+struct UpsertCheckpointsBody {
+    code_baseline: String,
+    steps: Vec<khora_core::CheckpointStepSpec>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct BaselineQuery {
+    #[serde(default)]
+    baseline: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct EvidencePolicyBody {
+    require_evidence: bool,
+    #[serde(default)]
+    expected_baseline: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RecordMergeBody {
+    target_branch: String,
+    merge_commit_sha: String,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct RecordReleaseBody {
+    release_tag: String,
+    #[serde(default)]
+    artifact_digest: Option<String>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn post_subtask_checkpoints_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(subtask_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin, TokenRole::Node])
+        .map_err(|code| DaemonError::new(code, "subtask_checkpoints_auth"))?;
+    let req: UpsertCheckpointsBody = parse_json_body(&body, "subtask_checkpoints_body")?;
+    let plan = state
+        .engine()
+        .upsert_subtask_checkpoint_plan(&subtask_id, &req.code_baseline, req.steps, state.now_ts())
+        .map_err(|code| DaemonError::new(code, "subtask_checkpoints_upsert"))?;
+    Ok(Json(json!({ "ok": true, "checkpoints": plan })))
+}
+
+async fn post_subtask_checkpoint_confirm_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(subtask_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    let principal = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin, TokenRole::Node])
+        .map_err(|code| DaemonError::new(code, "subtask_checkpoint_confirm_auth"))?;
+    let req: khora_core::ConfirmCheckpointStepRequest =
+        parse_json_body(&body, "subtask_checkpoint_confirm_body")?;
+    if principal.role == TokenRole::Node && req.executor_node_id != principal.id {
+        return Err(DaemonError::new(
+            ErrCode::PermissionDenied,
+            "subtask_checkpoint_confirm_executor_mismatch",
+        ));
+    }
+    let plan = state
+        .engine()
+        .confirm_subtask_checkpoint_step(&subtask_id, req, state.now_ts())
+        .map_err(|code| DaemonError::new(code, "subtask_checkpoint_confirm"))?;
+    Ok(Json(json!({ "ok": true, "checkpoints": plan })))
+}
+
+async fn get_subtask_checkpoint_resume_plan_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(subtask_id): Path<String>,
+    Query(query): Query<BaselineQuery>,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(
+            &headers,
+            &[TokenRole::Admin, TokenRole::Node, TokenRole::Client],
+        )
+        .map_err(|code| DaemonError::new(code, "subtask_resume_plan_auth"))?;
+    let resume_plan = state
+        .engine()
+        .get_subtask_checkpoint_resume_plan(&subtask_id, query.baseline.as_deref(), state.now_ts())
+        .map_err(|code| DaemonError::new(code, "subtask_resume_plan"))?;
+    Ok(Json(json!({ "ok": true, "resume_plan": resume_plan })))
+}
+
+async fn put_subtask_evidence_policy_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(subtask_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "subtask_evidence_policy_auth"))?;
+    let req: EvidencePolicyBody = parse_json_body(&body, "subtask_evidence_policy_body")?;
+    let ledger = state
+        .engine()
+        .configure_subtask_evidence_policy(
+            &subtask_id,
+            req.require_evidence,
+            req.expected_baseline,
+            state.now_ts(),
+        )
+        .map_err(|code| DaemonError::new(code, "subtask_evidence_policy"))?;
+    Ok(Json(json!({ "ok": true, "ledger": ledger })))
+}
+
+async fn post_subtask_evidence_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(subtask_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    let principal = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin, TokenRole::Node])
+        .map_err(|code| DaemonError::new(code, "subtask_evidence_auth"))?;
+    let req: khora_core::RecordDeliveryEvidenceRequest =
+        parse_json_body(&body, "subtask_evidence_body")?;
+    if principal.role == TokenRole::Node && req.executor_node_id != principal.id {
+        return Err(DaemonError::new(
+            ErrCode::PermissionDenied,
+            "subtask_evidence_executor_mismatch",
+        ));
+    }
+    let (attempt, ledger) = state
+        .engine()
+        .record_subtask_delivery_evidence(&subtask_id, req, state.now_ts())
+        .map_err(|code| DaemonError::new(code, "subtask_evidence_record"))?;
+    Ok(Json(json!({
+        "ok": true,
+        "attempt": attempt,
+        "ledger": ledger,
+    })))
+}
+
+async fn get_subtask_delivery_report_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(subtask_id): Path<String>,
+    Query(query): Query<BaselineQuery>,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(
+            &headers,
+            &[TokenRole::Admin, TokenRole::Node, TokenRole::Client],
+        )
+        .map_err(|code| DaemonError::new(code, "subtask_delivery_auth"))?;
+    let report = state
+        .engine()
+        .get_subtask_delivery_report(&subtask_id, query.baseline.as_deref(), state.now_ts())
+        .map_err(|code| DaemonError::new(code, "subtask_delivery_report"))?;
+    Ok(Json(json!({ "ok": true, "delivery": report })))
+}
+
+async fn post_subtask_merge_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(subtask_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    let principal = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "subtask_merge_auth"))?;
+    let req: RecordMergeBody = parse_json_body(&body, "subtask_merge_body")?;
+    let lifecycle = state
+        .engine()
+        .record_subtask_merge(
+            &principal.id,
+            &subtask_id,
+            req.target_branch,
+            req.merge_commit_sha,
+            req.note,
+            state.now_ts(),
+        )
+        .map_err(|code| DaemonError::new(code, "subtask_merge"))?;
+    Ok(Json(json!({ "ok": true, "lifecycle": lifecycle })))
+}
+
+async fn post_subtask_release_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(subtask_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    let principal = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "subtask_release_auth"))?;
+    let req: RecordReleaseBody = parse_json_body(&body, "subtask_release_body")?;
+    let lifecycle = state
+        .engine()
+        .record_subtask_release(
+            &principal.id,
+            &subtask_id,
+            req.release_tag,
+            req.artifact_digest,
+            req.note,
+            state.now_ts(),
+        )
+        .map_err(|code| DaemonError::new(code, "subtask_release"))?;
+    Ok(Json(json!({ "ok": true, "lifecycle": lifecycle })))
+}
+
+async fn get_goal_scheduling_cost_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(goal_id): Path<String>,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(
+            &headers,
+            &[TokenRole::Admin, TokenRole::Node, TokenRole::Client],
+        )
+        .map_err(|code| DaemonError::new(code, "goal_scheduling_cost_auth"))?;
+    let report = state
+        .engine()
+        .goal_scheduling_cost_report(&goal_id, state.now_ts())
+        .map_err(|code| DaemonError::new(code, "goal_scheduling_cost"))?;
+    Ok(Json(json!({ "ok": true, "report": report })))
 }
