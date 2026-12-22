@@ -2021,3 +2021,342 @@ async fn p0_2_r7_regression_ws_empty_omitted_reconcile_legacy_live_and_keyed_sto
 
     server.abort();
 }
+
+#[tokio::test]
+async fn p0_2_r8_regression_uncertain_handoff_omitted_unkeyed_done_dup_ack_and_goal_sweep_guard() {
+    let tmp = TempDirGuard::new("khora_p02_r8");
+
+    // 1. Uncertain keyed/non-idempotent turn on disconnect: MUST freeze side effect, MUST NOT
+    //    auto-handoff to healthy peer, and reconnecting original node MUST NOT create dual-active.
+    {
+        let db = tmp.path().join("r8_uncertain_handoff.db");
+        let (host, engine, state, server) = spawn_live_hub(&db).await;
+        let (mut ws_win, _) = connect_and_register(&host, "n_win", "win_p02", vec![]).await;
+        let (mut ws_mac, _) = connect_and_register(&host, "n_mac", "mac_p02", vec![]).await;
+        let input = ClientInputPayload {
+            space_id: "sp_ops".to_string(),
+            target_node_id: Some("n_win".to_string()),
+            input_type: 0,
+            content: "r8 uncertain non-idempotent message".to_string(),
+        };
+        let tid = state
+            .submit_and_dispatch_idempotent("admin_0", input, Some("r8-uncertain-key"))
+            .expect("dispatch")
+            .turn_id;
+        let _ = tokio::time::timeout(Duration::from_secs(2), ws_win.next())
+            .await
+            .expect("win frame");
+        let req = SideEffectReserveRequest {
+            idempotency_key: "r8-mock-send".to_string(),
+            operation: "simulated_send".to_string(),
+            node_id: "n_win".to_string(),
+            turn_id: Some(tid.clone()),
+            space_id: Some("sp_ops".to_string()),
+            payload: json!({ "msg": 1 }),
+            safety: RetrySafety::NonIdempotentUnknownFreeze,
+        };
+        assert!(matches!(
+            engine
+                .reserve_side_effect(&req, state.now_ts())
+                .expect("reserve"),
+            SideEffectReserveOutcome::ProceedExecute { .. }
+        ));
+        drop(ws_win);
+        let mut peer_got_dispatch = false;
+        while let Ok(Some(Ok(Message::Text(t)))) =
+            tokio::time::timeout(Duration::from_millis(350), ws_mac.next()).await
+        {
+            let env: Envelope = serde_json::from_str(&t).expect("env");
+            if env.op == OpCode::TurnDispatch && env.p["turn_id"] == json!(tid) {
+                peer_got_dispatch = true;
+                break;
+            }
+        }
+        assert!(
+            !peer_got_dispatch,
+            "uncertain non-idempotent turn must NEVER auto-handoff to peer on disconnect"
+        );
+        assert!(
+            engine
+                .reliability_ledger()
+                .is_side_effect_frozen("r8-mock-send"),
+            "in-flight NonIdempotentUnknownFreeze side effect must freeze on disconnect"
+        );
+        let (_ws_win_re, _) =
+            connect_and_register(&host, "n_win", "win_p02", vec![tid.clone()]).await;
+        assert!(engine.nodes().get_active_turn("n_win", &tid).is_ok());
+        assert!(engine.nodes().get_active_turn("n_mac", &tid).is_err());
+        server.abort();
+    }
+
+    // 2. Safe unkeyed turn handoff syncs ReliabilityLedger ownership so reconnecting source cannot
+    //    revive a second active executor.
+    {
+        let db = tmp.path().join("r8_safe_handoff.db");
+        let (host, engine, state, server) = spawn_live_hub(&db).await;
+        let (mut ws_win, _) = connect_and_register(&host, "n_win", "win_p02", vec![]).await;
+        let (mut ws_mac, _) = connect_and_register(&host, "n_mac", "mac_p02", vec![]).await;
+        let tid = state
+            .submit_and_dispatch_idempotent(
+                "admin_0",
+                ClientInputPayload {
+                    space_id: "sp_ops".to_string(),
+                    target_node_id: Some("n_win".to_string()),
+                    input_type: 0,
+                    content: "r8 safe unkeyed handoff".to_string(),
+                },
+                None,
+            )
+            .expect("safe dispatch")
+            .turn_id;
+        let _ = tokio::time::timeout(Duration::from_secs(2), ws_win.next())
+            .await
+            .expect("win frame");
+        drop(ws_win);
+        let mut peer_got_dispatch = false;
+        while let Ok(Some(Ok(Message::Text(t)))) =
+            tokio::time::timeout(Duration::from_millis(800), ws_mac.next()).await
+        {
+            let env: Envelope = serde_json::from_str(&t).expect("env");
+            if env.op == OpCode::TurnDispatch && env.p["turn_id"] == json!(tid) {
+                peer_got_dispatch = true;
+                break;
+            }
+        }
+        assert!(
+            peer_got_dispatch,
+            "safe unkeyed turn should hand off cleanly"
+        );
+        assert_eq!(
+            engine
+                .reliability_ledger()
+                .get_in_flight(&tid)
+                .map(|t| t.node_id),
+            Some("n_mac".to_string())
+        );
+        let (_ws_win_re, welcome_win) =
+            connect_and_register(&host, "n_win", "win_p02", vec![tid.clone()]).await;
+        assert_eq!(welcome_win.p["stale_turn_ids"], json!([tid.clone()]));
+        assert!(engine.nodes().get_active_turn("n_win", &tid).is_err());
+        assert!(engine.nodes().get_active_turn("n_mac", &tid).is_ok());
+        server.abort();
+    }
+
+    // 3. Unkeyed turn disconnect + Hub restart + register omitting in_flight_turn_ids: in_flight
+    //    survives registration, post-Welcome pending op=204 returns Ack and records receipt ONCE,
+    //    and duplicate op=204 replays idempotently without double-recording.
+    for restart_hub in [false, true] {
+        let db = tmp.path().join(format!("r8_unkeyed_done_{restart_hub}.db"));
+        let (host, engine, state, server) = spawn_live_hub(&db).await;
+        let (mut ws_win, _) = connect_and_register(&host, "n_win", "win_p02", vec![]).await;
+        let tid = state
+            .submit_and_dispatch_idempotent(
+                "admin_0",
+                ClientInputPayload {
+                    space_id: "sp_ops".to_string(),
+                    target_node_id: Some("n_win".to_string()),
+                    input_type: 0,
+                    content: "r8 unkeyed pending done".to_string(),
+                },
+                None,
+            )
+            .expect("unkeyed dispatch")
+            .turn_id;
+        let _ = tokio::time::timeout(Duration::from_secs(2), ws_win.next())
+            .await
+            .expect("win dispatch");
+        drop(ws_win);
+
+        let (host2, next, state2, server2) = if restart_hub {
+            server.abort();
+            let _ = server.await;
+            drop(state);
+            drop(engine);
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            spawn_live_hub(&db).await
+        } else {
+            tokio::time::sleep(Duration::from_millis(120)).await;
+            (host, engine, state, server)
+        };
+        assert!(next.reliability_ledger().get_in_flight(&tid).is_some());
+        let (mut ws_new, _) = connect_and_register(&host2, "n_win", "win_p02", vec![]).await;
+        assert!(
+            next.reliability_ledger().get_in_flight(&tid).is_some(),
+            "omitted in_flight_turn_ids must preserve persisted unkeyed turn for pending op=204"
+        );
+
+        let done_payload = TurnDonePayload {
+            turn_id: tid.clone(),
+            status_code: 0,
+            output: "r8 unkeyed done output".to_string(),
+            usage: UsageStats {
+                in_tokens: 40,
+                cached_in_tokens: 0,
+                out_tokens: 15,
+                latency_ms: 80,
+            },
+            phases: Vec::new(),
+        };
+        for seq in [30_u64, 31_u64] {
+            let env = Envelope {
+                v: PROTOCOL_VERSION,
+                op: OpCode::TurnDone,
+                seq,
+                ref_seq: None,
+                ts: state2.now_ts(),
+                p: serde_json::to_value(&done_payload).expect("done json"),
+            };
+            ws_new
+                .send(Message::Text(serde_json::to_string(&env).unwrap().into()))
+                .await
+                .expect("send done");
+            let reply = tokio::time::timeout(Duration::from_secs(2), ws_new.next())
+                .await
+                .expect("ack timeout")
+                .expect("ack stream")
+                .expect("ack ok");
+            let ack: Envelope = match reply {
+                Message::Text(t) => serde_json::from_str(&t).expect("ack env"),
+                other => panic!("unexpected: {other:?}"),
+            };
+            assert_eq!(ack.op, OpCode::Ack);
+        }
+        let receipt = next
+            .reliability_ledger()
+            .get_turn_receipt(&tid)
+            .expect("receipt recorded once");
+        assert_eq!(receipt.duplicate_replay_count, 1);
+        assert!(next.reliability_ledger().get_in_flight(&tid).is_none());
+        server2.abort();
+    }
+
+    // 4. Goal verification 90s sweep guard across Hub restart (both omitted & frozen) + resume
+    //    after explicit human resolution / authoritative reconcile.
+    {
+        let db = tmp.path().join("r8_goal_sweep_guard.db");
+        let mut engine = HubEngine::with_db_path(&db).expect("engine");
+        engine.hydrate_from_store().expect("hydrate");
+        for nid in ["n_owner", "n_ver"] {
+            engine
+                .handle_node_register(
+                    RegisterPayload {
+                        node_id: nid.to_string(),
+                        node_kind: NodeKind::ExternalAdapter,
+                        cached_meta_version: 0,
+                        local_tools: Vec::new(),
+                        quota_ratio: 1.0,
+                        load_ratio: 0.1,
+                        security_policy: None,
+                    },
+                    1_000,
+                )
+                .expect("reg");
+        }
+        engine
+            .create_space(Space {
+                space_id: "sp_goal_r8".to_string(),
+                space_type: SpaceType::DynamicGroup,
+                gov_policy: GovPolicy::Autonomous,
+                member_ids: vec!["n_owner".to_string(), "n_ver".to_string()],
+                shared_mem_scope_id: "mem_goal_r8".to_string(),
+                stage_hint: None,
+                max_turns: 100,
+                token_budget_cap: 500_000,
+                on_close_archive_mode: 0,
+            })
+            .expect("space");
+        let goal = engine
+            .create_goal(
+                "admin_0",
+                khora_proto::CreateGoalBody {
+                    goal_id: None,
+                    space_id: "sp_goal_r8".to_string(),
+                    objective: "r8 verify guard".to_string(),
+                    acceptance_criteria: None,
+                    max_retries: Some(2),
+                },
+                1_001,
+            )
+            .expect("goal");
+        let (st, _) = engine
+            .add_subtask(
+                &goal.goal_id,
+                khora_proto::CreateSubtaskBody {
+                    subtask_id: None,
+                    owner_node_id: Some("n_owner".to_string()),
+                    verifier_node_id: Some("n_ver".to_string()),
+                    depends_on: Vec::new(),
+                    required_caps: Vec::new(),
+                    resource_locks: Vec::new(),
+                    reasoning_effort: None,
+                    content: "verify me".to_string(),
+                    max_retries: Some(2),
+                },
+                1_002,
+            )
+            .expect("subtask");
+        let (in_rev, ds) = engine
+            .complete_subtask("n_owner", &st.subtask_id, true, "done".to_string(), 1_003)
+            .expect("complete");
+        let tid = in_rev.active_turn_id.expect("verify tid");
+        assert_eq!(ds[0].payload.turn_id, tid);
+        let se_req = SideEffectReserveRequest {
+            idempotency_key: "r8-goal-mock-se".to_string(),
+            operation: "mock_verify_action".to_string(),
+            node_id: "n_ver".to_string(),
+            turn_id: Some(tid.clone()),
+            space_id: Some("sp_goal_r8".to_string()),
+            payload: json!({}),
+            safety: RetrySafety::NonIdempotentUnknownFreeze,
+        };
+        assert!(matches!(
+            engine.reserve_side_effect(&se_req, 1_004).expect("se"),
+            SideEffectReserveOutcome::ProceedExecute { .. }
+        ));
+
+        drop(engine);
+        engine = HubEngine::with_db_path(&db).expect("reopen");
+        engine.hydrate_from_store().expect("rehydrate");
+        engine
+            .handle_node_register(
+                RegisterPayload {
+                    node_id: "n_ver".to_string(),
+                    node_kind: NodeKind::ExternalAdapter,
+                    cached_meta_version: 0,
+                    local_tools: Vec::new(),
+                    quota_ratio: 1.0,
+                    load_ratio: 0.1,
+                    security_policy: None,
+                },
+                1_091,
+            )
+            .expect("rereg ver");
+        let (rep, _) = engine
+            .reconcile_node_state_with_mode("n_ver", NodeReconcileRequest::default(), false, 1_091)
+            .expect("reconcile omitted");
+        assert!(rep.reconciled_frozen_unknown.contains(&tid));
+        assert!(
+            engine
+                .sweep_goal_boards(1_093)
+                .expect("sweep 90s")
+                .dispatches
+                .is_empty()
+        );
+
+        // After human confirms side effect was not applied, scheduling resumes cleanly!
+        engine
+            .resolve_frozen_side_effect(
+                "r8-goal-mock-se",
+                "admin_0",
+                SideEffectHumanResolution::ConfirmNotAppliedAllowRetry,
+                None,
+                None,
+                1_095,
+            )
+            .expect("resolve se");
+        let resumed = engine.sweep_goal_boards(1_096).expect("sweep resumed");
+        assert_eq!(resumed.dispatches.len(), 1);
+        assert_eq!(resumed.dispatches[0].target_node_id, "n_ver");
+        assert_ne!(resumed.dispatches[0].payload.turn_id, tid);
+    }
+}

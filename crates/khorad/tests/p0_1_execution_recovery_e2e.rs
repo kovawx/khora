@@ -3096,3 +3096,287 @@ async fn p0_1_r7_regression_restart_telemetry_heartbeat_chunk_newcommand_ahead_s
         0
     );
 }
+
+#[tokio::test]
+async fn p0_1_r8_regression_same_second_and_older_command_finish_invalidate_recovery_live_and_restart()
+ {
+    for mode in ["same_second", "older", "conflict_exit_code"] {
+        for restart in [false, true] {
+            let tmp = TempDirGuard::new(&format!("khora_p01_r8_{mode}_{restart}"));
+            let db_path = tmp.path().join("r8_progress.db");
+            let base_ts = 1_797_945_000_i64;
+            let engine = Arc::new(HubEngine::with_db_path(&db_path).expect("engine"));
+            engine.hydrate_from_store().expect("hydrate");
+            engine
+                .create_space(Space {
+                    space_id: "sp_r8".to_string(),
+                    space_type: SpaceType::DynamicGroup,
+                    gov_policy: GovPolicy::Autonomous,
+                    member_ids: vec!["n_r8".to_string()],
+                    shared_mem_scope_id: "mem_r8".to_string(),
+                    stage_hint: None,
+                    max_turns: 50,
+                    token_budget_cap: 500_000,
+                    on_close_archive_mode: 0,
+                })
+                .expect("space");
+            engine
+                .upsert_node_meta(NodeMeta {
+                    node_id: "n_r8".to_string(),
+                    meta_version: 1,
+                    lifecycle_state: LifecycleState::Offline,
+                    reason_code: ReasonCode::Normal,
+                    feature_flags: FeatureFlags::empty(),
+                    contract: NodeContract {
+                        cap_codes: vec![1001],
+                        effective_ctx_tokens: 64_000,
+                        protocol_caps: PROTOCOL_CAP_TARGETED_TURN_RECOVERY,
+                        allowed_tools: Vec::new(),
+                        approval_required_tools: Vec::new(),
+                        idle_sleep_sec: 900,
+                        token_budget_daily: 500_000,
+                    },
+                    empirical: Default::default(),
+                    core_payload: CorePayload {
+                        essence: "r8 worker".to_string(),
+                        samples: Vec::new(),
+                    },
+                    metrics: BTreeMap::new(),
+                    metric_rules: Vec::new(),
+                    runtime_control: None,
+                    capability_note: None,
+                })
+                .expect("meta");
+            engine
+                .handle_node_register(
+                    RegisterPayload {
+                        node_id: "n_r8".to_string(),
+                        node_kind: NodeKind::ExternalAdapter,
+                        cached_meta_version: 1,
+                        local_tools: Vec::new(),
+                        quota_ratio: 1.0,
+                        load_ratio: 0.1,
+                        security_policy: None,
+                    },
+                    base_ts,
+                )
+                .expect("reg");
+            engine.set_node_connection_recovery_caps(
+                "n_r8",
+                Some(PROTOCOL_CAP_TARGETED_TURN_RECOVERY),
+                Some(1),
+            );
+            let tokens = Arc::new(TokenStore::new());
+            let state = Arc::new(HubState::new(Arc::clone(&engine), tokens));
+            let (ws_tx, mut ws_rx) = tokio::sync::mpsc::channel(16);
+            let (shut_tx, _shut_rx) = tokio::sync::oneshot::channel();
+            state
+                .bind_node_conn_with_fencing("n_r8", 1, 1, ws_tx, shut_tx)
+                .expect("bind");
+
+            let d1 = engine
+                .submit_client_input(
+                    "admin_0",
+                    ClientInputPayload {
+                        space_id: "sp_r8".to_string(),
+                        target_node_id: Some("n_r8".to_string()),
+                        input_type: 0,
+                        content: "r8 progress guard".to_string(),
+                    },
+                    base_ts + 1,
+                )
+                .expect("d1");
+            let t1 = d1.payload.turn_id.clone();
+
+            // Establish stalled baseline at seq=4, last_command_finished_at=base_ts+10
+            let t_stall = base_ts + 780;
+            engine
+                .ingest_execution_telemetry(
+                    "n_r8",
+                    &ExecutionTelemetry {
+                        turn_id: Some(t1.clone()),
+                        activity: Some(ExecutionActivityKind::ModelWaiting),
+                        active_child_processes: Some(0),
+                        last_command_exit_code: Some(0),
+                        last_command_finished_at: Some(base_ts + 10),
+                        progress_seq: Some(4),
+                        reported_at: Some(t_stall),
+                        ..Default::default()
+                    },
+                    t_stall,
+                )
+                .expect("baseline tel");
+
+            let (req_res, _) = state
+                .recover_stalled_turn("admin_0", "n_r8", &t1, None, None, true, t_stall + 1)
+                .expect("request recovery");
+            assert!(req_res.pending_confirmation);
+            assert!(ws_rx.try_recv().is_ok());
+            let conf = khora_core::TurnRecoveryConfirmation {
+                recovery_request_id: req_res.recovery_request_id.clone().expect("req id"),
+                target_turn_id: t1.clone(),
+                result_code: RecoveryConfirmationCode::TargetStopped,
+                observed_progress_seq: Some(4),
+                command_exit_code: Some(0),
+                active_child_processes: Some(0),
+            };
+
+            match mode {
+                "same_second" => {
+                    // Same reported_at without new progress_seq: older then newer command finish
+                    engine
+                        .ingest_execution_telemetry(
+                            "n_r8",
+                            &ExecutionTelemetry {
+                                turn_id: Some(t1.clone()),
+                                activity: Some(ExecutionActivityKind::ModelWaiting),
+                                active_child_processes: Some(0),
+                                last_command_exit_code: Some(0),
+                                last_command_finished_at: Some(base_ts + 10),
+                                reported_at: Some(t_stall + 2),
+                                ..Default::default()
+                            },
+                            t_stall + 2,
+                        )
+                        .expect("same_second old");
+                    engine
+                        .ingest_execution_telemetry(
+                            "n_r8",
+                            &ExecutionTelemetry {
+                                turn_id: Some(t1.clone()),
+                                activity: Some(ExecutionActivityKind::ModelWaiting),
+                                active_child_processes: Some(0),
+                                last_command_exit_code: Some(0),
+                                last_command_finished_at: Some(t_stall + 2),
+                                reported_at: Some(t_stall + 2),
+                                ..Default::default()
+                            },
+                            t_stall + 2,
+                        )
+                        .expect("same_second new");
+                }
+                "older" => {
+                    // Newer command finish at t+2 followed by regressed/older sample at t+3
+                    engine
+                        .ingest_execution_telemetry(
+                            "n_r8",
+                            &ExecutionTelemetry {
+                                turn_id: Some(t1.clone()),
+                                activity: Some(ExecutionActivityKind::ModelWaiting),
+                                active_child_processes: Some(0),
+                                last_command_exit_code: Some(0),
+                                last_command_finished_at: Some(t_stall + 2),
+                                reported_at: Some(t_stall + 2),
+                                ..Default::default()
+                            },
+                            t_stall + 2,
+                        )
+                        .expect("older new");
+                    engine
+                        .ingest_execution_telemetry(
+                            "n_r8",
+                            &ExecutionTelemetry {
+                                turn_id: Some(t1.clone()),
+                                activity: Some(ExecutionActivityKind::ModelWaiting),
+                                active_child_processes: Some(0),
+                                last_command_exit_code: Some(0),
+                                last_command_finished_at: Some(base_ts + 10),
+                                reported_at: Some(t_stall + 3),
+                                ..Default::default()
+                            },
+                            t_stall + 3,
+                        )
+                        .expect("older regressed");
+                }
+                _ => {
+                    // Non-progress same-second conflict on command exit code
+                    engine
+                        .ingest_execution_telemetry(
+                            "n_r8",
+                            &ExecutionTelemetry {
+                                turn_id: Some(t1.clone()),
+                                activity: Some(ExecutionActivityKind::ModelWaiting),
+                                active_child_processes: Some(0),
+                                last_command_exit_code: Some(0),
+                                last_command_finished_at: Some(base_ts + 10),
+                                reported_at: Some(t_stall + 2),
+                                ..Default::default()
+                            },
+                            t_stall + 2,
+                        )
+                        .expect("exit 0");
+                    engine
+                        .ingest_execution_telemetry(
+                            "n_r8",
+                            &ExecutionTelemetry {
+                                turn_id: Some(t1.clone()),
+                                activity: Some(ExecutionActivityKind::ModelWaiting),
+                                active_child_processes: Some(0),
+                                last_command_exit_code: Some(1),
+                                last_command_finished_at: Some(base_ts + 10),
+                                reported_at: Some(t_stall + 2),
+                                ..Default::default()
+                            },
+                            t_stall + 2,
+                        )
+                        .expect("exit 1");
+                }
+            }
+
+            let (engine_check, state_check) = if restart {
+                drop(state);
+                drop(engine);
+                let eng2 = Arc::new(HubEngine::with_db_path(&db_path).expect("reopen"));
+                eng2.hydrate_from_store().expect("rehydrate");
+                eng2.handle_node_register(
+                    RegisterPayload {
+                        node_id: "n_r8".to_string(),
+                        node_kind: NodeKind::ExternalAdapter,
+                        cached_meta_version: 1,
+                        local_tools: Vec::new(),
+                        quota_ratio: 1.0,
+                        load_ratio: 0.1,
+                        security_policy: None,
+                    },
+                    t_stall + 4,
+                )
+                .expect("rereg");
+                let _ = eng2.reconcile_node_state(
+                    "n_r8",
+                    khora_core::NodeReconcileRequest {
+                        in_flight_turn_ids: vec![t1.clone()],
+                        completed_turns: Vec::new(),
+                    },
+                    t_stall + 4,
+                );
+                let st2 = Arc::new(HubState::new(
+                    Arc::clone(&eng2),
+                    Arc::new(TokenStore::new()),
+                ));
+                (eng2, st2)
+            } else {
+                (engine, state)
+            };
+
+            let (res, _) = state_check
+                .confirm_stalled_turn_recovery("n_r8", "n_r8", &conf, t_stall + 5)
+                .expect("confirm");
+            assert!(
+                !res.recovered,
+                "mode={mode} restart={restart} must NOT release turn on old confirmation"
+            );
+            assert!(
+                engine_check.nodes().get_active_turn("n_r8", &t1).is_ok(),
+                "mode={mode} restart={restart} must keep turn active"
+            );
+            if mode != "conflict_exit_code" {
+                assert_eq!(res.outcome, RecoveryActionOutcome::AbortedNewProgress);
+            } else {
+                assert_eq!(
+                    res.outcome,
+                    RecoveryActionOutcome::EscalatedInsufficientEvidence
+                );
+            }
+        }
+    }
+}

@@ -681,4 +681,37 @@ async fn p0_3_permission_boundaries_model_guard_expiry_cross_space_and_redacted_
     assert!(!raw_audit_json.contains("hunter2_secret_value"));
     assert!(!raw_audit_json.contains("sk-model-secret-777"));
     assert!(raw_audit_json.contains("[REDACTED]"));
+
+    // 8. Combined main+P0-3 boundary check: read-only Observer pass (`kho_*`) cannot read
+    //    internal reliability/effects/security endpoints or mutate state.
+    let (obs_create_st, obs_create_body) = http_json(
+        &app,
+        "POST",
+        "/v1/access/passes",
+        "adm_p03",
+        Some(json!({
+            "kind": "observer",
+            "label": "p03-observer-check",
+            "ttl_hours": 1
+        })),
+    )
+    .await;
+    assert_eq!(obs_create_st, StatusCode::CREATED);
+    let obs_token = obs_create_body["token"]
+        .as_str()
+        .expect("observer token")
+        .to_string();
+    for blocked_path in [
+        "/v1/security/audit",
+        "/v1/reliability/recovery-audit",
+        "/v1/reliability/dispatch-keys",
+        "/v1/nodes/n_alpha/security-boundary",
+    ] {
+        let (st_obs, _) = http_json(&app, "GET", blocked_path, &obs_token, None).await;
+        assert_eq!(
+            st_obs,
+            StatusCode::FORBIDDEN,
+            "observer token must be blocked from {blocked_path}"
+        );
+    }
 }

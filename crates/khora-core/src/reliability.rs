@@ -393,6 +393,12 @@ pub fn parse_turn_seq_from_id(turn_id: &str) -> Option<u64> {
     None
 }
 
+/// Snapshot tuple of in-flight turns and dispatch idempotency keys.
+pub type InFlightAndKeysSnapshot = (
+    Vec<PersistedInFlightTurn>,
+    HashMap<String, DispatchKeyRecord>,
+);
+
 /// Snapshot tuple of committed turn receipts, in-flight turns, and dispatch idempotency keys.
 pub type ReliabilityTurnsSnapshot = (
     Vec<TurnReceipt>,
@@ -738,13 +744,7 @@ impl ReliabilityLedger {
         turn_id: &str,
         new_node_id: &str,
         now_ts: i64,
-    ) -> Result<
-        Option<(
-            Vec<PersistedInFlightTurn>,
-            HashMap<String, DispatchKeyRecord>,
-        )>,
-        ErrCode,
-    > {
+    ) -> Result<Option<InFlightAndKeysSnapshot>, ErrCode> {
         let mut state = self.write_state()?;
         let dkey_opt = {
             let Some(turn) = state.in_flight_turns.get_mut(turn_id) else {

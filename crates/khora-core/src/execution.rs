@@ -1472,12 +1472,11 @@ impl ExecutionTracker {
                         advanced_progress = true;
                     }
                     if let Some(ref mut pending) = entry.pending_recovery {
-                        let saw_newer_cmd_fin =
-                            entry.last_command_finished_at.is_some_and(|fin| {
-                                pending
-                                    .baseline_command_finished_at
-                                    .map_or(fin >= pending.requested_at, |base| fin > base)
-                            });
+                        let saw_newer_cmd_fin = entry.last_command_finished_at.is_some_and(|fin| {
+                            pending
+                                .baseline_command_finished_at
+                                .map_or(fin >= pending.requested_at, |base| fin > base)
+                        });
                         if advanced_progress
                             || entry.progress_seq > pending.expected_progress_seq
                             || saw_newer_cmd_fin

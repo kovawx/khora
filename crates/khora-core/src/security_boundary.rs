@@ -239,6 +239,15 @@ impl SecurityBoundaryManager {
         }
     }
 
+    /// Returns `true` when an explicit [`SecurityBoundaryPolicy`] has been configured for `node_id`.
+    #[must_use]
+    pub fn has_explicit_policy(&self, node_id: &str) -> bool {
+        self.inner
+            .read()
+            .ok()
+            .is_some_and(|g| g.policies.contains_key(node_id))
+    }
+
     /// Returns the effective [`SecurityBoundaryPolicy`] for `node_id` (defaults to safe `forbid_model_escalation: true`).
     #[must_use]
     pub fn get_policy(&self, node_id: &str) -> SecurityBoundaryPolicy {

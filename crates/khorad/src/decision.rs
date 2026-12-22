@@ -194,7 +194,11 @@ pub struct SystemOneRequest {
 pub struct SystemOneAnswer {
     #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
     pub answer_type: Option<String>,
-    #[serde(default, alias = "probability", skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        alias = "probability",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub noul: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<String>,
@@ -607,9 +611,7 @@ pub async fn test_decision_engine(
 
     let req = SystemOneRequest {
         model: cfg.model.clone(),
-        state: json!(
-            "Please fix the WebSocket reconnect timeout bug in Rust and add a unit test."
-        ),
+        state: json!("Please fix the WebSocket reconnect timeout bug in Rust and add a unit test."),
         questions,
     };
 
@@ -862,7 +864,9 @@ pub async fn decide_inbound_route(
     questions.insert(
         "effort_level".to_string(),
         SystemOneQuestion::Score {
-            instructions: Some("Rate the reasoning effort needed to handle this message.".to_string()),
+            instructions: Some(
+                "Rate the reasoning effort needed to handle this message.".to_string(),
+            ),
             criteria: vec![
                 "Quick casual reply or simple status lookup".to_string(),
                 "Standard coding, review, or tool-assisted task".to_string(),
@@ -1035,7 +1039,9 @@ pub async fn evaluate_handoff_loop(
     questions.insert(
         "needs_human_intervention".to_string(),
         SystemOneQuestion::Noul {
-            instructions: Some("Does this handoff sequence require human intervention?".to_string()),
+            instructions: Some(
+                "Does this handoff sequence require human intervention?".to_string(),
+            ),
         },
     );
     questions.insert(
@@ -1062,7 +1068,10 @@ pub async fn evaluate_handoff_loop(
     let now_ts = state.now_ts();
     match call_systemone_tracked(state, &cfg, &req, "handoff_supervision", now_ts).await {
         Ok((resp, latency_ms)) => {
-            let loop_p = resp.answers.get("is_unproductive_loop").and_then(|a| a.noul);
+            let loop_p = resp
+                .answers
+                .get("is_unproductive_loop")
+                .and_then(|a| a.noul);
             let human_p = resp
                 .answers
                 .get("needs_human_intervention")
@@ -1073,7 +1082,9 @@ pub async fn evaluate_handoff_loop(
 
             let action = if act_conf >= cfg.min_confidence {
                 match act_str {
-                    "allow_continue" if loop_p.unwrap_or(0.0) < 0.55 => HandoffAction::AllowContinue,
+                    "allow_continue" if loop_p.unwrap_or(0.0) < 0.55 => {
+                        HandoffAction::AllowContinue
+                    }
                     "pause_autonomy"
                         if loop_p.unwrap_or(0.0) >= 0.88 && human_p.unwrap_or(0.0) >= 0.80 =>
                     {
@@ -1231,9 +1242,7 @@ pub async fn evaluate_approval_risk(
             true,
             format!(
                 "auto_allow_all (unattended; risk={risk_label}{})",
-                risk_score
-                    .map(|s| format!(":{s:.2}"))
-                    .unwrap_or_default()
+                risk_score.map(|s| format!(":{s:.2}")).unwrap_or_default()
             ),
         ),
         ApprovalAutoMode::AutoAllowLowRisk => {
@@ -1262,15 +1271,15 @@ pub async fn evaluate_approval_risk(
                 )
             }
         }
-        ApprovalAutoMode::AdvisoryOnly => (
-            false,
-            format!("advisory_only (risk={risk_label})"),
-        ),
+        ApprovalAutoMode::AdvisoryOnly => (false, format!("advisory_only (risk={risk_label})")),
     };
 
     // P0-3 hard permission boundary: model suggestions MUST NEVER override an explicit deny,
-    // revive an expired authorization grant, cross restricted space boundaries, or expand
-    // existing authorization scope.
+    // revive an expired authorization grant, cross restricted space boundaries, authorize unlisted
+    // tools, expand a SecurityTier::Allowlist scope, or escalate past an explicit node security
+    // boundary (`forbid_model_escalation: true`). When no explicit node boundary restricts model
+    // escalation and the node is in `RequireApproval`, System One (`AutoAllowLowRisk`) may still
+    // triage declared `approval_required_tools`.
     if auto_allow {
         let boundary = state
             .engine()
@@ -1281,11 +1290,27 @@ pub async fn evaluate_approval_risk(
                 .security_boundary_manager()
                 .is_space_allowed(node_id, sp)
         });
+        let has_explicit_boundary = state
+            .engine()
+            .security_boundary_manager()
+            .has_explicit_policy(node_id);
+        let node_tier = state
+            .engine()
+            .get_node_security_policy(node_id)
+            .map(|p| p.tier)
+            .unwrap_or(khora_proto::SecurityTier::RequireApproval);
+        let scope_escalation_blocked = match boundary.authorization_level {
+            khora_core::ToolAuthorizationLevel::Unauthorized => true,
+            khora_core::ToolAuthorizationLevel::ApprovalRequired => {
+                has_explicit_boundary || node_tier == khora_proto::SecurityTier::Allowlist
+            }
+            _ => !boundary.allowed_to_auto_approve,
+        };
         let must_block = boundary.explicitly_denied
             || boundary.grant_expired
             || space_restricted
             || ((used_jev || mode == ApprovalAutoMode::AutoAllowLowRisk)
-                && !boundary.allowed_to_auto_approve);
+                && scope_escalation_blocked);
         if must_block {
             auto_allow = false;
             reason = format!(
@@ -1415,15 +1440,19 @@ pub async fn pick_subtask_owner(
             let picked = best_ans
                 .and_then(|a| a.choice.clone())
                 .filter(|nid| candidates.contains_key(nid) && conf >= cfg.min_confidence);
-            let eff = resp.answers.get("complexity").and_then(|a| a.score).map(|s| {
-                if s < 0.6 {
-                    ReasoningEffort::Low
-                } else if s < 1.4 {
-                    ReasoningEffort::Medium
-                } else {
-                    ReasoningEffort::High
-                }
-            });
+            let eff = resp
+                .answers
+                .get("complexity")
+                .and_then(|a| a.score)
+                .map(|s| {
+                    if s < 0.6 {
+                        ReasoningEffort::Low
+                    } else if s < 1.4 {
+                        ReasoningEffort::Medium
+                    } else {
+                        ReasoningEffort::High
+                    }
+                });
             append_audit_entry(
                 state,
                 DecisionAuditEntry {
@@ -1535,7 +1564,11 @@ pub async fn suggest_and_assign_goal_subtasks(
                 continue;
             }
 
-            let role_label = if need_owner { "owner" } else { "independent_verifier" };
+            let role_label = if need_owner {
+                "owner"
+            } else {
+                "independent_verifier"
+            };
             let mut questions = BTreeMap::new();
             questions.insert(
                 "best_node".to_string(),
@@ -1550,7 +1583,9 @@ pub async fn suggest_and_assign_goal_subtasks(
                 questions.insert(
                     "complexity".to_string(),
                     SystemOneQuestion::Score {
-                        instructions: Some("Rate the engineering complexity of this subtask.".to_string()),
+                        instructions: Some(
+                            "Rate the engineering complexity of this subtask.".to_string(),
+                        ),
                         criteria: vec![
                             "Simple quick check or minor update".to_string(),
                             "Standard multi-step implementation or test".to_string(),
@@ -1594,15 +1629,20 @@ pub async fn suggest_and_assign_goal_subtasks(
                     if let Some(ref nid) = picked {
                         let patch = PatchSubtaskRequest {
                             owner_node_id: if need_owner { Some(nid.clone()) } else { None },
-                            verifier_node_id: if need_verifier { Some(nid.clone()) } else { None },
+                            verifier_node_id: if need_verifier {
+                                Some(nid.clone())
+                            } else {
+                                None
+                            },
                             reasoning_effort: if need_owner { eff } else { None },
                             ..PatchSubtaskRequest::default()
                         };
-                        if let Ok((_, sweep)) =
-                            state
-                                .engine()
-                                .patch_subtask("jev_decision", &st.subtask_id, patch, now_ts)
-                        {
+                        if let Ok((_, sweep)) = state.engine().patch_subtask(
+                            "jev_decision",
+                            &st.subtask_id,
+                            patch,
+                            now_ts,
+                        ) {
                             state.forward_handoffs(&sweep.dispatches);
                             assigned = assigned.saturating_add(1);
                         }
@@ -1867,7 +1907,10 @@ pub async fn evaluate_verification_impasse(
 
     match call_systemone_tracked(state, &cfg, &req, "verify_impasse_arbiter", now_ts).await {
         Ok((resp, latency_ms)) => {
-            let choice = resp.answers.get("impasse_verdict").and_then(|a| a.choice.as_deref());
+            let choice = resp
+                .answers
+                .get("impasse_verdict")
+                .and_then(|a| a.choice.as_deref());
             let conf = resp
                 .answers
                 .get("impasse_verdict")
@@ -1977,7 +2020,10 @@ mod tests {
         let parsed: SystemOneResponse =
             serde_json::from_str(map_legend_json).expect("parse map legend");
         assert_eq!(parsed.id, "a57dc1ea-2f0f-9090-82ad-2b9dcd1e440b");
-        assert_eq!(parsed.answers["route_target"].choice.as_deref(), Some("coder_agent"));
+        assert_eq!(
+            parsed.answers["route_target"].choice.as_deref(),
+            Some("coder_agent")
+        );
         assert!(parsed.answers["complexity"].score.unwrap_or(0.0) > 1.0);
         assert!(parsed.answers["is_engineering_task"].noul.unwrap_or(0.0) > 0.9);
     }
