@@ -882,7 +882,8 @@ async fn p0_2_real_entrypoints_idempotency_concurrency_cross_node_and_restart() 
 
     let (host2, engine2, _state2, server2) = spawn_live_hub(&db_path).await;
     let app2 = format!("http://{host2}");
-    let (_ws_win2, _) = connect_and_register(&host2, "n_win", "win_p02", Vec::new()).await;
+    let (_ws_win2, _) =
+        connect_and_register(&host2, "n_win", "win_p02", vec![http_turn_id.clone()]).await;
 
     let resp_after_restart = client
         .post(format!("{app2}/v1/input"))

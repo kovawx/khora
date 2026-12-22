@@ -41,8 +41,8 @@ use khora_proto::{
     ExtDocument, FlowEdge, GoalRecord, GoalWithSubtasks, MemCardPatchPayload, MemScope,
     MemSearchResPayload, MemoryCard, MemorySyncReq, MemorySyncRes, MetricDeltaPayload,
     MetricUpdateBody, NodeMeta, NodeMetaPatchPayload, NodePricing, NodeRecordsResponse,
-    OffboardReqPayload, OffboardResPayload, PatchScheduledTaskBody, PersonaSyncReq,
-    PersonaSyncRes, ProposalStatus, ProposeEvolutionBody, ProtocolSpec, ProvisionNodeRequest,
+    OffboardReqPayload, OffboardResPayload, PatchScheduledTaskBody, PersonaSyncReq, PersonaSyncRes,
+    ProposalStatus, ProposeEvolutionBody, ProtocolSpec, ProvisionNodeRequest,
     ProvisionNodeResponse, ReflectRelationBody, ReflectRelationResponse, RelationImpression,
     RelationUpsertBody, ScheduledTask, SecurityPolicy, Space, SubtaskRecord, TokenRole,
     WorldStimulusRequest, WorldStimulusResponse,
@@ -157,6 +157,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/v1/reliability/recovery-audit",
             get(get_reliability_recovery_audit),
         )
+        .route(
+            "/v1/reliability/dispatch-keys/{idempotency_key}/resolve",
+            post(post_dispatch_key_resolve),
+        )
         .route("/v1/effects/execute", post(post_effect_execute))
         .route("/v1/effects/{idempotency_key}", get(get_effect_record))
         .route(
@@ -254,7 +258,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             get(get_world_channels).put(put_world_channels),
         )
         .route("/v1/world/channels/test", post(post_world_webhooks_test))
-        .route("/v1/world/channels/inbound", post(post_world_channels_inbound))
+        .route(
+            "/v1/world/channels/inbound",
+            post(post_world_channels_inbound),
+        )
         .route(
             "/v1/world/channels/{channel_id}/webhook",
             post(post_world_channel_webhook),
@@ -2444,7 +2451,10 @@ fn build_channels_snapshot(state: &HubState) -> Value {
                 })
                 .unwrap_or(Value::Null);
             if let Some(obj) = bi_val.as_object_mut() {
-                obj.insert("has_client_secret".to_string(), serde_json::json!(has_bi_secret));
+                obj.insert(
+                    "has_client_secret".to_string(),
+                    serde_json::json!(has_bi_secret),
+                );
             }
             serde_json::json!({
                 "id": ch.id,
@@ -2511,7 +2521,9 @@ async fn put_world_channels(
         render: webhooks::WebhookRenderConfig {
             console_url: req.console_url.or(existing.render.console_url.clone()),
             tz_offset_min: req.tz_offset_min.or(existing.render.tz_offset_min),
-            templates: req.templates.unwrap_or_else(|| existing.render.templates.clone()),
+            templates: req
+                .templates
+                .unwrap_or_else(|| existing.render.templates.clone()),
             labels: req.labels.unwrap_or_else(|| existing.render.labels.clone()),
         },
     };
@@ -2589,8 +2601,9 @@ fn resolve_inbound_attachments(
             .content_base64
             .split_once("base64,")
             .map_or(att.content_base64.as_str(), |(_, rest)| rest);
-        let bytes = media::decode_base64(raw_b64)
-            .map_err(|code| DaemonError::with_detail(code, "channel_inbound_att_b64", "invalid base64"))?;
+        let bytes = media::decode_base64(raw_b64).map_err(|code| {
+            DaemonError::with_detail(code, "channel_inbound_att_b64", "invalid base64")
+        })?;
         let rec = media::save_media_bytes(
             state,
             &bytes,
@@ -2679,12 +2692,8 @@ async fn post_world_channels_inbound(
             let (ptx, mut prx) = tokio::sync::mpsc::unbounded_channel();
             let state_exec = Arc::clone(&state_bg);
             let exec_handle = tokio::spawn(async move {
-                channels::execute_inbound_message_with_progress(
-                    &state_exec,
-                    inbound_msg,
-                    Some(ptx),
-                )
-                .await
+                channels::execute_inbound_message_with_progress(&state_exec, inbound_msg, Some(ptx))
+                    .await
             });
             while let Some(ev) = prx.recv().await {
                 let kind = match &ev {
@@ -2710,9 +2719,7 @@ async fn post_world_channels_inbound(
         });
         let stream = futures_util::stream::unfold(rx, |mut rx| async move {
             let (ev_name, data) = rx.recv().await?;
-            let ev = SseEvent::default()
-                .event(ev_name)
-                .data(data.to_string());
+            let ev = SseEvent::default().event(ev_name).data(data.to_string());
             Some((Ok::<SseEvent, std::convert::Infallible>(ev), rx))
         });
         return Ok(Sse::new(stream)
@@ -2897,7 +2904,11 @@ async fn get_action_confirm(
         }
         return html_response(
             StatusCode::BAD_REQUEST,
-            action_links::render_result_html(false, "Missing Token", "No action token was provided."),
+            action_links::render_result_html(
+                false,
+                "Missing Token",
+                "No action token was provided.",
+            ),
         );
     };
     match state.action_links().verify_token(token, now) {
@@ -2958,7 +2969,11 @@ async fn post_action_confirm(
         }
         return html_response(
             StatusCode::BAD_REQUEST,
-            action_links::render_result_html(false, "Missing Token", "No action token was submitted."),
+            action_links::render_result_html(
+                false,
+                "Missing Token",
+                "No action token was submitted.",
+            ),
         );
     };
     let payload = match state.action_links().consume_token(&token, now) {
@@ -3187,7 +3202,10 @@ async fn upload_media_file(
 ) -> Result<Json<media::MediaRecord>, DaemonError> {
     let principal = state
         .tokens()
-        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client, TokenRole::Node])
+        .authorize(
+            &headers,
+            &[TokenRole::Admin, TokenRole::Client, TokenRole::Node],
+        )
         .map_err(|code| DaemonError::new(code, "upload_media_auth"))?;
 
     let content_type = headers
@@ -3211,7 +3229,9 @@ async fn upload_media_file(
             req.mime_type.as_deref(),
             req.kind.as_deref().or(query.kind.as_deref()),
             &principal.id,
-            req.source_channel.as_deref().or(query.source_channel.as_deref()),
+            req.source_channel
+                .as_deref()
+                .or(query.source_channel.as_deref()),
         )
         .map_err(|code| DaemonError::new(code, "upload_media_save"))?
     } else {
@@ -3257,7 +3277,10 @@ async fn list_media_files(
 ) -> Result<Json<Value>, DaemonError> {
     state
         .tokens()
-        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client, TokenRole::Node])
+        .authorize(
+            &headers,
+            &[TokenRole::Admin, TokenRole::Client, TokenRole::Node],
+        )
         .map_err(|code| DaemonError::new(code, "list_media_auth"))?;
 
     let limit = query.limit.unwrap_or(50).clamp(1, 200);
@@ -3273,7 +3296,10 @@ async fn get_media_file_meta(
 ) -> Result<Json<media::MediaRecord>, DaemonError> {
     state
         .tokens()
-        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client, TokenRole::Node])
+        .authorize(
+            &headers,
+            &[TokenRole::Admin, TokenRole::Client, TokenRole::Node],
+        )
         .map_err(|code| DaemonError::new(code, "get_media_meta_auth"))?;
 
     let rec = media::get_media_record(&state, &file_id)
@@ -4020,6 +4046,34 @@ async fn post_effect_resolve(
             state.now_ts(),
         )
         .map_err(|code| DaemonError::new(code, "effect_resolve_exec"))?;
+    Ok(Json(json!({ "ok": true, "record": record })))
+}
+
+#[derive(Debug, Deserialize)]
+struct DispatchKeyResolveBody {
+    resolution: khora_core::SideEffectHumanResolution,
+}
+
+async fn post_dispatch_key_resolve(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(idempotency_key): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    let principal = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "dispatch_key_resolve_auth"))?;
+    let req: DispatchKeyResolveBody = parse_json_body(&body, "dispatch_key_resolve_body")?;
+    let record = state
+        .engine()
+        .resolve_frozen_dispatch(
+            &idempotency_key,
+            &principal.id,
+            req.resolution,
+            state.now_ts(),
+        )
+        .map_err(|code| DaemonError::new(code, "dispatch_key_resolve_exec"))?;
     Ok(Json(json!({ "ok": true, "record": record })))
 }
 

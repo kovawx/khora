@@ -409,6 +409,8 @@ pub struct PendingTurnRecovery {
     pub turn_id: String,
     pub space_id: String,
     pub expected_progress_seq: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_command_finished_at: Option<i64>,
     pub reset_subtask: bool,
     pub command_exit_code: Option<i32>,
     pub command_label: Option<String>,
@@ -480,6 +482,52 @@ pub struct PersistedTurnRecoveryCounter {
     pub escalated_to_human: bool,
 }
 
+/// Durable per-turn telemetry and stall-alert deduplication snapshot persisted across Hub restarts
+/// so post-request progress/active evidence and stall alert deduplication survive restarts.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PersistedTurnTelemetrySnapshot {
+    pub node_id: String,
+    pub turn_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_activity: Option<ExecutionActivityKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reported_activity_ts: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_child_processes: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_child_processes_ts: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_command_exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_command_exit_code_ts: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_command_finished_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_command_finished_at_ts: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_label: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command_label_ts: Option<i64>,
+    #[serde(default)]
+    pub progress_seq: u64,
+    #[serde(default)]
+    pub has_telemetry_progress_seq: bool,
+    #[serde(default)]
+    pub last_progress_ts: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_process_telemetry_ts: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub same_second_conflict_ts: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_wake_ts: Option<i64>,
+    #[serde(default)]
+    pub alerted: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alerted_progress_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub alerted_command_finished_at: Option<i64>,
+}
+
 /// Durable per-node sliding-window recovery attempt record (deduplicated by
 /// `recovery_request_id`) persisted independently of the bounded audit log.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -531,6 +579,8 @@ struct TurnTelemetryState {
     pending_recovery: Option<PendingTurnRecovery>,
     escalated_to_human: bool,
     alerted: bool,
+    alerted_progress_seq: Option<u64>,
+    alerted_command_finished_at: Option<i64>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -871,6 +921,133 @@ impl ExecutionTracker {
             .unwrap_or_default()
     }
 
+    /// Hydrates durable per-turn telemetry and stall-alert deduplication snapshots from SQLite
+    /// on Hub startup so post-request progress/active evidence and stall-alert dedup survive restarts.
+    pub fn hydrate_persisted_turn_telemetry(&self, snapshots: Vec<PersistedTurnTelemetrySnapshot>) {
+        if let Ok(mut state) = self.write_state() {
+            for snap in snapshots {
+                let tid = snap.turn_id.clone();
+                let entry = state.turns.entry((snap.node_id, snap.turn_id)).or_default();
+                if snap.reported_activity_ts.is_some()
+                    && entry
+                        .reported_activity_ts
+                        .is_none_or(|p| snap.reported_activity_ts.unwrap_or(0) >= p)
+                {
+                    entry.reported_activity = snap.reported_activity;
+                    entry.reported_activity_ts = snap.reported_activity_ts;
+                }
+                if snap.active_child_processes_ts.is_some()
+                    && entry
+                        .active_child_processes_ts
+                        .is_none_or(|p| snap.active_child_processes_ts.unwrap_or(0) >= p)
+                {
+                    entry.active_child_processes = snap.active_child_processes;
+                    entry.active_child_processes_ts = snap.active_child_processes_ts;
+                }
+                if snap.last_command_exit_code_ts.is_some()
+                    && entry
+                        .last_command_exit_code_ts
+                        .is_none_or(|p| snap.last_command_exit_code_ts.unwrap_or(0) >= p)
+                {
+                    entry.last_command_exit_code = snap.last_command_exit_code;
+                    entry.last_command_exit_code_ts = snap.last_command_exit_code_ts;
+                }
+                if snap.last_command_finished_at_ts.is_some()
+                    && entry
+                        .last_command_finished_at_ts
+                        .is_none_or(|p| snap.last_command_finished_at_ts.unwrap_or(0) >= p)
+                {
+                    entry.last_command_finished_at = snap.last_command_finished_at;
+                    entry.last_command_finished_at_ts = snap.last_command_finished_at_ts;
+                }
+                if snap.command_label_ts.is_some()
+                    && entry
+                        .command_label_ts
+                        .is_none_or(|p| snap.command_label_ts.unwrap_or(0) >= p)
+                {
+                    entry.command_label = snap.command_label;
+                    entry.command_label_ts = snap.command_label_ts;
+                }
+                if snap.progress_seq > entry.progress_seq {
+                    entry.progress_seq = snap.progress_seq;
+                }
+                entry.has_telemetry_progress_seq |= snap.has_telemetry_progress_seq;
+                entry.last_progress_ts = entry.last_progress_ts.max(snap.last_progress_ts);
+                if let Some(pts) = snap.last_process_telemetry_ts {
+                    entry.last_process_telemetry_ts =
+                        Some(entry.last_process_telemetry_ts.map_or(pts, |p| p.max(pts)));
+                }
+                if let Some(cts) = snap.same_second_conflict_ts {
+                    entry.same_second_conflict_ts =
+                        Some(entry.same_second_conflict_ts.map_or(cts, |p| p.max(cts)));
+                }
+                if let Some(wts) = snap.last_wake_ts {
+                    entry.last_wake_ts = Some(entry.last_wake_ts.map_or(wts, |p| p.max(wts)));
+                }
+                if snap.alerted
+                    && snap.alerted_progress_seq == Some(entry.progress_seq)
+                    && snap.alerted_command_finished_at == entry.last_command_finished_at
+                {
+                    entry.alerted = true;
+                    entry.alerted_progress_seq = snap.alerted_progress_seq;
+                    entry.alerted_command_finished_at = snap.alerted_command_finished_at;
+                    state.alerted_turns.insert(tid);
+                }
+            }
+        }
+    }
+
+    /// Exports durable per-turn telemetry and stall-alert deduplication snapshots for SQLite persistence.
+    #[must_use]
+    pub fn export_persisted_turn_telemetry(&self) -> Vec<PersistedTurnTelemetrySnapshot> {
+        self.inner
+            .read()
+            .map(|g| {
+                let mut out: Vec<PersistedTurnTelemetrySnapshot> = g
+                    .turns
+                    .iter()
+                    .filter(|(_, t)| {
+                        t.pending_recovery.is_some()
+                            || t.alerted
+                            || t.progress_seq > 0
+                            || t.reported_activity.is_some()
+                            || t.active_child_processes.is_some()
+                            || t.last_command_finished_at.is_some()
+                    })
+                    .map(|((node_id, turn_id), t)| PersistedTurnTelemetrySnapshot {
+                        node_id: node_id.clone(),
+                        turn_id: turn_id.clone(),
+                        reported_activity: t.reported_activity,
+                        reported_activity_ts: t.reported_activity_ts,
+                        active_child_processes: t.active_child_processes,
+                        active_child_processes_ts: t.active_child_processes_ts,
+                        last_command_exit_code: t.last_command_exit_code,
+                        last_command_exit_code_ts: t.last_command_exit_code_ts,
+                        last_command_finished_at: t.last_command_finished_at,
+                        last_command_finished_at_ts: t.last_command_finished_at_ts,
+                        command_label: t.command_label.clone(),
+                        command_label_ts: t.command_label_ts,
+                        progress_seq: t.progress_seq,
+                        has_telemetry_progress_seq: t.has_telemetry_progress_seq,
+                        last_progress_ts: t.last_progress_ts,
+                        last_process_telemetry_ts: t.last_process_telemetry_ts,
+                        same_second_conflict_ts: t.same_second_conflict_ts,
+                        last_wake_ts: t.last_wake_ts,
+                        alerted: t.alerted,
+                        alerted_progress_seq: t.alerted_progress_seq,
+                        alerted_command_finished_at: t.alerted_command_finished_at,
+                    })
+                    .collect();
+                out.sort_by(|a, b| {
+                    a.node_id
+                        .cmp(&b.node_id)
+                        .then_with(|| a.turn_id.cmp(&b.turn_id))
+                });
+                out
+            })
+            .unwrap_or_default()
+    }
+
     /// Exports current audit log, active pending recoveries, and preserved turn outcomes for
     /// atomic durable persistence.
     #[must_use]
@@ -1188,10 +1365,27 @@ impl ExecutionTracker {
                                 // Genuine new forward progress restarts the silence window!
                                 entry.last_progress_ts = entry.last_progress_ts.max(sample_ts);
                                 entry.alerted = false;
-                                state.alerted_turns.remove(tid_clean);
+                                entry.alerted_progress_seq = None;
+                                entry.alerted_command_finished_at = None;
                                 advanced_progress = true;
                             }
                         }
+                    }
+                    // A strictly newer command completion timestamp is also genuine forward
+                    // progress even when `progress_seq` did not increment (e.g. legacy or
+                    // omitted progress_seq), whereas repeating the same completion timestamp
+                    // is NOT new progress.
+                    if let Some(cur_fin) = entry.last_command_finished_at
+                        && prev_cmd_fin.is_some_and(|prev| cur_fin > prev)
+                    {
+                        entry.last_progress_ts = entry.last_progress_ts.max(cur_fin);
+                        entry.alerted = false;
+                        entry.alerted_progress_seq = None;
+                        entry.alerted_command_finished_at = None;
+                        advanced_progress = true;
+                    }
+                    if advanced_progress {
+                        state.alerted_turns.remove(tid_clean);
                     }
                 }
             }
@@ -1413,6 +1607,8 @@ impl ExecutionTracker {
                     .get_mut(&(rec.meta.node_id.clone(), turn.turn_id.clone()))
                 {
                     tstate.alerted = true;
+                    tstate.alerted_progress_seq = Some(tstate.progress_seq);
+                    tstate.alerted_command_finished_at = tstate.last_command_finished_at;
                     if !view.decision_basis.sufficient_evidence_for_recovery {
                         tstate.escalated_to_human = true;
                     }
@@ -1467,6 +1663,10 @@ impl ExecutionTracker {
         let view = classify_turn_inner(&state, rec, turn, has_pending_approval, now_ts);
         let key = (rec.meta.node_id.clone(), turn.turn_id.clone());
         let current_seq = state.turns.get(&key).map_or(0, |t| t.progress_seq);
+        let current_cmd_fin = state
+            .turns
+            .get(&key)
+            .and_then(|t| t.last_command_finished_at);
         let prev_attempts = state.turns.get(&key).map_or(0, |t| t.recovery_attempts);
         let window_i64 = i64::try_from(state.policy.node_recovery_window_sec).unwrap_or(i64::MAX);
         let recent_node_recoveries = state
@@ -1484,9 +1684,13 @@ impl ExecutionTracker {
             .get(&key)
             .and_then(|t| t.pending_recovery.clone());
         let fresh_progress = expected_progress_seq.is_some_and(|exp| current_seq > exp)
-            || existing_pending
-                .as_ref()
-                .is_some_and(|p| current_seq > p.expected_progress_seq);
+            || existing_pending.as_ref().is_some_and(|p| {
+                current_seq > p.expected_progress_seq
+                    || current_cmd_fin.is_some_and(|fin| {
+                        p.baseline_command_finished_at
+                            .map_or(fin >= p.requested_at, |base| fin > base)
+                    })
+            });
 
         // Enforce single in-flight pending recovery request per turn: duplicate requests during the
         // confirmation window return the existing pending state without overwriting the request ID
@@ -1634,13 +1838,18 @@ impl ExecutionTracker {
         } else {
             state.request_seq = state.request_seq.saturating_add(1);
             let req_id = format!("rreq_{}_{}", now_ts, state.request_seq);
+            // Never allow a caller-supplied `expected_progress_seq` ahead of Hub's real observed
+            // snapshot to relax confirmation guards against subsequent progress.
+            let effective_expected_seq =
+                expected_progress_seq.map_or(current_seq, |exp| exp.min(current_seq));
             let pending = PendingTurnRecovery {
                 recovery_request_id: req_id.clone(),
                 actor_id: actor_id.to_string(),
                 node_id: rec.meta.node_id.clone(),
                 turn_id: turn.turn_id.clone(),
                 space_id: turn.space_id.clone(),
-                expected_progress_seq: expected_progress_seq.unwrap_or(current_seq),
+                expected_progress_seq: effective_expected_seq,
+                baseline_command_finished_at: current_cmd_fin,
                 reset_subtask,
                 command_exit_code: view.command_exit_code,
                 command_label: view.command_label.clone(),
@@ -1909,11 +2118,21 @@ impl ExecutionTracker {
 
         let view = classify_turn_inner(&state, rec, turn, has_pending_approval, now_ts);
         let current_seq = state.turns.get(&key).map_or(0, |t| t.progress_seq);
+        let current_cmd_fin = state
+            .turns
+            .get(&key)
+            .and_then(|t| t.last_command_finished_at);
         let prev_attempts = state.turns.get(&key).map_or(0, |t| t.recovery_attempts);
         let final_cmd_exit = original_cmd_exit
             .or(conf.command_exit_code)
             .or(view.command_exit_code);
+        let hub_saw_new_command_finish = current_cmd_fin.is_some_and(|fin| {
+            pending
+                .baseline_command_finished_at
+                .map_or(fin >= pending.requested_at, |base| fin > base)
+        });
         let hub_or_node_saw_new_progress = current_seq > pending.expected_progress_seq
+            || hub_saw_new_command_finish
             || conf
                 .observed_progress_seq
                 .is_some_and(|obs| obs > pending.expected_progress_seq);

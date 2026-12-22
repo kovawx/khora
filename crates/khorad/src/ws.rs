@@ -239,16 +239,14 @@ fn process_node_frame(
                     } else {
                         *bound_node_id = Some(node_id.clone());
                         let mut stale_turn_ids = Vec::new();
-                        if !in_flight_turn_ids.is_empty()
-                            && let Ok((report, dispatches)) = state.engine().reconcile_node_state(
-                                &node_id,
-                                NodeReconcileRequest {
-                                    in_flight_turn_ids,
-                                    completed_turns: Vec::new(),
-                                },
-                                now_ts,
-                            )
-                        {
+                        if let Ok((report, dispatches)) = state.engine().reconcile_node_state(
+                            &node_id,
+                            NodeReconcileRequest {
+                                in_flight_turn_ids,
+                                completed_turns: Vec::new(),
+                            },
+                            now_ts,
+                        ) {
                             stale_turn_ids = report.stale_turn_ids;
                             state.forward_handoffs(&dispatches);
                         }

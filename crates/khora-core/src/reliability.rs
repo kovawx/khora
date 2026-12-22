@@ -860,6 +860,32 @@ impl ReliabilityLedger {
         Ok(changed.then(|| state.dispatch_keys.clone()))
     }
 
+    /// Atomically freezes any `Reserved` or `Dispatched` dispatch key bound to `turn_id` into
+    /// `UnknownFrozen` when the turn is stopped/recovered without a business completion receipt.
+    /// Stopping a process does not prove whether external business effects were committed, so
+    /// the key stays blocked until explicit human verification (`resolve_frozen_dispatch`).
+    pub fn freeze_unconfirmed_dispatch_for_turn(
+        &self,
+        turn_id: &str,
+        now_ts: i64,
+    ) -> Result<Option<HashMap<String, DispatchKeyRecord>>, ErrCode> {
+        let mut state = self.write_state()?;
+        let mut changed = false;
+        for rec in state.dispatch_keys.values_mut() {
+            if rec.turn_id == turn_id
+                && matches!(
+                    rec.delivery_status,
+                    DispatchDeliveryStatus::Reserved | DispatchDeliveryStatus::Dispatched
+                )
+            {
+                rec.delivery_status = DispatchDeliveryStatus::UnknownFrozen;
+                rec.updated_at = now_ts;
+                changed = true;
+            }
+        }
+        Ok(changed.then(|| state.dispatch_keys.clone()))
+    }
+
     /// Removes a turn from the in-flight table (on cancel/recovery/completion).
     pub fn remove_in_flight(&self, turn_id: &str) -> Result<Vec<PersistedInFlightTurn>, ErrCode> {
         let mut state = self.write_state()?;

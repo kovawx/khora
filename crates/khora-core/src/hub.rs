@@ -22,14 +22,13 @@ use khora_proto::{
     NodeMetaPatchPayload, NodePricing, NodeRecordsResponse, OffboardReqPayload, OffboardResPayload,
     OpCode, PatchScheduledTaskBody, PersonaSyncReq, PersonaSyncRes, PhaseCode, ProposalStatus,
     ProvisionNodeRequest, ReasonCode, ReasoningEffort, RecalledCardSlice, RegisterPayload,
-    RelationImpression,
-    RelationUpsertBody, ScheduledTask, SecurityPolicy, SecurityTier, Space, SpaceType,
-    StateChangePayload, StreamEventKind, SubtaskRecord, SubtaskStatus, SyncMode, SyncResolution,
-    TokenRole, ToolExecReqPayload, ToolExecResPayload, ToolMountReqPayload, ToolMountResPayload,
-    TurnChunkPayload, TurnDispatchPayload, TurnDonePayload, TurnInputRef, TurnStreamPayload,
-    UsageStats, WelcomePayload, WorldStimulusBroadcastPayload, WorldStimulusRequest,
-    WorldStimulusResponse, compute_core_payload_hash, compute_stable_hash_hex,
-    default_goal_max_retries,
+    RelationImpression, RelationUpsertBody, ScheduledTask, SecurityPolicy, SecurityTier, Space,
+    SpaceType, StateChangePayload, StreamEventKind, SubtaskRecord, SubtaskStatus, SyncMode,
+    SyncResolution, TokenRole, ToolExecReqPayload, ToolExecResPayload, ToolMountReqPayload,
+    ToolMountResPayload, TurnChunkPayload, TurnDispatchPayload, TurnDonePayload, TurnInputRef,
+    TurnStreamPayload, UsageStats, WelcomePayload, WorldStimulusBroadcastPayload,
+    WorldStimulusRequest, WorldStimulusResponse, compute_core_payload_hash,
+    compute_stable_hash_hex, default_goal_max_retries,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -1952,9 +1951,9 @@ impl HubEngine {
                 }
             }
             let dag_in_flight = all_active_goals_have_dag
-                && active_goal_subtasks.iter().any(|s| {
-                    matches!(s.status, SubtaskStatus::Running | SubtaskStatus::InReview)
-                });
+                && active_goal_subtasks
+                    .iter()
+                    .any(|s| matches!(s.status, SubtaskStatus::Running | SubtaskStatus::InReview));
 
             // Pick the least-recently-pulsed / least-recently-active Idle (2) member whose last
             // activity exceeds its adaptive backoff window and whose daily budget is not exhausted.
@@ -1993,9 +1992,7 @@ impl HubEngine {
                         }
                     }
                     let streak = empty_streaks.get(member_id).copied().unwrap_or(0).min(4);
-                    let base_idle = min_idle_i64
-                        .saturating_mul(1_i64 << streak)
-                        .min(1_800);
+                    let base_idle = min_idle_i64.saturating_mul(1_i64 << streak).min(1_800);
                     let effective_idle = (base_idle.saturating_mul(100) / i64::from(weight))
                         .clamp((min_idle_i64 / 2).max(1), 3_600);
                     if rec.schedulable
@@ -2599,17 +2596,19 @@ impl HubEngine {
                 // its owner (e.g., after a hub restart, node disconnect/block, or turn ending
                 // without calling khora_subtask_complete) for >= 90s, recover it back to Ready so
                 // the DAG never deadlocks indefinitely.
-                if st.status == SubtaskStatus::Running
-                    && now_ts.saturating_sub(st.updated_at) >= 90
+                if st.status == SubtaskStatus::Running && now_ts.saturating_sub(st.updated_at) >= 90
                 {
                     let owner_alive_on_turn = st.owner_node_id.as_deref().is_some_and(|owner_id| {
-                        self.nodes.get_node(owner_id).ok().flatten().is_some_and(|rec| {
-                            rec.meta.lifecycle_state == LifecycleState::Busy
-                                && st
-                                    .active_turn_id
-                                    .as_deref()
-                                    .is_some_and(|tid| rec.active_turns.iter().any(|t| t.turn_id == tid))
-                        })
+                        self.nodes
+                            .get_node(owner_id)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|rec| {
+                                rec.meta.lifecycle_state == LifecycleState::Busy
+                                    && st.active_turn_id.as_deref().is_some_and(|tid| {
+                                        rec.active_turns.iter().any(|t| t.turn_id == tid)
+                                    })
+                            })
                     });
                     if !owner_alive_on_turn {
                         let prev_owner = st.owner_node_id.clone();
@@ -2641,7 +2640,9 @@ impl HubEngine {
                             Some(ref nid) => format!(
                                 "recovered_orphaned_running_subtask: no active turn on {nid} for >=90s; re-dispatching"
                             ),
-                            None => "recovered_orphaned_running_subtask: re-dispatching".to_string(),
+                            None => {
+                                "recovered_orphaned_running_subtask: re-dispatching".to_string()
+                            }
                         });
                         st.updated_at = now_ts;
                         let mut store = self.lock_memory()?;
@@ -2659,10 +2660,9 @@ impl HubEngine {
                                     LifecycleState::Offline
                                         | LifecycleState::Blocked
                                         | LifecycleState::Offboarded
-                                ) && st
-                                    .active_turn_id
-                                    .as_deref()
-                                    .is_some_and(|tid| rec.active_turns.iter().any(|t| t.turn_id == tid))
+                                ) && st.active_turn_id.as_deref().is_some_and(|tid| {
+                                    rec.active_turns.iter().any(|t| t.turn_id == tid)
+                                })
                             })
                         });
                     if !verifier_alive_on_turn {
@@ -2736,15 +2736,17 @@ impl HubEngine {
                         .get_node(cur_owner)
                         .ok()
                         .flatten()
-                        .is_some_and(|rec| !Self::node_satisfies_required_caps(&rec, &st.required_caps))
+                        .is_some_and(|rec| {
+                            !Self::node_satisfies_required_caps(&rec, &st.required_caps)
+                        })
                 {
                     st.owner_node_id = None;
                 }
                 // Phase 2: Self-organizing capability + empirical reputation assignment when
                 // no owner was manually hardcoded (`owner_node_id == None`).
                 if st.owner_node_id.is_none()
-                    && let Some((chosen_owner, chosen_verifier)) =
-                        self.select_best_owner_and_verifier_with_caps(
+                    && let Some((chosen_owner, chosen_verifier)) = self
+                        .select_best_owner_and_verifier_with_caps(
                             &st.space_id,
                             &st.content,
                             None,
@@ -2800,9 +2802,9 @@ impl HubEngine {
                                     })
                                 })
                             } else {
-                                sp.member_ids.iter().any(|m| {
-                                    self.nodes.is_node_free_for_goal_turn(m, allow_wake)
-                                })
+                                sp.member_ids
+                                    .iter()
+                                    .any(|m| self.nodes.is_node_free_for_goal_turn(m, allow_wake))
                             }
                         });
                     if !any_free {
@@ -2875,7 +2877,9 @@ impl HubEngine {
             if goal.status != GoalStatus::Active {
                 continue;
             }
-            let Ok(subtasks) = self.lock_memory().and_then(|s| s.list_subtasks_for_goal(&goal.goal_id))
+            let Ok(subtasks) = self
+                .lock_memory()
+                .and_then(|s| s.list_subtasks_for_goal(&goal.goal_id))
             else {
                 continue;
             };
@@ -3097,8 +3101,7 @@ impl HubEngine {
         if st.status != SubtaskStatus::InReview {
             return Err(ErrCode::InvalidPayload);
         }
-        if st.verifier_node_id.as_deref() != Some(verifier_id)
-            && !Self::is_admin_actor(verifier_id)
+        if st.verifier_node_id.as_deref() != Some(verifier_id) && !Self::is_admin_actor(verifier_id)
         {
             return Err(ErrCode::PermissionDenied);
         }
@@ -3820,16 +3823,8 @@ impl HubEngine {
     /// Returns `(daily_cost_soft_usd, daily_cost_hard_usd)` where `0.0` means disabled.
     #[must_use]
     pub fn daily_cost_limits(&self) -> (f64, f64) {
-        let soft = self
-            .daily_cost_soft_usd
-            .lock()
-            .map(|g| *g)
-            .unwrap_or(0.0);
-        let hard = self
-            .daily_cost_hard_usd
-            .lock()
-            .map(|g| *g)
-            .unwrap_or(0.0);
+        let soft = self.daily_cost_soft_usd.lock().map(|g| *g).unwrap_or(0.0);
+        let hard = self.daily_cost_hard_usd.lock().map(|g| *g).unwrap_or(0.0);
         (soft, hard)
     }
 
@@ -3892,7 +3887,8 @@ impl HubEngine {
                 .filter(|c| c.utc_day == day)
                 .unwrap_or_default();
             let pricing = self.get_node_pricing(&n.node_id).unwrap_or_default();
-            total += estimate_usage_cost_usd(c.in_tokens, c.cached_in_tokens, c.out_tokens, &pricing);
+            total +=
+                estimate_usage_cost_usd(c.in_tokens, c.cached_in_tokens, c.out_tokens, &pricing);
         }
         (total * 10_000.0).round() / 10_000.0
     }
@@ -4294,7 +4290,9 @@ impl HubEngine {
                 self.in_tokens.saturating_add(self.out_tokens)
             }
             fn cache_hit_pct(self) -> f64 {
-                let total_prompt = self.uncached_in_tokens.saturating_add(self.cached_in_tokens);
+                let total_prompt = self
+                    .uncached_in_tokens
+                    .saturating_add(self.cached_in_tokens);
                 if total_prompt > 0 {
                     (((self.cached_in_tokens as f64 / total_prompt as f64) * 1000.0).round() / 10.0)
                         .min(100.0)
@@ -4356,8 +4354,7 @@ impl HubEngine {
         }
 
         let mut bucket_totals: Vec<UsageAgg> = vec![UsageAgg::default(); bucket_count];
-        let mut bucket_nodes: Vec<BTreeMap<String, UsageAgg>> =
-            vec![BTreeMap::new(); bucket_count];
+        let mut bucket_nodes: Vec<BTreeMap<String, UsageAgg>> = vec![BTreeMap::new(); bucket_count];
         let mut window_totals = UsageAgg::default();
         let mut window_by_node: BTreeMap<String, UsageAgg> = BTreeMap::new();
 
@@ -4397,7 +4394,10 @@ impl HubEngine {
             .rev()
             .take(60)
             .map(|rec| {
-                let pricing = pricing_cache.get(&rec.actor_id).cloned().unwrap_or_default();
+                let pricing = pricing_cache
+                    .get(&rec.actor_id)
+                    .cloned()
+                    .unwrap_or_default();
                 let uncached_in =
                     compute_uncached_in_tokens(rec.usage.in_tokens, rec.usage.cached_in_tokens);
                 let cost_usd = estimate_usage_cost_usd(
@@ -13383,6 +13383,17 @@ impl HubEngine {
                 .cloned()
                 .and_then(|v| serde_json::from_value::<Vec<PersistedNodeRecoveryAttempt>>(v).ok())
                 .unwrap_or_default();
+            let turn_telemetry = doc
+                .data
+                .get("turn_telemetry")
+                .cloned()
+                .and_then(|v| {
+                    serde_json::from_value::<Vec<crate::execution::PersistedTurnTelemetrySnapshot>>(
+                        v,
+                    )
+                    .ok()
+                })
+                .unwrap_or_default();
             for entry in &entries {
                 if let Some(n) = parse_turn_seq_from_id(&entry.turn_id) {
                     max_turn_seq = max_turn_seq.max(n);
@@ -13407,6 +13418,8 @@ impl HubEngine {
                 .hydrate_persisted_state(entries, pending_recoveries, outcomes);
             self.execution
                 .hydrate_persisted_recovery_limits(turn_counters, node_attempts);
+            self.execution
+                .hydrate_persisted_turn_telemetry(turn_telemetry);
         }
 
         let receipts = self
@@ -13569,12 +13582,14 @@ impl HubEngine {
     fn build_recovery_state_ext_doc(&self, now_ts: i64) -> Value {
         let (entries, pending_recoveries, outcomes) = self.execution.export_persisted_state();
         let (turn_counters, node_attempts) = self.execution.export_persisted_recovery_limits();
+        let turn_telemetry = self.execution.export_persisted_turn_telemetry();
         json!({
             "entries": entries,
             "pending_recoveries": pending_recoveries,
             "outcomes": outcomes,
             "turn_recovery_counters": turn_counters,
             "node_recovery_attempts": node_attempts,
+            "turn_telemetry": turn_telemetry,
             "updated_at": now_ts,
         })
     }
@@ -13723,6 +13738,12 @@ impl HubEngine {
         if advanced {
             let _ = self.nodes.touch_activity(node_id, now_ts);
         }
+        let _ = self.put_internal_ext_doc(
+            RELIABILITY_EXT_NS,
+            RECOVERY_AUDIT_EXT_KEY,
+            self.build_recovery_state_ext_doc(now_ts),
+            now_ts,
+        );
         self.describe_node_execution(node_id, now_ts)
     }
 
@@ -13785,6 +13806,14 @@ impl HubEngine {
             &pending_turns,
             now_ts,
         )?;
+        if !alerts.is_empty() {
+            let _ = self.put_internal_ext_doc(
+                RELIABILITY_EXT_NS,
+                RECOVERY_AUDIT_EXT_KEY,
+                self.build_recovery_state_ext_doc(now_ts),
+                now_ts,
+            );
+        }
         for alert in &alerts {
             let _ = self.append_event_log(&EventLogRecord {
                 event_id: self.next_event_id(),
@@ -13965,15 +13994,22 @@ impl HubEngine {
             let (prev_receipts, prev_in_flight, prev_keys) =
                 self.reliability.snapshot_turns_and_receipts();
             let remaining = self.reliability.remove_in_flight(&conf.target_turn_id)?;
+            let frozen_keys = self
+                .reliability
+                .freeze_unconfirmed_dispatch_for_turn(&conf.target_turn_id, now_ts)?;
             let audit_doc = self.build_recovery_state_ext_doc(now_ts);
             let in_flight_doc = json!({ "turns": remaining, "updated_at": now_ts });
-            if let Err(err) = self.put_internal_ext_docs_batch(
-                &[
-                    (RELIABILITY_EXT_NS, RECOVERY_AUDIT_EXT_KEY, &audit_doc),
-                    (RELIABILITY_EXT_NS, IN_FLIGHT_TURNS_EXT_KEY, &in_flight_doc),
-                ],
-                now_ts,
-            ) {
+            let dispatch_keys_doc = frozen_keys
+                .as_ref()
+                .map(|keys| json!({ "keys": keys, "updated_at": now_ts }));
+            let mut batch: Vec<(&str, &str, &Value)> = vec![
+                (RELIABILITY_EXT_NS, RECOVERY_AUDIT_EXT_KEY, &audit_doc),
+                (RELIABILITY_EXT_NS, IN_FLIGHT_TURNS_EXT_KEY, &in_flight_doc),
+            ];
+            if let Some(ref dk_doc) = dispatch_keys_doc {
+                batch.push((RELIABILITY_EXT_NS, DISPATCH_KEYS_EXT_KEY, dk_doc));
+            }
+            if let Err(err) = self.put_internal_ext_docs_batch(&batch, now_ts) {
                 self.reliability.restore_turns_and_receipts(
                     prev_receipts,
                     prev_in_flight,
@@ -16846,14 +16882,18 @@ mod tests {
         hub.patch_node_meta(
             "n_alpha",
             khora_proto::NodeMetaPatchPayload {
-                capability_note: Some("\u{65e5}\u{5e38}\u{7b54}\u{7591}\u{60c5}\u{7eea}\u{4ef7}\u{503c}".to_string()),
+                capability_note: Some(
+                    "\u{65e5}\u{5e38}\u{7b54}\u{7591}\u{60c5}\u{7eea}\u{4ef7}\u{503c}".to_string(),
+                ),
                 ..Default::default()
             },
         )?;
         hub.patch_node_meta(
             "n_gamma",
             khora_proto::NodeMetaPatchPayload {
-                capability_note: Some("\u{6838}\u{5fc3}\u{5f00}\u{53d1}\u{67b6}\u{6784}\u{9a8c}\u{6536}".to_string()),
+                capability_note: Some(
+                    "\u{6838}\u{5fc3}\u{5f00}\u{53d1}\u{67b6}\u{6784}\u{9a8c}\u{6536}".to_string(),
+                ),
                 ..Default::default()
             },
         )?;
@@ -16993,7 +17033,12 @@ mod tests {
         let body: Value =
             serde_json::from_str(&p1[0].payload.input.content).expect("pulse json body");
         assert_eq!(body["active_goals"].as_array().map(Vec::len), Some(1));
-        assert!(body["idle_options"].as_str().unwrap_or("").contains("khora_skill_publish"));
+        assert!(
+            body["idle_options"]
+                .as_str()
+                .unwrap_or("")
+                .contains("khora_skill_publish")
+        );
 
         // Node replies empty -> empty streak becomes 1 (next cooldown = 240s, not 120s)
         hub.handle_turn_done(
@@ -17020,7 +17065,8 @@ mod tests {
             TurnDonePayload {
                 turn_id: p2[0].payload.turn_id.clone(),
                 status_code: 0,
-                output: "Prepped joint acceptance replay script and published playbook.".to_string(),
+                output: "Prepped joint acceptance replay script and published playbook."
+                    .to_string(),
                 usage: UsageStats {
                     in_tokens: 100,
                     cached_in_tokens: 0,
@@ -17069,13 +17115,8 @@ mod tests {
             },
             1_011,
         )?;
-        let (in_review, verify_dispatches) = hub.complete_subtask(
-            "n_owner",
-            &st.subtask_id,
-            true,
-            "done".to_string(),
-            1_020,
-        )?;
+        let (in_review, verify_dispatches) =
+            hub.complete_subtask("n_owner", &st.subtask_id, true, "done".to_string(), 1_020)?;
         assert_eq!(in_review.status, SubtaskStatus::InReview);
         assert_eq!(verify_dispatches.len(), 1);
         assert_eq!(verify_dispatches[0].target_node_id, "n_verifier");
@@ -17105,8 +17146,7 @@ mod tests {
     }
 
     #[test]
-    fn recover_blocked_node_restores_quota_exhausted_node_without_restart() -> Result<(), ErrCode>
-    {
+    fn recover_blocked_node_restores_quota_exhausted_node_without_restart() -> Result<(), ErrCode> {
         let hub = HubEngine::new()?;
         hub.create_space(make_space("sp_rec", vec!["n_dp"]))?;
         hub.handle_node_register(make_reg("n_dp"), 1_000)?;
@@ -17167,8 +17207,8 @@ mod tests {
     }
 
     #[test]
-    fn dispatch_weight_prioritizes_primary_nodes_over_light_and_passive_peers() -> Result<(), ErrCode>
-    {
+    fn dispatch_weight_prioritizes_primary_nodes_over_light_and_passive_peers()
+    -> Result<(), ErrCode> {
         let hub = HubEngine::new()?;
         let mut sp = make_space("sp_w", vec!["n_light", "n_primary_a", "n_primary_b"]);
         sp.gov_policy = GovPolicy::Autonomous;
@@ -17178,8 +17218,14 @@ mod tests {
         hub.handle_node_register(make_reg("n_primary_b"), 1_000)?;
 
         assert_eq!(hub.set_node_dispatch_weight("n_light", 15, 1_001)?, 15);
-        assert_eq!(hub.set_node_dispatch_weight("n_primary_a", 160, 1_001)?, 160);
-        assert_eq!(hub.set_node_dispatch_weight("n_primary_b", 150, 1_001)?, 150);
+        assert_eq!(
+            hub.set_node_dispatch_weight("n_primary_a", 160, 1_001)?,
+            160
+        );
+        assert_eq!(
+            hub.set_node_dispatch_weight("n_primary_b", 150, 1_001)?,
+            150
+        );
 
         // Auto-selection for both owner and verifier must pick primary peers over n_light.
         let (owner, verifier) = hub
@@ -17201,7 +17247,8 @@ mod tests {
             1_012,
         )?;
         assert_eq!(
-            hub.select_distinct_verifier("sp_w", "n_primary_a", 1_013).as_deref(),
+            hub.select_distinct_verifier("sp_w", "n_primary_a", 1_013)
+                .as_deref(),
             Some("n_primary_b")
         );
 
