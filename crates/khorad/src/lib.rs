@@ -5003,16 +5003,47 @@ struct RecordReleaseBody {
     note: Option<String>,
 }
 
+fn authorize_subtask_node_write(
+    state: &HubState,
+    principal: &crate::auth::Principal,
+    subtask_id: &str,
+    label: &'static str,
+) -> Result<(), DaemonError> {
+    if principal.role == TokenRole::Admin {
+        return Ok(());
+    }
+    let st = state
+        .engine()
+        .get_subtask(subtask_id)
+        .map_err(|code| DaemonError::new(code, label))?
+        .ok_or_else(|| DaemonError::new(ErrCode::InvalidPayload, label))?;
+    if let Ok(Some(space)) = state.engine().spaces().get_space(&st.space_id)
+        && !space.member_ids.is_empty()
+        && !space.member_ids.iter().any(|m| m == &principal.id)
+    {
+        return Err(DaemonError::new(ErrCode::PermissionDenied, label));
+    }
+    if st
+        .owner_node_id
+        .as_deref()
+        .is_some_and(|owner| owner != principal.id)
+    {
+        return Err(DaemonError::new(ErrCode::PermissionDenied, label));
+    }
+    Ok(())
+}
+
 async fn post_subtask_checkpoints_handler(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
     Path(subtask_id): Path<String>,
     body: Bytes,
 ) -> Result<Json<Value>, DaemonError> {
-    state
+    let principal = state
         .tokens()
         .authorize(&headers, &[TokenRole::Admin, TokenRole::Node])
         .map_err(|code| DaemonError::new(code, "subtask_checkpoints_auth"))?;
+    authorize_subtask_node_write(&state, &principal, &subtask_id, "subtask_checkpoints_scope")?;
     let req: UpsertCheckpointsBody = parse_json_body(&body, "subtask_checkpoints_body")?;
     let plan = state
         .engine()
@@ -5031,6 +5062,12 @@ async fn post_subtask_checkpoint_confirm_handler(
         .tokens()
         .authorize(&headers, &[TokenRole::Admin, TokenRole::Node])
         .map_err(|code| DaemonError::new(code, "subtask_checkpoint_confirm_auth"))?;
+    authorize_subtask_node_write(
+        &state,
+        &principal,
+        &subtask_id,
+        "subtask_checkpoint_confirm_scope",
+    )?;
     let req: khora_core::ConfirmCheckpointStepRequest =
         parse_json_body(&body, "subtask_checkpoint_confirm_body")?;
     if principal.role == TokenRole::Node && req.executor_node_id != principal.id {
@@ -5099,6 +5136,7 @@ async fn post_subtask_evidence_handler(
         .tokens()
         .authorize(&headers, &[TokenRole::Admin, TokenRole::Node])
         .map_err(|code| DaemonError::new(code, "subtask_evidence_auth"))?;
+    authorize_subtask_node_write(&state, &principal, &subtask_id, "subtask_evidence_scope")?;
     let req: khora_core::RecordDeliveryEvidenceRequest =
         parse_json_body(&body, "subtask_evidence_body")?;
     if principal.role == TokenRole::Node && req.executor_node_id != principal.id {

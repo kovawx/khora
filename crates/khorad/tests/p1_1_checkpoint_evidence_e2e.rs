@@ -710,3 +710,266 @@ async fn p1_1_delivery_evidence_traceability_and_stale_missing_guard() {
     );
     assert_eq!(attempts[1]["verification"]["verdict"], json!("approved"));
 }
+
+#[tokio::test]
+async fn p1_1_unproven_checkpoint_failed_attempt_binding_and_http_scope_guard() {
+    let tmp = TempDirGuard::new("khora_p1_1_r2_guard");
+    let db_path = tmp.path().join("hub.db");
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let (subtask_id, retry_turn_id) = {
+        let engine = Arc::new(HubEngine::with_db_path(&db_path).expect("open db"));
+        engine
+            .create_space(make_space("sp_r2", vec!["n_dev", "n_ver"]))
+            .expect("space");
+        register_online_node(&engine, "n_dev", "windows", now_ts);
+        register_online_node(&engine, "n_ver", "mac", now_ts);
+        register_online_node(&engine, "n_outsider", "windows", now_ts);
+
+        let tokens = TokenStore::new();
+        tokens
+            .insert_token("tok_dev", "n_dev", TokenRole::Node)
+            .expect("tok dev");
+        tokens
+            .insert_token("tok_ver", "n_ver", TokenRole::Node)
+            .expect("tok ver");
+        tokens
+            .insert_token("tok_outsider", "n_outsider", TokenRole::Node)
+            .expect("tok outsider");
+        let base_url = spawn_http(Arc::clone(&engine), tokens).await;
+
+        let goal = engine
+            .create_goal(
+                "admin",
+                CreateGoalBody {
+                    goal_id: Some("g_r2_guard".into()),
+                    space_id: "sp_r2".into(),
+                    objective: "D1+D2+scope guard".into(),
+                    acceptance_criteria: Some("proof & attempt binding".into()),
+                    max_retries: Some(2),
+                },
+                now_ts,
+            )
+            .expect("goal");
+        let (st, sweep) = engine
+            .add_subtask(
+                &goal.goal_id,
+                CreateSubtaskBody {
+                    subtask_id: Some("st_r2_guard".into()),
+                    owner_node_id: Some("n_dev".into()),
+                    verifier_node_id: Some("n_ver".into()),
+                    depends_on: vec![],
+                    required_caps: vec!["windows".into()],
+                    resource_locks: vec![],
+                    reasoning_effort: None,
+                    content: "Build and verify".into(),
+                    max_retries: Some(2),
+                },
+                now_ts,
+            )
+            .expect("subtask");
+        let turn_1 = sweep.dispatches[0].payload.turn_id.clone();
+
+        // Cross-space outsider & non-owner verifier MUST NOT write checkpoints or evidence (403).
+        for tok in ["tok_outsider", "tok_ver"] {
+            let (st_ckpt, _) = http_json(
+                &base_url,
+                "POST",
+                &format!("/v1/subtasks/{}/checkpoints", st.subtask_id),
+                tok,
+                Some(json!({
+                    "code_baseline": "v1",
+                    "steps": [{ "step_id": "build", "title": "Build", "depends_on_steps": [] }]
+                })),
+            )
+            .await;
+            assert_eq!(st_ckpt, StatusCode::FORBIDDEN);
+
+            let (st_ev, _) = http_json(
+                &base_url,
+                "POST",
+                &format!("/v1/subtasks/{}/evidence", st.subtask_id),
+                tok,
+                Some(json!(RecordDeliveryEvidenceRequest {
+                    turn_id: Some(turn_1.clone()),
+                    executor_node_id: if tok == "tok_ver" {
+                        "n_ver"
+                    } else {
+                        "n_outsider"
+                    }
+                    .into(),
+                    code_baseline: "v1".into(),
+                    change_ref: "feat/unauth".into(),
+                    change_digest: "diff".into(),
+                    summary: "unauth".into(),
+                    commands: vec![],
+                    artifacts: vec![],
+                    expires_at: None,
+                })),
+            )
+            .await;
+            assert_eq!(st_ev, StatusCode::FORBIDDEN);
+        }
+
+        // D1: Unproven checkpoint step (empty command/exit/artifact/output) MUST be rejected.
+        engine
+            .upsert_subtask_checkpoint_plan(
+                &st.subtask_id,
+                "v1",
+                vec![CheckpointStepSpec {
+                    step_id: "build".into(),
+                    title: "Build".into(),
+                    depends_on_steps: vec![],
+                }],
+                now_ts,
+            )
+            .expect("upsert plan");
+        let empty_confirm = engine.confirm_subtask_checkpoint_step(
+            &st.subtask_id,
+            ConfirmCheckpointStepRequest {
+                step_id: "build".into(),
+                executor_node_id: "n_dev".into(),
+                attempt_no: 1,
+                baseline_ref: "v1".into(),
+                command: None,
+                command_exit_code: None,
+                artifact_id: None,
+                artifact_digest: None,
+                output_digest: None,
+                expires_at: None,
+            },
+            now_ts + 1,
+        );
+        assert_eq!(empty_confirm.unwrap_err(), ErrCode::InvalidPayload);
+
+        // D2: Enable mandatory evidence; t_1 records valid evidence, then t_1 FAILS (500).
+        engine
+            .configure_subtask_evidence_policy(&st.subtask_id, true, Some("v1".into()), now_ts + 1)
+            .expect("policy");
+        engine
+            .record_subtask_delivery_evidence(
+                &st.subtask_id,
+                RecordDeliveryEvidenceRequest {
+                    turn_id: Some(turn_1.clone()),
+                    executor_node_id: "n_dev".into(),
+                    code_baseline: "v1".into(),
+                    change_ref: "feat/t1".into(),
+                    change_digest: "diff_t1".into(),
+                    summary: "t1 proof".into(),
+                    commands: vec![CommandEvidence {
+                        command: "cargo test".into(),
+                        exit_code: 0,
+                        duration_ms: 10,
+                        recorded_at: now_ts + 2,
+                        output_digest: Some("d1".into()),
+                    }],
+                    artifacts: vec![],
+                    expires_at: None,
+                },
+                now_ts + 2,
+            )
+            .expect("record t1");
+
+        let retry_dispatches = engine
+            .handle_turn_done_with_flows(
+                "n_dev",
+                TurnDonePayload {
+                    turn_id: turn_1.clone(),
+                    status_code: 500,
+                    output: "t1 crashed".into(),
+                    usage: UsageStats {
+                        in_tokens: 100,
+                        ..Default::default()
+                    },
+                    phases: vec![],
+                },
+                now_ts + 3,
+            )
+            .expect("t1 fail");
+        assert_eq!(retry_dispatches.len(), 1);
+        let turn_2 = retry_dispatches[0].payload.turn_id.clone();
+        assert_ne!(turn_2, turn_1);
+        // Resume plan in t_2 MUST still require `build` (never skipped without proof).
+        let prompt_v: Value =
+            serde_json::from_str(&retry_dispatches[0].payload.input.content).expect("json");
+        assert_eq!(
+            prompt_v["checkpoint_resume_plan"]["remaining_step_ids"],
+            json!(["build"])
+        );
+
+        // t_2 completes WITHOUT submitting new evidence -> verifier approval MUST fail!
+        let (in_review, _) = engine
+            .complete_subtask(
+                "n_dev",
+                &st.subtask_id,
+                true,
+                "t2 no proof".into(),
+                now_ts + 4,
+            )
+            .expect("complete t2");
+        assert_eq!(in_review.status, SubtaskStatus::InReview);
+        assert_eq!(in_review.retries, 1);
+
+        let err_before_restart = engine
+            .verify_subtask(
+                "n_ver",
+                &st.subtask_id,
+                true,
+                "try approve".into(),
+                now_ts + 5,
+            )
+            .unwrap_err();
+        assert_eq!(err_before_restart, ErrCode::InvalidPayload);
+
+        (st.subtask_id, turn_2)
+    };
+
+    // Restart Hub from SQLite: failed t_1 evidence MUST STILL be rejected after restart,
+    // while same-attempt supplemental evidence for t_2 MUST allow approval!
+    let engine2 = HubEngine::with_db_path(&db_path).expect("reopen");
+    let err_after_restart = engine2
+        .verify_subtask(
+            "n_ver",
+            &subtask_id,
+            true,
+            "try after restart".into(),
+            now_ts + 6,
+        )
+        .unwrap_err();
+    assert_eq!(err_after_restart, ErrCode::InvalidPayload);
+
+    // Same-attempt supplemental evidence (even with turn_id: None auto-bound to dev_completed t_2)
+    let (att2, _) = engine2
+        .record_subtask_delivery_evidence(
+            &subtask_id,
+            RecordDeliveryEvidenceRequest {
+                turn_id: None,
+                executor_node_id: "n_dev".into(),
+                code_baseline: "v1".into(),
+                change_ref: "feat/t2".into(),
+                change_digest: "diff_t2".into(),
+                summary: "t2 supplemental proof".into(),
+                commands: vec![CommandEvidence {
+                    command: "cargo test".into(),
+                    exit_code: 0,
+                    duration_ms: 12,
+                    recorded_at: now_ts + 7,
+                    output_digest: Some("d2".into()),
+                }],
+                artifacts: vec![],
+                expires_at: None,
+            },
+            now_ts + 7,
+        )
+        .expect("supplement t2");
+    assert_eq!(att2.turn_id.as_deref(), Some(retry_turn_id.as_str()));
+    assert_eq!(att2.subtask_retry, Some(1));
+
+    let (done_st, _) = engine2
+        .verify_subtask("n_ver", &subtask_id, true, "pass t2".into(), now_ts + 8)
+        .expect("approve t2 after supplemental proof");
+    assert_eq!(done_st.status, SubtaskStatus::Done);
+}

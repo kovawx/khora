@@ -37,9 +37,9 @@ use serde_json::{Value, json};
 use crate::delivery::{
     AttemptVerificationRecord, CheckpointResumePlan, CheckpointStepSpec,
     ConfirmCheckpointStepRequest, DeliveryAttemptRecord, DeliveryLifecycleState, DeliveryTracker,
-    EvidenceValidationResult, RecordDeliveryEvidenceRequest, SubtaskCheckpointPlan,
-    SubtaskDeliveryLedger, SubtaskDeliveryReport, VerificationStageStatus, VerificationVerdict,
-    WORLD_DELIVERY_CHECKPOINTS_EXT_NS, WORLD_DELIVERY_EVIDENCE_EXT_NS,
+    EvidenceAttemptBinding, EvidenceValidationResult, RecordDeliveryEvidenceRequest,
+    SubtaskCheckpointPlan, SubtaskDeliveryLedger, SubtaskDeliveryReport, VerificationStageStatus,
+    VerificationVerdict, WORLD_DELIVERY_CHECKPOINTS_EXT_NS, WORLD_DELIVERY_EVIDENCE_EXT_NS,
     WORLD_DELIVERY_LIFECYCLE_EXT_NS,
 };
 use crate::event_bus::EventBus;
@@ -3183,6 +3183,17 @@ impl HubEngine {
                         if owner_unhealthy {
                             st.owner_node_id = None;
                         }
+                        if let Some(ref orphaned_turn_id) = st.active_turn_id
+                            && let Ok(Some(updated_ledger)) =
+                                self.delivery.mark_attempt_turn_failed(
+                                    &st.subtask_id,
+                                    &goal.goal_id,
+                                    orphaned_turn_id,
+                                    now_ts,
+                                )
+                        {
+                            let _ = self.persist_delivery_ledger(&updated_ledger, now_ts);
+                        }
                         st.status = SubtaskStatus::Ready;
                         st.active_turn_id = None;
                         st.last_feedback = Some(match prev_owner {
@@ -3634,6 +3645,26 @@ impl HubEngine {
                     st.active_turn_id = None;
                     st.updated_at = now_ts;
                     if status_code != 0 {
+                        if let Ok(Some(updated_ledger)) = self.delivery.mark_attempt_turn_failed(
+                            &st.subtask_id,
+                            &goal.goal_id,
+                            turn_id,
+                            now_ts,
+                        ) {
+                            let _ = self.persist_delivery_ledger(&updated_ledger, now_ts);
+                        }
+                        let _ = self.update_subtask_lifecycle_stage(
+                            &st.subtask_id,
+                            &goal.goal_id,
+                            now_ts,
+                            |lc| {
+                                lc.dev_completed.done = false;
+                                lc.dev_completed.turn_id = None;
+                                lc.dev_completed.subtask_retry = None;
+                                lc.dev_completed.attempt_no = None;
+                                lc.dev_completed.code_baseline = None;
+                            },
+                        );
                         st.retries = st.retries.saturating_add(1);
                         let reason_snippet = if output_excerpt.is_empty() {
                             format!("owner_turn_failed(node={node_id}, code={status_code})")
@@ -3768,25 +3799,47 @@ impl HubEngine {
         if st.owner_node_id.is_none() && !Self::is_admin_actor(actor_id) {
             st.owner_node_id = Some(actor_id.to_string());
         }
+        let completed_turn_id = st.active_turn_id.clone();
         st.result_summary = Some(summary.clone());
         st.active_turn_id = None;
         st.updated_at = now_ts;
 
         if ok {
-            let latest_attempt_meta = self
-                .delivery
-                .get_delivery_ledger(&st.subtask_id)
-                .and_then(|l| l.attempts.last().cloned());
+            let matching_attempt_meta =
+                self.delivery
+                    .get_delivery_ledger(&st.subtask_id)
+                    .and_then(|ledger| {
+                        let latest = ledger.attempts.last()?;
+                        let turn_failed = latest
+                            .turn_id
+                            .as_deref()
+                            .is_some_and(|tid| ledger.failed_turn_ids.iter().any(|f| f == tid));
+                        let rejected = latest
+                            .verification
+                            .as_ref()
+                            .is_some_and(|v| v.verdict == VerificationVerdict::Rejected);
+                        let turn_ok = completed_turn_id
+                            .as_deref()
+                            .is_none_or(|tid| latest.turn_id.as_deref() == Some(tid));
+                        let exec_ok = latest.executor_node_id.trim() == actor_id.trim();
+                        let retry_ok = latest.subtask_retry == Some(st.retries);
+                        (!turn_failed && !rejected && turn_ok && exec_ok && retry_ok)
+                            .then(|| latest.clone())
+                    });
             let _ =
                 self.update_subtask_lifecycle_stage(&st.subtask_id, &goal.goal_id, now_ts, |lc| {
                     lc.dev_completed.done = true;
                     lc.dev_completed.actor_id = Some(actor_id.to_string());
                     lc.dev_completed.at = Some(now_ts);
                     lc.dev_completed.summary = Some(summary.clone());
-                    if let Some(ref att) = latest_attempt_meta {
-                        lc.dev_completed.attempt_no = Some(att.attempt_no);
-                        lc.dev_completed.code_baseline = Some(att.code_baseline.clone());
-                    }
+                    lc.dev_completed.turn_id = completed_turn_id.clone();
+                    lc.dev_completed.subtask_retry = Some(st.retries);
+                    lc.dev_completed.attempt_no =
+                        matching_attempt_meta.as_ref().map(|att| att.attempt_no);
+                    lc.dev_completed.code_baseline = matching_attempt_meta
+                        .as_ref()
+                        .map(|att| att.code_baseline.clone());
+                    lc.independent_verified.verify_dispatches_in_round = 0;
                 });
 
             // Track 1 + P1-2: Never allow author self-verification and never fall back to Done
@@ -3926,6 +3979,24 @@ impl HubEngine {
             let sweep = self.sweep_goal_boards(now_ts)?;
             return Ok((st, sweep.dispatches));
         }
+
+        if let Some(ref failed_tid) = completed_turn_id
+            && let Ok(Some(updated_ledger)) = self.delivery.mark_attempt_turn_failed(
+                &st.subtask_id,
+                &goal.goal_id,
+                failed_tid,
+                now_ts,
+            )
+        {
+            let _ = self.persist_delivery_ledger(&updated_ledger, now_ts);
+        }
+        let _ = self.update_subtask_lifecycle_stage(&st.subtask_id, &goal.goal_id, now_ts, |lc| {
+            lc.dev_completed.done = false;
+            lc.dev_completed.turn_id = None;
+            lc.dev_completed.subtask_retry = None;
+            lc.dev_completed.attempt_no = None;
+            lc.dev_completed.code_baseline = None;
+        });
 
         self.handle_subtask_failure_or_rejection(st, summary, now_ts)
     }
@@ -4079,14 +4150,20 @@ impl HubEngine {
             return Err(ErrCode::PermissionDenied);
         }
 
-        // P1-1 invariant: stale, expired, missing, failed-command, or drifted delivery evidence
-        // cannot pass acceptance when evidence tracking is enabled for this subtask.
+        // P1-1 invariant: stale, expired, missing, failed-command, wrong-attempt, or drifted
+        // delivery evidence cannot pass acceptance when evidence tracking is enabled.
+        let evidence_binding = self.build_subtask_evidence_binding(&st);
         let evidence_validation = if let Some(ledger) =
             self.delivery.get_delivery_ledger(&st.subtask_id)
             && ledger.require_evidence
         {
             let live_artifacts = self.collect_live_artifact_digests();
-            let check = ledger.validate_latest_evidence(None, &live_artifacts, now_ts);
+            let check = ledger.validate_latest_evidence_for_attempt(
+                None,
+                Some(&evidence_binding),
+                &live_artifacts,
+                now_ts,
+            );
             if approved && !check.valid {
                 let _ = self.update_subtask_lifecycle_stage(
                     &st.subtask_id,
@@ -4138,6 +4215,7 @@ impl HubEngine {
             });
             if let Ok(Some(updated_ledger)) = self.delivery.attach_attempt_verification(
                 &st.subtask_id,
+                Some(&evidence_binding),
                 AttemptVerificationRecord {
                     verifier_node_id: verifier_id.to_string(),
                     verdict,
@@ -4177,6 +4255,7 @@ impl HubEngine {
         });
         if let Ok(Some(updated_ledger)) = self.delivery.attach_attempt_verification(
             &st.subtask_id,
+            Some(&evidence_binding),
             AttemptVerificationRecord {
                 verifier_node_id: verifier_id.to_string(),
                 verdict: VerificationVerdict::Rejected,
@@ -4191,12 +4270,17 @@ impl HubEngine {
         }
         let _ = self.update_subtask_lifecycle_stage(&st.subtask_id, &st.goal_id, now_ts, |lc| {
             lc.dev_completed.done = false;
+            lc.dev_completed.turn_id = None;
+            lc.dev_completed.subtask_retry = None;
+            lc.dev_completed.attempt_no = None;
+            lc.dev_completed.code_baseline = None;
             lc.independent_verified.status = VerificationStageStatus::Rejected;
             lc.independent_verified.verifier_node_id = Some(verifier_id.to_string());
             lc.independent_verified.at = Some(now_ts);
             lc.independent_verified.rounds = lc.independent_verified.rounds.saturating_add(1);
             lc.independent_verified.rejection_count =
                 lc.independent_verified.rejection_count.saturating_add(1);
+            lc.independent_verified.verify_dispatches_in_round = 0;
             lc.independent_verified.feedback = Some(feedback.clone());
         });
 
@@ -4443,6 +4527,10 @@ impl HubEngine {
         now_ts: i64,
     ) -> Result<DispatchInstruction, ErrCode> {
         let verify_round = st.retries.saturating_add(1);
+        let verify_retry = self
+            .delivery
+            .get_lifecycle(&st.subtask_id)
+            .map_or(0, |lc| lc.independent_verified.verify_dispatches_in_round);
         let (convergence_mode, convergence_rule) = if st.retries == 0 {
             (
                 "initial_audit_freeze_defects",
@@ -4464,6 +4552,8 @@ impl HubEngine {
             "content": st.content,
             "result_summary": st.result_summary,
             "verify_round": verify_round,
+            "verify_retry": verify_retry,
+            "verify_attempt": verify_retry.saturating_add(1),
             "max_retries": st.max_retries,
             "previous_feedback": st.last_feedback,
             "convergence_policy": {
@@ -4474,7 +4564,7 @@ impl HubEngine {
         })
         .to_string();
         let from_id = st.owner_node_id.as_deref().unwrap_or(&goal.created_by);
-        self.submit_client_input(
+        let dispatch = self.submit_client_input(
             from_id,
             ClientInputPayload {
                 space_id: st.space_id.clone(),
@@ -4483,7 +4573,11 @@ impl HubEngine {
                 content: prompt,
             },
             now_ts,
-        )
+        )?;
+        let _ = self.update_subtask_lifecycle_stage(&st.subtask_id, &goal.goal_id, now_ts, |lc| {
+            lc.independent_verified.verify_dispatches_in_round = verify_retry.saturating_add(1);
+        });
+        Ok(dispatch)
     }
 
     fn distill_completed_goal_card(
@@ -9620,13 +9714,12 @@ impl HubEngine {
         let (attempt_no, is_retry) = if let Some(ref input_val) = parsed_turn_input {
             let kind = input_val.get("kind").and_then(Value::as_str).unwrap_or("");
             if kind == "goal_subtask_verify" {
-                let round = input_val
-                    .get("verify_round")
+                let verify_retry = input_val
+                    .get("verify_retry")
                     .and_then(Value::as_u64)
                     .and_then(|r| u32::try_from(r).ok())
-                    .unwrap_or(1)
-                    .max(1);
-                (round, round > 1)
+                    .unwrap_or(0);
+                (verify_retry.saturating_add(1), verify_retry > 0)
             } else {
                 let retry = input_val
                     .get("retry")
@@ -17252,34 +17345,114 @@ impl HubEngine {
         Ok(ledger)
     }
 
+    /// Builds the active execution attempt binding for evidence validation so stale or failed
+    /// attempt records can never certify a retry or another executor's delivery.
+    fn build_subtask_evidence_binding(&self, st: &SubtaskRecord) -> EvidenceAttemptBinding {
+        let lc = self.delivery.get_lifecycle(&st.subtask_id);
+        match st.status {
+            SubtaskStatus::Running => EvidenceAttemptBinding {
+                expected_turn_id: st.active_turn_id.clone(),
+                expected_executor_node_id: st.owner_node_id.clone(),
+                expected_subtask_retry: Some(st.retries),
+            },
+            SubtaskStatus::InReview | SubtaskStatus::Done => {
+                let dev = lc.as_ref().map(|l| &l.dev_completed);
+                let expected_executor_node_id = dev
+                    .and_then(|d| d.actor_id.as_deref())
+                    .filter(|actor| !Self::is_admin_actor(actor))
+                    .map(ToString::to_string)
+                    .or_else(|| st.owner_node_id.clone())
+                    .or_else(|| dev.and_then(|d| d.actor_id.clone()));
+                EvidenceAttemptBinding {
+                    expected_turn_id: dev.and_then(|d| d.turn_id.clone()),
+                    expected_executor_node_id,
+                    expected_subtask_retry: dev.and_then(|d| d.subtask_retry).or(Some(st.retries)),
+                }
+            }
+            _ => EvidenceAttemptBinding {
+                expected_turn_id: None,
+                expected_executor_node_id: st.owner_node_id.clone(),
+                expected_subtask_retry: Some(st.retries),
+            },
+        }
+    }
+
     /// Records immutable traceable delivery evidence for an execution attempt of `subtask_id`.
     pub fn record_subtask_delivery_evidence(
         &self,
         subtask_id: &str,
-        req: RecordDeliveryEvidenceRequest,
+        mut req: RecordDeliveryEvidenceRequest,
         now_ts: i64,
     ) -> Result<(DeliveryAttemptRecord, SubtaskDeliveryLedger), ErrCode> {
         let st = self
             .get_subtask(subtask_id)?
             .ok_or(ErrCode::InvalidPayload)?;
-        let (attempt, ledger) =
-            self.delivery
-                .record_attempt_evidence(subtask_id, &st.goal_id, req, now_ts)?;
+        let lc = self.delivery.get_lifecycle(subtask_id);
+        let explicit_turn = req
+            .turn_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToString::to_string);
+        req.turn_id = explicit_turn.or_else(|| match st.status {
+            SubtaskStatus::Running => st.active_turn_id.clone(),
+            SubtaskStatus::InReview => lc.as_ref().and_then(|l| l.dev_completed.turn_id.clone()),
+            _ => None,
+        });
+        let effective_retry = match st.status {
+            SubtaskStatus::InReview => lc
+                .as_ref()
+                .and_then(|l| l.dev_completed.subtask_retry)
+                .unwrap_or(st.retries),
+            _ => st.retries,
+        };
+        let (attempt, ledger) = self.delivery.record_attempt_evidence_with_retry(
+            subtask_id,
+            &st.goal_id,
+            req,
+            Some(effective_retry),
+            now_ts,
+        )?;
         self.persist_delivery_ledger(&ledger, now_ts)?;
+        if st.status == SubtaskStatus::InReview
+            && let Some(ref cur_lc) = lc
+        {
+            let turn_ok = cur_lc
+                .dev_completed
+                .turn_id
+                .as_deref()
+                .is_none_or(|tid| attempt.turn_id.as_deref() == Some(tid));
+            let exec_ok = cur_lc
+                .dev_completed
+                .actor_id
+                .as_deref()
+                .is_none_or(|a| a.trim() == attempt.executor_node_id.trim());
+            let turn_failed = attempt
+                .turn_id
+                .as_deref()
+                .is_some_and(|tid| ledger.failed_turn_ids.iter().any(|f| f == tid));
+            if turn_ok && exec_ok && !turn_failed {
+                let _ = self.update_subtask_lifecycle_stage(subtask_id, &st.goal_id, now_ts, |l| {
+                    l.dev_completed.attempt_no = Some(attempt.attempt_no);
+                    l.dev_completed.code_baseline = Some(attempt.code_baseline.clone());
+                });
+            }
+        }
         Ok((attempt, ledger))
     }
 
     /// Validates the latest delivery evidence for `subtask_id` against freshness, baseline,
-    /// command exit codes, and live Hub artifact digests.
+    /// execution attempt binding, command exit codes, and live Hub artifact digests.
     pub fn validate_subtask_delivery_evidence(
         &self,
         subtask_id: &str,
         required_baseline: Option<&str>,
         now_ts: i64,
     ) -> Result<EvidenceValidationResult, ErrCode> {
-        let _ = self
+        let st = self
             .get_subtask(subtask_id)?
             .ok_or(ErrCode::InvalidPayload)?;
+        let binding = self.build_subtask_evidence_binding(&st);
         let live_artifacts = self.collect_live_artifact_digests();
         let Some(ledger) = self.delivery.get_delivery_ledger(subtask_id) else {
             return Ok(EvidenceValidationResult {
@@ -17289,7 +17462,12 @@ impl HubEngine {
                 checked_at: now_ts,
             });
         };
-        Ok(ledger.validate_latest_evidence(required_baseline, &live_artifacts, now_ts))
+        Ok(ledger.validate_latest_evidence_for_attempt(
+            required_baseline,
+            Some(&binding),
+            &live_artifacts,
+            now_ts,
+        ))
     }
 
     /// Explicitly marks Stage 3 (`merged`) for `subtask_id`.
@@ -17376,9 +17554,10 @@ impl HubEngine {
         let resume_plan =
             self.get_subtask_checkpoint_resume_plan(subtask_id, current_baseline, now_ts)?;
         let ledger = self.delivery.get_delivery_ledger(subtask_id);
+        let binding = self.build_subtask_evidence_binding(&st);
         let latest_evidence_validation = ledger.as_ref().map(|l| {
             let live = self.collect_live_artifact_digests();
-            l.validate_latest_evidence(current_baseline, &live, now_ts)
+            l.validate_latest_evidence_for_attempt(current_baseline, Some(&binding), &live, now_ts)
         });
         Ok(SubtaskDeliveryReport {
             subtask_id: st.subtask_id,

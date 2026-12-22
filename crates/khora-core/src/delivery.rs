@@ -77,6 +77,39 @@ pub struct CheckpointStep {
 }
 
 impl CheckpointStep {
+    /// Returns `true` iff this step carries verifiable execution proof (a non-empty command with
+    /// exit code 0 OR a non-empty artifact reference paired with a non-empty digest) bound to an
+    /// explicit executor and code baseline. Empty fields hashed together never qualify as proof.
+    #[must_use]
+    pub fn has_verifiable_proof(&self) -> bool {
+        let has_executor = self
+            .executor_node_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|e| !e.is_empty());
+        let has_baseline = !self.baseline_ref.trim().is_empty();
+        if !has_executor || !has_baseline {
+            return false;
+        }
+        let has_command_proof = self
+            .command
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|c| !c.is_empty())
+            && self.command_exit_code == Some(0);
+        let has_artifact_proof = self
+            .artifact_id
+            .as_deref()
+            .map(str::trim)
+            .is_some_and(|a| !a.is_empty())
+            && self
+                .artifact_digest
+                .as_deref()
+                .map(str::trim)
+                .is_some_and(|d| !d.is_empty());
+        has_command_proof || has_artifact_proof
+    }
+
     /// Computes the canonical tamper-evident digest binding step identity, baseline,
     /// command exit code, artifact digest, and output digest.
     #[must_use]
@@ -200,6 +233,8 @@ impl SubtaskCheckpointPlan {
                     "command_nonzero_exit({})",
                     step.command_exit_code.unwrap_or(-1)
                 ))
+            } else if !step.has_verifiable_proof() {
+                Some("missing_verifiable_execution_proof".to_string())
             } else if step.evidence_hash.is_empty()
                 || step.evidence_hash != step.compute_evidence_hash()
             {
@@ -320,6 +355,30 @@ pub enum EvidenceFailureReason {
     AttemptAlreadyRejected {
         attempt_no: u32,
     },
+    AttemptTurnFailed {
+        turn_id: String,
+    },
+    AttemptTurnMismatch {
+        expected_turn_id: String,
+        actual_turn_id: Option<String>,
+    },
+    AttemptExecutorMismatch {
+        expected_executor: String,
+        actual_executor: String,
+    },
+    AttemptRetryMismatch {
+        expected_retry: u8,
+        actual_retry: Option<u8>,
+    },
+}
+
+/// Execution context binding delivery evidence and acceptance checks to the active attempt
+/// and actual executor node.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct EvidenceAttemptBinding {
+    pub expected_turn_id: Option<String>,
+    pub expected_executor_node_id: Option<String>,
+    pub expected_subtask_retry: Option<u8>,
 }
 
 /// Validation outcome ensuring expired, missing, or drifted evidence never passes as valid.
@@ -351,6 +410,8 @@ pub struct DeliveryAttemptRecord {
     pub attempt_no: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtask_retry: Option<u8>,
     pub executor_node_id: String,
     pub code_baseline: String,
     pub change_ref: String,
@@ -395,6 +456,8 @@ pub struct SubtaskDeliveryLedger {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub expected_baseline: Option<String>,
     #[serde(default)]
+    pub failed_turn_ids: Vec<String>,
+    #[serde(default)]
     pub attempts: Vec<DeliveryAttemptRecord>,
     pub updated_at: i64,
 }
@@ -406,6 +469,20 @@ impl SubtaskDeliveryLedger {
     pub fn validate_latest_evidence(
         &self,
         required_baseline: Option<&str>,
+        live_artifacts: &HashMap<String, (u32, String)>,
+        now_ts: i64,
+    ) -> EvidenceValidationResult {
+        self.validate_latest_evidence_for_attempt(required_baseline, None, live_artifacts, now_ts)
+    }
+
+    /// Validates the latest recorded delivery attempt against execution attempt binding (turn ID,
+    /// executor node, retry generation, non-failed turn), freshness, baseline, command exit codes,
+    /// and live Hub artifact digests.
+    #[must_use]
+    pub fn validate_latest_evidence_for_attempt(
+        &self,
+        required_baseline: Option<&str>,
+        binding: Option<&EvidenceAttemptBinding>,
         live_artifacts: &HashMap<String, (u32, String)>,
         now_ts: i64,
     ) -> EvidenceValidationResult {
@@ -427,6 +504,47 @@ impl SubtaskDeliveryLedger {
             reasons.push(EvidenceFailureReason::AttemptAlreadyRejected {
                 attempt_no: latest.attempt_no,
             });
+        }
+        if let Some(ref tid) = latest.turn_id
+            && self.failed_turn_ids.iter().any(|f| f == tid)
+        {
+            reasons.push(EvidenceFailureReason::AttemptTurnFailed {
+                turn_id: tid.clone(),
+            });
+        }
+        if let Some(bind) = binding {
+            if let Some(exp_tid) = bind
+                .expected_turn_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && latest.turn_id.as_deref() != Some(exp_tid)
+            {
+                reasons.push(EvidenceFailureReason::AttemptTurnMismatch {
+                    expected_turn_id: exp_tid.to_string(),
+                    actual_turn_id: latest.turn_id.clone(),
+                });
+            }
+            if let Some(exp_exec) = bind
+                .expected_executor_node_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                && latest.executor_node_id.trim() != exp_exec
+            {
+                reasons.push(EvidenceFailureReason::AttemptExecutorMismatch {
+                    expected_executor: exp_exec.to_string(),
+                    actual_executor: latest.executor_node_id.clone(),
+                });
+            }
+            if let Some(exp_retry) = bind.expected_subtask_retry
+                && latest.subtask_retry != Some(exp_retry)
+            {
+                reasons.push(EvidenceFailureReason::AttemptRetryMismatch {
+                    expected_retry: exp_retry,
+                    actual_retry: latest.subtask_retry,
+                });
+            }
         }
         let baseline = latest.code_baseline.trim();
         if baseline.is_empty() {
@@ -528,6 +646,10 @@ pub struct DevCompletionStage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attempt_no: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subtask_retry: Option<u8>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub code_baseline: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub summary: Option<String>,
@@ -546,6 +668,12 @@ pub struct IndependentVerificationStage {
     pub rounds: u32,
     #[serde(default)]
     pub rejection_count: u32,
+    /// Number of verification turns dispatched within the current `InReview` submission cycle
+    /// (reset to 0 when `complete_subtask` opens a new review submission). Kept distinct from
+    /// business `verify_round` (`st.retries + 1`) so verifier crash/timeout re-dispatches are
+    /// accurately counted as retries without altering Round 1 vs Round 2+ convergence rules.
+    #[serde(default)]
+    pub verify_dispatches_in_round: u32,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub feedback: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -747,12 +875,51 @@ impl DeliveryTracker {
     }
 
     /// Confirms one step in an existing checkpoint plan and seals its `evidence_hash`.
+    /// Rejects unproven confirmations that lack both a passing command (`command` + exit code 0)
+    /// and a digested artifact reference (`artifact_id` + `artifact_digest`).
     pub fn confirm_checkpoint_step(
         &self,
         subtask_id: &str,
         req: ConfirmCheckpointStepRequest,
         now_ts: i64,
     ) -> Result<SubtaskCheckpointPlan, ErrCode> {
+        let executor_node_id = req.executor_node_id.trim().to_string();
+        let baseline_ref = req.baseline_ref.trim().to_string();
+        if executor_node_id.is_empty() || baseline_ref.is_empty() {
+            return Err(ErrCode::InvalidPayload);
+        }
+        let command = req
+            .command
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let artifact_id = req
+            .artifact_id
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let artifact_digest = req
+            .artifact_digest
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let output_digest = req
+            .output_digest
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+
+        let is_failed_command = req.command_exit_code.is_some_and(|c| c != 0);
+        if !is_failed_command {
+            if command.is_some() != req.command_exit_code.is_some() {
+                return Err(ErrCode::InvalidPayload);
+            }
+            if artifact_id.is_some() != artifact_digest.is_some() {
+                return Err(ErrCode::InvalidPayload);
+            }
+            let has_command_proof = command.is_some() && req.command_exit_code == Some(0);
+            let has_artifact_proof = artifact_id.is_some() && artifact_digest.is_some();
+            if !has_command_proof && !has_artifact_proof {
+                return Err(ErrCode::InvalidPayload);
+            }
+        }
+
         let mut g = self
             .checkpoints
             .lock()
@@ -763,16 +930,16 @@ impl DeliveryTracker {
             .iter_mut()
             .find(|s| s.step_id == req.step_id)
             .ok_or(ErrCode::InvalidPayload)?;
-        step.executor_node_id = Some(req.executor_node_id);
+        step.executor_node_id = Some(executor_node_id);
         step.attempt_no = req.attempt_no.max(1);
-        step.baseline_ref = req.baseline_ref.trim().to_string();
-        step.command = req.command;
+        step.baseline_ref = baseline_ref;
+        step.command = command;
         step.command_exit_code = req.command_exit_code;
-        step.artifact_id = req.artifact_id;
-        step.artifact_digest = req.artifact_digest;
-        step.output_digest = req.output_digest;
+        step.artifact_id = artifact_id;
+        step.artifact_digest = artifact_digest;
+        step.output_digest = output_digest;
         step.expires_at = req.expires_at;
-        if step.command_exit_code.is_some_and(|c| c != 0) {
+        if is_failed_command {
             step.status = CheckpointStepStatus::Invalidated;
             step.confirmed_at = None;
         } else {
@@ -810,6 +977,7 @@ impl DeliveryTracker {
                 goal_id: goal_id.to_string(),
                 require_evidence,
                 expected_baseline: None,
+                failed_turn_ids: Vec::new(),
                 attempts: Vec::new(),
                 updated_at: now_ts,
             });
@@ -830,6 +998,18 @@ impl DeliveryTracker {
         req: RecordDeliveryEvidenceRequest,
         now_ts: i64,
     ) -> Result<(DeliveryAttemptRecord, SubtaskDeliveryLedger), ErrCode> {
+        self.record_attempt_evidence_with_retry(subtask_id, goal_id, req, None, now_ts)
+    }
+
+    /// Appends an immutable attempt evidence record bound to `subtask_retry` generation.
+    pub fn record_attempt_evidence_with_retry(
+        &self,
+        subtask_id: &str,
+        goal_id: &str,
+        req: RecordDeliveryEvidenceRequest,
+        subtask_retry: Option<u8>,
+        now_ts: i64,
+    ) -> Result<(DeliveryAttemptRecord, SubtaskDeliveryLedger), ErrCode> {
         let mut g = self.ledgers.lock().map_err(|_| ErrCode::InternalError)?;
         let ledger = g
             .entry(subtask_id.to_string())
@@ -838,15 +1018,21 @@ impl DeliveryTracker {
                 goal_id: goal_id.to_string(),
                 require_evidence: true,
                 expected_baseline: None,
+                failed_turn_ids: Vec::new(),
                 attempts: Vec::new(),
                 updated_at: now_ts,
             });
         ledger.require_evidence = true;
         let attempt_no = u32::try_from(ledger.attempts.len() + 1).unwrap_or(u32::MAX);
+        let turn_id = req
+            .turn_id
+            .map(|t| t.trim().to_string())
+            .filter(|t| !t.is_empty());
         let record = DeliveryAttemptRecord {
             attempt_no,
-            turn_id: req.turn_id,
-            executor_node_id: req.executor_node_id,
+            turn_id,
+            subtask_retry,
+            executor_node_id: req.executor_node_id.trim().to_string(),
             code_baseline: req.code_baseline.trim().to_string(),
             change_ref: req.change_ref.trim().to_string(),
             change_digest: req.change_digest.trim().to_string(),
@@ -862,10 +1048,43 @@ impl DeliveryTracker {
         Ok((record, ledger.clone()))
     }
 
-    /// Attaches an independent verifier's verdict to the latest attempt in the ledger.
+    /// Records a failed or orphaned execution `turn_id` so evidence from that turn can never
+    /// certify a subsequent retry attempt.
+    pub fn mark_attempt_turn_failed(
+        &self,
+        subtask_id: &str,
+        goal_id: &str,
+        turn_id: &str,
+        now_ts: i64,
+    ) -> Result<Option<SubtaskDeliveryLedger>, ErrCode> {
+        let tid = turn_id.trim();
+        if tid.is_empty() {
+            return Ok(None);
+        }
+        let mut g = self.ledgers.lock().map_err(|_| ErrCode::InternalError)?;
+        let ledger = g
+            .entry(subtask_id.to_string())
+            .or_insert_with(|| SubtaskDeliveryLedger {
+                subtask_id: subtask_id.to_string(),
+                goal_id: goal_id.to_string(),
+                require_evidence: false,
+                expected_baseline: None,
+                failed_turn_ids: Vec::new(),
+                attempts: Vec::new(),
+                updated_at: now_ts,
+            });
+        if !ledger.failed_turn_ids.iter().any(|f| f == tid) {
+            ledger.failed_turn_ids.push(tid.to_string());
+            ledger.updated_at = now_ts;
+        }
+        Ok(Some(ledger.clone()))
+    }
+
+    /// Attaches an independent verifier's verdict to the latest matching attempt in the ledger.
     pub fn attach_attempt_verification(
         &self,
         subtask_id: &str,
+        binding: Option<&EvidenceAttemptBinding>,
         record: AttemptVerificationRecord,
         now_ts: i64,
     ) -> Result<Option<SubtaskDeliveryLedger>, ErrCode> {
@@ -873,11 +1092,36 @@ impl DeliveryTracker {
         let Some(ledger) = g.get_mut(subtask_id) else {
             return Ok(None);
         };
+        let failed_turn_ids = ledger.failed_turn_ids.clone();
         if let Some(latest) = ledger.attempts.last_mut()
             && latest.verification.is_none()
         {
-            latest.verification = Some(record);
-            ledger.updated_at = now_ts;
+            let turn_failed = latest
+                .turn_id
+                .as_deref()
+                .is_some_and(|tid| failed_turn_ids.iter().any(|f| f == tid));
+            let binding_matches = binding.is_none_or(|b| {
+                let turn_ok = b
+                    .expected_turn_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|exp| latest.turn_id.as_deref() == Some(exp));
+                let exec_ok = b
+                    .expected_executor_node_id
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .is_none_or(|exp| latest.executor_node_id.trim() == exp);
+                let retry_ok = b
+                    .expected_subtask_retry
+                    .is_none_or(|exp| latest.subtask_retry == Some(exp));
+                turn_ok && exec_ok && retry_ok
+            });
+            if !turn_failed && binding_matches {
+                latest.verification = Some(record);
+                ledger.updated_at = now_ts;
+            }
         }
         Ok(Some(ledger.clone()))
     }
@@ -1083,5 +1327,131 @@ mod tests {
         let res2 = ledger2.validate_latest_evidence(None, &live, 1200);
         assert!(res2.valid);
         assert_eq!(res2.attempt_no, Some(2));
+    }
+
+    #[test]
+    fn unproven_checkpoint_is_rejected_and_never_skipped() {
+        let tracker = DeliveryTracker::new();
+        tracker
+            .upsert_checkpoint_plan(
+                "st_u",
+                "g_1",
+                "v1",
+                vec![CheckpointStepSpec {
+                    step_id: "build".into(),
+                    title: "Build".into(),
+                    depends_on_steps: vec![],
+                }],
+                1000,
+            )
+            .expect("init plan");
+
+        // Empty proof must be rejected at confirm time
+        let err = tracker
+            .confirm_checkpoint_step(
+                "st_u",
+                ConfirmCheckpointStepRequest {
+                    step_id: "build".into(),
+                    executor_node_id: "n_dev".into(),
+                    attempt_no: 1,
+                    baseline_ref: "v1".into(),
+                    command: None,
+                    command_exit_code: None,
+                    artifact_id: None,
+                    artifact_digest: None,
+                    output_digest: None,
+                    expires_at: None,
+                },
+                1005,
+            )
+            .unwrap_err();
+        assert_eq!(err, ErrCode::InvalidPayload);
+
+        // Even a pre-hydrated legacy Confirmed record without proof must never be skipped
+        let mut legacy = tracker.get_checkpoint_plan("st_u").expect("plan");
+        legacy.steps[0].status = CheckpointStepStatus::Confirmed;
+        legacy.steps[0].executor_node_id = Some("n_dev".into());
+        legacy.steps[0].baseline_ref = "v1".into();
+        legacy.steps[0].evidence_hash = legacy.steps[0].compute_evidence_hash();
+        let resume = legacy.compute_resume_plan("v1", &HashMap::new(), 1010);
+        assert!(resume.skipped_step_ids.is_empty());
+        assert_eq!(resume.remaining_step_ids, vec!["build"]);
+        assert_eq!(
+            resume.decisions[0].reason,
+            "missing_verifiable_execution_proof"
+        );
+    }
+
+    #[test]
+    fn failed_turn_and_mismatched_binding_cannot_certify_retry() {
+        let tracker = DeliveryTracker::new();
+        tracker
+            .configure_evidence_policy("st_b", "g_1", true, Some("v1".into()), 1000)
+            .expect("policy");
+        tracker
+            .record_attempt_evidence_with_retry(
+                "st_b",
+                "g_1",
+                RecordDeliveryEvidenceRequest {
+                    turn_id: Some("t_1".into()),
+                    executor_node_id: "n_dev".into(),
+                    code_baseline: "v1".into(),
+                    change_ref: "feat/r1".into(),
+                    change_digest: "diff_1".into(),
+                    summary: "attempt 1".into(),
+                    commands: vec![CommandEvidence {
+                        command: "cargo test".into(),
+                        exit_code: 0,
+                        duration_ms: 100,
+                        recorded_at: 1005,
+                        output_digest: Some("ok".into()),
+                    }],
+                    artifacts: vec![],
+                    expires_at: None,
+                },
+                Some(0),
+                1005,
+            )
+            .expect("record 1");
+        tracker
+            .mark_attempt_turn_failed("st_b", "g_1", "t_1", 1010)
+            .expect("mark failed");
+
+        let ledger = tracker.get_delivery_ledger("st_b").expect("ledger");
+        let binding = EvidenceAttemptBinding {
+            expected_turn_id: Some("t_2".into()),
+            expected_executor_node_id: Some("n_dev".into()),
+            expected_subtask_retry: Some(1),
+        };
+        let check = ledger.validate_latest_evidence_for_attempt(
+            None,
+            Some(&binding),
+            &HashMap::new(),
+            1015,
+        );
+        assert!(!check.valid);
+        assert!(
+            check
+                .failure_reasons
+                .contains(&EvidenceFailureReason::AttemptTurnFailed {
+                    turn_id: "t_1".into()
+                })
+        );
+        assert!(
+            check
+                .failure_reasons
+                .contains(&EvidenceFailureReason::AttemptTurnMismatch {
+                    expected_turn_id: "t_2".into(),
+                    actual_turn_id: Some("t_1".into()),
+                })
+        );
+        assert!(
+            check
+                .failure_reasons
+                .contains(&EvidenceFailureReason::AttemptRetryMismatch {
+                    expected_retry: 1,
+                    actual_retry: Some(0),
+                })
+        );
     }
 }

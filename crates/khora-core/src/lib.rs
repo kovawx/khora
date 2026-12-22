@@ -18,10 +18,11 @@ pub use delivery::{
     ArtifactEvidenceRef, AttemptVerificationRecord, CheckpointResumePlan, CheckpointStep,
     CheckpointStepSpec, CheckpointStepStatus, CommandEvidence, ConfirmCheckpointStepRequest,
     DeliveryAttemptRecord, DeliveryLifecycleState, DeliveryTracker, DevCompletionStage,
-    EvidenceFailureReason, EvidenceValidationResult, IndependentVerificationStage, MergeStage,
-    RecordDeliveryEvidenceRequest, ReleaseStage, StepResumeAction, StepResumeDecision,
-    SubtaskCheckpointPlan, SubtaskDeliveryLedger, SubtaskDeliveryReport, VerificationStageStatus,
-    VerificationVerdict, WORLD_DELIVERY_CHECKPOINTS_EXT_NS, WORLD_DELIVERY_EVIDENCE_EXT_NS,
+    EvidenceAttemptBinding, EvidenceFailureReason, EvidenceValidationResult,
+    IndependentVerificationStage, MergeStage, RecordDeliveryEvidenceRequest, ReleaseStage,
+    StepResumeAction, StepResumeDecision, SubtaskCheckpointPlan, SubtaskDeliveryLedger,
+    SubtaskDeliveryReport, VerificationStageStatus, VerificationVerdict,
+    WORLD_DELIVERY_CHECKPOINTS_EXT_NS, WORLD_DELIVERY_EVIDENCE_EXT_NS,
     WORLD_DELIVERY_LIFECYCLE_EXT_NS,
 };
 

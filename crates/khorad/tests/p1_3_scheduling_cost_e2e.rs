@@ -22,7 +22,7 @@ use khora_proto::{
 };
 use khorad::{HubState, TokenStore, build_router};
 use reqwest::StatusCode;
-use serde_json::Value;
+use serde_json::{Value, json};
 use tokio::net::TcpListener;
 
 struct TempDirGuard(PathBuf);
@@ -721,7 +721,8 @@ async fn p1_3_before_vs_after_heterogeneous_scheduling_benchmark_and_cost_reconc
     // Exact known cost on n_win_low ($1/1M in, $4/1M out): 0.1*1 + 0.02*4 = $0.18
     assert!((win1_task.known_cost_usd - 0.18).abs() < 1e-6);
 
-    // Verify actual retry cost is NOT omitted!
+    // Verify actual retry cost is NOT omitted, and business verification round 1 of the
+    // retried subtask is NOT miscounted as a retry turn!
     let retry_task = report
         .by_task
         .iter()
@@ -729,7 +730,8 @@ async fn p1_3_before_vs_after_heterogeneous_scheduling_benchmark_and_cost_reconc
         .expect("st_win_4_retry");
     assert!(retry_task.attempts >= 2);
     assert_eq!(retry_task.subtask_retries, 1);
-    assert!(retry_task.retry_turns >= 1);
+    assert_eq!(retry_task.retry_turns, 1);
+    assert_eq!(report.total_retry_turns, 1);
     assert_eq!(retry_task.total_tokens, 120_000); // 60k attempt 1 + 60k retry attempt 2
     assert_eq!(retry_task.retry_tokens, 60_000);
     assert!(retry_task.retry_known_cost_usd > 0.0);
@@ -922,4 +924,155 @@ async fn p1_3_explicit_owner_node_budget_exhausted_defers_cleanly() {
         "expected node_budget_exhausted:n_capped, got {:?}",
         b2.defer_reasons
     );
+}
+
+#[tokio::test]
+async fn p1_3_verifier_turn_failure_retry_cost_reconciles_across_restart() {
+    let tmp = TempDirGuard::new("khora_p1_3_ver_retry");
+    let db_path = tmp.path().join("hub.db");
+    let t0 = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs() as i64;
+
+    let goal_id = {
+        let engine = HubEngine::with_db_path(&db_path).expect("open db");
+        engine
+            .create_space(make_space("sp_vr", vec!["n_dev", "n_ver"]))
+            .expect("space");
+        engine
+            .upsert_node_meta(make_node("n_dev", "windows", 0))
+            .expect("node dev");
+        bring_online(&engine, "n_dev", t0);
+        engine
+            .upsert_node_meta(make_node("n_ver", "mac", 0))
+            .expect("node ver");
+        bring_online(&engine, "n_ver", t0);
+        engine
+            .set_node_pricing(
+                "n_ver",
+                NodePricing {
+                    base_in_micros_per_1m: 1_000_000,
+                    base_cached_in_micros_per_1m: 250_000,
+                    base_out_micros_per_1m: 4_000_000,
+                    windows: vec![],
+                },
+                t0,
+            )
+            .expect("pricing");
+        let goal = engine
+            .create_goal(
+                "admin",
+                CreateGoalBody {
+                    goal_id: Some("g_ver_retry".into()),
+                    space_id: "sp_vr".into(),
+                    objective: "Verifier retry billing reconciliation".into(),
+                    acceptance_criteria: Some("bill verifier retries accurately".into()),
+                    max_retries: Some(2),
+                },
+                t0,
+            )
+            .expect("goal");
+        let (st, _) = engine
+            .add_subtask(
+                &goal.goal_id,
+                CreateSubtaskBody {
+                    subtask_id: Some("st_vr_1".into()),
+                    owner_node_id: Some("n_dev".into()),
+                    verifier_node_id: Some("n_ver".into()),
+                    depends_on: vec![],
+                    required_caps: vec!["windows".into()],
+                    resource_locks: vec![],
+                    reasoning_effort: None,
+                    content: "Task with verifier retry".into(),
+                    max_retries: Some(2),
+                },
+                t0,
+            )
+            .expect("subtask");
+
+        let (_, ver_dispatches_1) = engine
+            .complete_subtask("n_dev", &st.subtask_id, true, "submit".into(), t0 + 1)
+            .expect("complete");
+        assert_eq!(ver_dispatches_1.len(), 1);
+        let v_turn_1 = ver_dispatches_1[0].payload.turn_id.clone();
+
+        // First verification turn fails (500) with 10_000 in_tokens ($0.01) -> auto-redispatches.
+        let ver_dispatches_2 = engine
+            .handle_turn_done_with_flows(
+                "n_ver",
+                TurnDonePayload {
+                    turn_id: v_turn_1.clone(),
+                    status_code: 500,
+                    output: "verifier crashed".into(),
+                    usage: UsageStats {
+                        in_tokens: 10_000,
+                        ..Default::default()
+                    },
+                    phases: vec![],
+                },
+                t0 + 2,
+            )
+            .expect("ver turn 1 fail");
+        assert_eq!(ver_dispatches_2.len(), 1);
+        assert_eq!(ver_dispatches_2[0].target_node_id, "n_ver");
+        let v_turn_2 = ver_dispatches_2[0].payload.turn_id.clone();
+        assert_ne!(v_turn_1, v_turn_2);
+        // Round 1 convergence rule MUST remain unchanged (verify_round=1) while verify_retry=1.
+        let prompt2: Value =
+            serde_json::from_str(&ver_dispatches_2[0].payload.input.content).expect("json");
+        assert_eq!(prompt2["verify_round"], json!(1));
+        assert_eq!(prompt2["verify_retry"], json!(1));
+        assert_eq!(
+            prompt2["convergence_policy"]["mode"],
+            json!("initial_audit_freeze_defects")
+        );
+
+        engine
+            .verify_subtask("n_ver", &st.subtask_id, true, "pass".into(), t0 + 3)
+            .expect("approve");
+        let receipt = TurnDonePayload {
+            turn_id: v_turn_2,
+            status_code: 0,
+            output: "verified ok".into(),
+            usage: UsageStats {
+                in_tokens: 20_000,
+                ..Default::default()
+            },
+            phases: vec![],
+        };
+        engine
+            .handle_turn_done_with_flows("n_ver", receipt.clone(), t0 + 4)
+            .expect("ver turn 2 done");
+        // Duplicate receipt MUST be ignored without double-billing.
+        engine
+            .handle_turn_done_with_flows("n_ver", receipt, t0 + 5)
+            .expect("ver turn 2 dup");
+
+        goal.goal_id
+    };
+
+    let reopened = HubEngine::with_db_path(&db_path).expect("reopen");
+    let report = reopened
+        .goal_scheduling_cost_report(&goal_id, t0 + 6)
+        .expect("report");
+    assert!(report.reconciliation.reconciled);
+    assert_eq!(report.total_turns, 2);
+    assert_eq!(report.total_tokens, 30_000);
+    assert_eq!(report.known_cost_usd, 0.03);
+    assert_eq!(report.total_duplicate_receipts_ignored, 1);
+    assert_eq!(report.total_retry_turns, 1);
+    assert_eq!(report.retry_tokens, 20_000);
+    assert_eq!(report.retry_known_cost_usd, 0.02);
+
+    let task = &report.by_task[0];
+    assert_eq!(task.retry_turns, 1);
+    assert_eq!(task.retry_tokens, 20_000);
+    assert_eq!(task.retry_known_cost_usd, 0.02);
+
+    let node = &report.by_node[0];
+    assert_eq!(node.node_id, "n_ver");
+    assert_eq!(node.retry_turns, 1);
+    assert_eq!(node.retry_tokens, 20_000);
+    assert_eq!(node.retry_known_cost_usd, 0.02);
 }
