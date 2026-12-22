@@ -1871,3 +1871,153 @@ async fn p0_2_r6_regression_delivered_no_receipt_freeze_and_atomic_khora_speak_p
     assert_eq!(matching_events.len(), 2);
     server.abort();
 }
+
+#[tokio::test]
+async fn p0_2_r7_regression_ws_empty_omitted_reconcile_legacy_live_and_keyed_stop_admin_http() {
+    let tmp = TempDirGuard::new("khora_p02_r7");
+    let db = tmp.path().join("r7_ws_reconcile.db");
+    let (host, engine, state, server) = spawn_live_hub(&db).await;
+    let (mut ws_win, _) = connect_and_register(&host, "n_win", "win_p02", vec![]).await;
+    let input = ClientInputPayload {
+        space_id: "sp_ops".to_string(),
+        target_node_id: Some("n_win".to_string()),
+        input_type: 0,
+        content: "r7 ws empty reconcile & admin resolve".to_string(),
+    };
+    let key = "r7-ws-auto-freeze";
+    let disp = state
+        .submit_and_dispatch_idempotent("admin_0", input.clone(), Some(key))
+        .expect("disp");
+    let frame = tokio::time::timeout(Duration::from_secs(2), ws_win.next())
+        .await
+        .expect("timeout")
+        .expect("stream")
+        .expect("msg");
+    let env: Envelope = match frame {
+        Message::Text(t) => serde_json::from_str(&t).expect("env"),
+        other => panic!("unexpected: {other:?}"),
+    };
+    assert_eq!(env.op, OpCode::TurnDispatch);
+    assert_eq!(env.p["turn_id"], json!(disp.turn_id));
+
+    drop(ws_win);
+    server.abort();
+    let _ = server.await;
+    drop(state);
+    drop(engine);
+    tokio::time::sleep(Duration::from_millis(60)).await;
+
+    // 1. After Hub restart, WS register omitting in_flight_turn_ids MUST auto-freeze Dispatched
+    //    turn into UnknownFrozen, surface it in NodeWelcome, and pause cross-node retries.
+    let (host, next, state, server) = spawn_live_hub(&db).await;
+    let (_ws_win, welcome) = connect_and_register(&host, "n_win", "win_p02", vec![]).await;
+    let (_ws_mac, _) = connect_and_register(&host, "n_mac", "mac_p02", vec![]).await;
+    assert_eq!(
+        welcome.p["reconciled_frozen_unknown"],
+        json!([disp.turn_id.clone()])
+    );
+    assert_eq!(
+        next.get_dispatch_record(key)
+            .expect("record")
+            .delivery_status,
+        khora_core::DispatchDeliveryStatus::UnknownFrozen
+    );
+    assert_eq!(
+        state
+            .submit_and_dispatch_idempotent(
+                "admin_0",
+                ClientInputPayload {
+                    target_node_id: Some("n_mac".to_string()),
+                    ..input.clone()
+                },
+                Some(key),
+            )
+            .err(),
+        Some(ErrCode::NodeUnavailable)
+    );
+
+    // 2. Admin HTTP inspection & resolution endpoints: list frozen, get key, reject non-admin,
+    //    then resolve via Admin token!
+    let base_url = format!("http://{host}");
+    let (list_code, list_body) = http_json(
+        &base_url,
+        "GET",
+        "/v1/reliability/dispatch-keys?status=unknown_frozen",
+        "adm_p02",
+        None,
+    )
+    .await;
+    assert_eq!(list_code, StatusCode::OK);
+    assert_eq!(list_body["count"], json!(1));
+    assert_eq!(list_body["items"][0]["idempotency_key"], json!(key));
+
+    let (get_code, get_body) = http_json(
+        &base_url,
+        "GET",
+        &format!("/v1/reliability/dispatch-keys/{key}"),
+        "adm_p02",
+        None,
+    )
+    .await;
+    assert_eq!(get_code, StatusCode::OK);
+    assert_eq!(get_body["record"]["delivery_status"], json!(4));
+
+    let (deny_code, _) = http_json(
+        &base_url,
+        "POST",
+        &format!("/v1/reliability/dispatch-keys/{key}/resolve"),
+        "win_p02",
+        Some(json!({ "resolution": 1 })),
+    )
+    .await;
+    assert_eq!(deny_code, StatusCode::FORBIDDEN);
+
+    let (res_code, res_body) = http_json(
+        &base_url,
+        "POST",
+        &format!("/v1/reliability/dispatch-keys/{key}/resolve"),
+        "adm_p02",
+        Some(json!({ "resolution": 1 })),
+    )
+    .await;
+    assert_eq!(res_code, StatusCode::OK);
+    assert_eq!(res_body["ok"], json!(true));
+    assert_eq!(res_body["record"]["delivery_status"], json!(3));
+
+    // After ConfirmCommitted, retry deduplicates cleanly without dispatching again
+    let replay = state
+        .submit_and_dispatch_idempotent(
+            "admin_0",
+            ClientInputPayload {
+                target_node_id: Some("n_mac".to_string()),
+                ..input.clone()
+            },
+            Some(key),
+        )
+        .expect("replay after confirm_committed");
+    assert!(replay.idempotent_replay);
+    assert!(replay.dispatch.is_none());
+
+    // 3. Legacy node live reconnect omitting in_flight_turn_ids preserves an active UNKEYED turn
+    let plain = state
+        .submit_and_dispatch_idempotent(
+            "admin_0",
+            ClientInputPayload {
+                space_id: "sp_ops".to_string(),
+                target_node_id: Some("n_win".to_string()),
+                input_type: 0,
+                content: "legacy live unkeyed turn".to_string(),
+            },
+            None,
+        )
+        .expect("plain");
+    let (_ws_win_re, _) = connect_and_register(&host, "n_win", "win_p02", vec![]).await;
+    assert!(
+        next.nodes()
+            .get_active_turn("n_win", &plain.turn_id)
+            .is_ok(),
+        "live legacy reconnect omitting in_flight_turn_ids must not force-kill active unkeyed turn"
+    );
+
+    server.abort();
+}

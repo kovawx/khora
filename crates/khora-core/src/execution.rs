@@ -926,6 +926,7 @@ impl ExecutionTracker {
     pub fn hydrate_persisted_turn_telemetry(&self, snapshots: Vec<PersistedTurnTelemetrySnapshot>) {
         if let Ok(mut state) = self.write_state() {
             for snap in snapshots {
+                let nid = snap.node_id.clone();
                 let tid = snap.turn_id.clone();
                 let entry = state.turns.entry((snap.node_id, snap.turn_id)).or_default();
                 if snap.reported_activity_ts.is_some()
@@ -993,8 +994,44 @@ impl ExecutionTracker {
                     entry.alerted_command_finished_at = snap.alerted_command_finished_at;
                     state.alerted_turns.insert(tid);
                 }
+                if let Some(pts) = snap.last_process_telemetry_ts {
+                    state
+                        .node_process_telemetry_ts
+                        .entry(nid.clone())
+                        .and_modify(|p| *p = (*p).max(pts))
+                        .or_insert(pts);
+                }
+                if let Some(wts) = snap.last_wake_ts {
+                    state
+                        .node_wake_ts
+                        .entry(nid)
+                        .and_modify(|p| *p = (*p).max(wts))
+                        .or_insert(wts);
+                }
             }
         }
+    }
+
+    /// Hydrates durable per-node wake timestamps from SQLite on Hub startup.
+    pub fn hydrate_persisted_node_wakes(&self, wakes: HashMap<String, i64>) {
+        if let Ok(mut state) = self.write_state() {
+            for (nid, wts) in wakes {
+                state
+                    .node_wake_ts
+                    .entry(nid)
+                    .and_modify(|p| *p = (*p).max(wts))
+                    .or_insert(wts);
+            }
+        }
+    }
+
+    /// Exports durable per-node wake timestamps for SQLite persistence.
+    #[must_use]
+    pub fn export_persisted_node_wakes(&self) -> HashMap<String, i64> {
+        self.inner
+            .read()
+            .map(|g| g.node_wake_ts.clone())
+            .unwrap_or_default()
     }
 
     /// Exports durable per-turn telemetry and stall-alert deduplication snapshots for SQLite persistence.
@@ -1130,6 +1167,8 @@ impl ExecutionTracker {
             }
             // Fresh progress invalidates prior stall alert and any unconfirmed recovery request.
             entry.alerted = false;
+            entry.alerted_progress_seq = None;
+            entry.alerted_command_finished_at = None;
             state.alerted_turns.remove(turn_id);
             state
                 .node_heartbeat_ts
@@ -1374,9 +1413,16 @@ impl ExecutionTracker {
                     // A strictly newer command completion timestamp is also genuine forward
                     // progress even when `progress_seq` did not increment (e.g. legacy or
                     // omitted progress_seq), whereas repeating the same completion timestamp
-                    // is NOT new progress.
+                    // is NOT new progress. Also treat a first command completion occurring at/after
+                    // a pending recovery request or after an active alert as genuine new progress.
                     if let Some(cur_fin) = entry.last_command_finished_at
-                        && prev_cmd_fin.is_some_and(|prev| cur_fin > prev)
+                        && (prev_cmd_fin.is_some_and(|prev| cur_fin > prev)
+                            || (prev_cmd_fin.is_none()
+                                && (entry
+                                    .pending_recovery
+                                    .as_ref()
+                                    .is_some_and(|p| cur_fin >= p.requested_at)
+                                    || (entry.alerted && cur_fin > entry.last_progress_ts))))
                     {
                         entry.last_progress_ts = entry.last_progress_ts.max(cur_fin);
                         entry.alerted = false;
@@ -2141,13 +2187,18 @@ impl ExecutionTracker {
         let (should_release, outcome, turn_outcome, escalated) = match conf.result_code {
             RecoveryConfirmationCode::TargetStopped => {
                 if hub_or_node_saw_new_progress {
-                    if let Some(obs) = conf.observed_progress_seq
-                        && let Some(t) = state.turns.get_mut(&key)
-                        && obs > t.progress_seq
-                    {
-                        t.progress_seq = obs;
-                        t.has_telemetry_progress_seq = true;
+                    if let Some(t) = state.turns.get_mut(&key) {
+                        if let Some(obs) = conf.observed_progress_seq
+                            && obs > t.progress_seq
+                        {
+                            t.progress_seq = obs;
+                            t.has_telemetry_progress_seq = true;
+                        }
                         t.last_progress_ts = t.last_progress_ts.max(now_ts);
+                        t.alerted = false;
+                        t.alerted_progress_seq = None;
+                        t.alerted_command_finished_at = None;
+                        state.alerted_turns.remove(&turn.turn_id);
                     }
                     (
                         false,
@@ -2227,6 +2278,8 @@ impl ExecutionTracker {
                     // restart the full post-command silence window and clear prior stall alerts.
                     t.last_progress_ts = t.last_progress_ts.max(now_ts);
                     t.alerted = false;
+                    t.alerted_progress_seq = None;
+                    t.alerted_command_finished_at = None;
                     state.alerted_turns.remove(&turn.turn_id);
                 }
                 (

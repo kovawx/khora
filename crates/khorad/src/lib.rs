@@ -158,6 +158,14 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             get(get_reliability_recovery_audit),
         )
         .route(
+            "/v1/reliability/dispatch-keys",
+            get(list_reliability_dispatch_keys),
+        )
+        .route(
+            "/v1/reliability/dispatch-keys/{idempotency_key}",
+            get(get_reliability_dispatch_key),
+        )
+        .route(
             "/v1/reliability/dispatch-keys/{idempotency_key}/resolve",
             post(post_dispatch_key_resolve),
         )
@@ -4047,6 +4055,76 @@ async fn post_effect_resolve(
         )
         .map_err(|code| DaemonError::new(code, "effect_resolve_exec"))?;
     Ok(Json(json!({ "ok": true, "record": record })))
+}
+
+#[derive(Debug, Deserialize)]
+struct DispatchKeysQuery {
+    #[serde(default)]
+    status: Option<String>,
+}
+
+async fn list_reliability_dispatch_keys(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Query(query): Query<DispatchKeysQuery>,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "dispatch_keys_list_auth"))?;
+    let filter = match query
+        .status
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        None => None,
+        Some("0" | "reserved") => Some(khora_core::DispatchDeliveryStatus::Reserved),
+        Some("1" | "dispatched") => Some(khora_core::DispatchDeliveryStatus::Dispatched),
+        Some("2" | "delivery_failed") => Some(khora_core::DispatchDeliveryStatus::DeliveryFailed),
+        Some("3" | "completed") => Some(khora_core::DispatchDeliveryStatus::Completed),
+        Some("4" | "unknown_frozen") => Some(khora_core::DispatchDeliveryStatus::UnknownFrozen),
+        Some(_) => {
+            return Err(DaemonError::new(
+                ErrCode::InvalidPayload,
+                "dispatch_keys_status_filter",
+            ));
+        }
+    };
+    let items: Vec<Value> = state
+        .engine()
+        .list_dispatch_records(filter)
+        .into_iter()
+        .map(|(idempotency_key, record)| {
+            json!({
+                "idempotency_key": idempotency_key,
+                "record": record,
+            })
+        })
+        .collect();
+    Ok(Json(json!({ "items": items, "count": items.len() })))
+}
+
+async fn get_reliability_dispatch_key(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(idempotency_key): Path<String>,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(
+            &headers,
+            &[TokenRole::Admin, TokenRole::Client, TokenRole::Node],
+        )
+        .map_err(|code| DaemonError::new(code, "dispatch_key_get_auth"))?;
+    let record = state
+        .engine()
+        .get_dispatch_record(&idempotency_key)
+        .ok_or_else(|| DaemonError::new(ErrCode::ExtDocNotFound, "dispatch_key_not_found"))?;
+    Ok(Json(json!({
+        "idempotency_key": idempotency_key,
+        "record": record,
+    })))
 }
 
 #[derive(Debug, Deserialize)]

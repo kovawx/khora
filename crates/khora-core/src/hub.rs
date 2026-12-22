@@ -1223,6 +1223,12 @@ impl HubEngine {
         }
         let (woken_meta, wake_change) = self.nodes.wake_node(node_id, None, now_ts)?;
         self.execution.on_node_wake(node_id, now_ts);
+        let _ = self.put_internal_ext_doc(
+            RELIABILITY_EXT_NS,
+            RECOVERY_AUDIT_EXT_KEY,
+            self.build_recovery_state_ext_doc(now_ts),
+            now_ts,
+        );
         let log_payload = serde_json::to_value(&wake_change).map_err(|_| ErrCode::InternalError)?;
         self.append_event_log(&EventLogRecord {
             event_id: self.next_event_id(),
@@ -7064,6 +7070,14 @@ impl HubEngine {
         let node_id = hb.node_id.clone();
         let outcome = self.nodes.record_heartbeat(hb, now_ts)?;
         self.execution.on_heartbeat(&node_id, telemetry, now_ts);
+        if telemetry.is_some() {
+            let _ = self.put_internal_ext_doc(
+                RELIABILITY_EXT_NS,
+                RECOVERY_AUDIT_EXT_KEY,
+                self.build_recovery_state_ext_doc(now_ts),
+                now_ts,
+            );
+        }
         if let Some(change) = outcome.state_change {
             self.events.publish_node_state(change);
         }
@@ -7862,6 +7876,12 @@ impl HubEngine {
             &chunk.turn_id,
             chunk.phase_code,
             &chunk.delta,
+            now_ts,
+        );
+        let _ = self.put_internal_ext_doc(
+            RELIABILITY_EXT_NS,
+            RECOVERY_AUDIT_EXT_KEY,
+            self.build_recovery_state_ext_doc(now_ts),
             now_ts,
         );
         self.events.publish_turn_stream(TurnStreamPayload {
@@ -13394,6 +13414,12 @@ impl HubEngine {
                     .ok()
                 })
                 .unwrap_or_default();
+            let node_wakes = doc
+                .data
+                .get("node_wake_ts")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<HashMap<String, i64>>(v).ok())
+                .unwrap_or_default();
             for entry in &entries {
                 if let Some(n) = parse_turn_seq_from_id(&entry.turn_id) {
                     max_turn_seq = max_turn_seq.max(n);
@@ -13420,6 +13446,7 @@ impl HubEngine {
                 .hydrate_persisted_recovery_limits(turn_counters, node_attempts);
             self.execution
                 .hydrate_persisted_turn_telemetry(turn_telemetry);
+            self.execution.hydrate_persisted_node_wakes(node_wakes);
         }
 
         let receipts = self
@@ -13583,6 +13610,7 @@ impl HubEngine {
         let (entries, pending_recoveries, outcomes) = self.execution.export_persisted_state();
         let (turn_counters, node_attempts) = self.execution.export_persisted_recovery_limits();
         let turn_telemetry = self.execution.export_persisted_turn_telemetry();
+        let node_wakes = self.execution.export_persisted_node_wakes();
         json!({
             "entries": entries,
             "pending_recoveries": pending_recoveries,
@@ -13590,6 +13618,7 @@ impl HubEngine {
             "turn_recovery_counters": turn_counters,
             "node_recovery_attempts": node_attempts,
             "turn_telemetry": turn_telemetry,
+            "node_wake_ts": node_wakes,
             "updated_at": now_ts,
         })
     }
@@ -13993,15 +14022,26 @@ impl HubEngine {
         if should_release {
             let (prev_receipts, prev_in_flight, prev_keys) =
                 self.reliability.snapshot_turns_and_receipts();
+            let prev_effects = self.reliability.snapshot_side_effects();
             let remaining = self.reliability.remove_in_flight(&conf.target_turn_id)?;
-            let frozen_keys = self
+            let frozen_dispatch = self
                 .reliability
                 .freeze_unconfirmed_dispatch_for_turn(&conf.target_turn_id, now_ts)?;
+            let (frozen_key_names, dispatch_keys_doc) = match frozen_dispatch {
+                Some((names, keys)) => (names, Some(json!({ "keys": keys, "updated_at": now_ts }))),
+                None => (Vec::new(), None),
+            };
+            let (newly_frozen_effects, effects_snapshot) = self
+                .reliability
+                .freeze_orphan_inflight_side_effects_for_turn(
+                    &conf.target_turn_id,
+                    "turn_recovered_targeted_stop_unknown",
+                    now_ts,
+                )?;
+            let effects_doc = (!newly_frozen_effects.is_empty())
+                .then(|| json!({ "records": effects_snapshot, "updated_at": now_ts }));
             let audit_doc = self.build_recovery_state_ext_doc(now_ts);
             let in_flight_doc = json!({ "turns": remaining, "updated_at": now_ts });
-            let dispatch_keys_doc = frozen_keys
-                .as_ref()
-                .map(|keys| json!({ "keys": keys, "updated_at": now_ts }));
             let mut batch: Vec<(&str, &str, &Value)> = vec![
                 (RELIABILITY_EXT_NS, RECOVERY_AUDIT_EXT_KEY, &audit_doc),
                 (RELIABILITY_EXT_NS, IN_FLIGHT_TURNS_EXT_KEY, &in_flight_doc),
@@ -14009,7 +14049,11 @@ impl HubEngine {
             if let Some(ref dk_doc) = dispatch_keys_doc {
                 batch.push((RELIABILITY_EXT_NS, DISPATCH_KEYS_EXT_KEY, dk_doc));
             }
+            if let Some(ref fx_doc) = effects_doc {
+                batch.push((SIDE_EFFECTS_EXT_NS, SIDE_EFFECTS_LEDGER_KEY, fx_doc));
+            }
             if let Err(err) = self.put_internal_ext_docs_batch(&batch, now_ts) {
+                self.reliability.restore_side_effects(prev_effects);
                 self.reliability.restore_turns_and_receipts(
                     prev_receipts,
                     prev_in_flight,
@@ -14025,6 +14069,7 @@ impl HubEngine {
                 {
                     Ok(v) => v,
                     Err(err) => {
+                        self.reliability.restore_side_effects(prev_effects);
                         self.reliability.restore_turns_and_receipts(
                             prev_receipts,
                             prev_in_flight,
@@ -14034,6 +14079,40 @@ impl HubEngine {
                         return Err(err);
                     }
                 };
+            for dkey in &frozen_key_names {
+                let _ = self.append_event_log(&EventLogRecord {
+                    event_id: self.next_event_id(),
+                    space_id: Some(cancelled.space_id.clone()),
+                    actor_id: WORLD_RULE_ACTOR_ID.to_string(),
+                    op: OpCode::WorldStimulus,
+                    payload: json!({
+                        "trajectory_kind": "dispatch_unknown_freeze",
+                        "dispatch_key": dkey,
+                        "node_id": node_id,
+                        "turn_id": conf.target_turn_id,
+                        "reason": "turn_recovered_targeted_stop_unconfirmed_business_outcome",
+                    }),
+                    ts: now_ts,
+                });
+            }
+            for rec in &newly_frozen_effects {
+                let _ = self.append_event_log(&EventLogRecord {
+                    event_id: self.next_event_id(),
+                    space_id: rec.space_id.clone(),
+                    actor_id: WORLD_RULE_ACTOR_ID.to_string(),
+                    op: OpCode::WorldStimulus,
+                    payload: json!({
+                        "trajectory_kind": "side_effect_unknown_freeze",
+                        "idempotency_key": rec.idempotency_key,
+                        "operation": rec.operation,
+                        "first_node_id": rec.first_node_id,
+                        "last_attempt_node_id": rec.last_attempt_node_id,
+                        "turn_id": rec.turn_id,
+                        "reason": rec.freeze_reason,
+                    }),
+                    ts: now_ts,
+                });
+            }
             if let Ok(mut alerted) = self.alerted_stalled_turns.lock() {
                 alerted.remove(&conf.target_turn_id);
             }
@@ -14502,6 +14581,21 @@ impl HubEngine {
         Ok(updated)
     }
 
+    /// Looks up a persisted dispatch key record by `dispatch_key`.
+    #[must_use]
+    pub fn get_dispatch_record(&self, dispatch_key: &str) -> Option<DispatchKeyRecord> {
+        self.reliability.lookup_dispatch_record(dispatch_key.trim())
+    }
+
+    /// Lists persisted dispatch key records, optionally filtered by `delivery_status`.
+    #[must_use]
+    pub fn list_dispatch_records(
+        &self,
+        status_filter: Option<DispatchDeliveryStatus>,
+    ) -> Vec<(String, DispatchKeyRecord)> {
+        self.reliability.list_dispatch_records(status_filter)
+    }
+
     /// Idempotent client-input dispatch: if `dispatch_key` already maps to an active or completed
     /// turn, returns `(None, existing_turn_id, true)` without creating duplicate turns.
     pub fn submit_client_input_idempotent(
@@ -14517,11 +14611,32 @@ impl HubEngine {
     }
 
     /// P0-2 Node-Hub state reconciliation after network disconnect, late-starting proxy,
-    /// Hub restart, or node restart.
+    /// Hub restart, or node restart (defaults to authoritative in-flight snapshot).
     pub fn reconcile_node_state(
         &self,
         node_id: &str,
         req: NodeReconcileRequest,
+        now_ts: i64,
+    ) -> Result<(NodeReconcileReport, Vec<DispatchInstruction>), ErrCode> {
+        self.reconcile_node_state_with_mode(node_id, req, true, now_ts)
+    }
+
+    /// P0-2 Node-Hub state reconciliation distinguishing authoritative in-flight snapshots
+    /// (`authoritative_in_flight_snapshot = true`, e.g. HTTP `/reconcile` or explicit
+    /// `in_flight_turn_ids: [...]` / `[]`) from omitted `in_flight_turn_ids` on WS `op=101`
+    /// (which may come either from a B-style node with 0 running turns or a legacy node).
+    ///
+    /// In BOTH modes, missing keyed (`Reserved`/`Dispatched`/`UnknownFrozen`) or side-effect
+    /// turns are conservatively frozen into `UnknownFrozen` (never falsely marked completed,
+    /// never blindly replayed, while still accepting late `TurnDone` if a legacy node finishes).
+    /// When `authoritative_in_flight_snapshot = false`, an unkeyed turn that is STILL live in
+    /// `NodeRegistry` on a running Hub is preserved instead of force-cancelling a legacy node's
+    /// active turn across a transient WS blip.
+    pub fn reconcile_node_state_with_mode(
+        &self,
+        node_id: &str,
+        req: NodeReconcileRequest,
+        authoritative_in_flight_snapshot: bool,
         now_ts: i64,
     ) -> Result<(NodeReconcileReport, Vec<DispatchInstruction>), ErrCode> {
         let rec = self.nodes.get_node(node_id)?.ok_or(ErrCode::NodeNotFound)?;
@@ -14705,6 +14820,16 @@ impl HubEngine {
                         });
                     }
                     report.reconciled_frozen_unknown.push(persisted.turn_id);
+                } else if !authoritative_in_flight_snapshot
+                    && self
+                        .nodes
+                        .get_active_turn(node_id, &persisted.turn_id)
+                        .is_ok()
+                {
+                    // Legacy node omitted `in_flight_turn_ids` on a transient WS reconnect while
+                    // this unkeyed turn is still live in Hub memory: preserve occupancy rather
+                    // than force-cancelling an in-progress legacy turn.
+                    report.reconciled_running.push(persisted.turn_id);
                 } else {
                     let _ =
                         self.nodes

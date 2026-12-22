@@ -408,6 +408,9 @@ pub type ResolvedDispatchSnapshot = (
     HashMap<String, DispatchKeyRecord>,
 );
 
+/// Snapshot of dispatch keys frozen by targeted recovery plus the updated key map.
+pub type FrozenDispatchBatch = (Vec<String>, HashMap<String, DispatchKeyRecord>);
+
 /// Summary returned by [`ReliabilityLedger::hydrate`] when orphaned in-flight side effects are
 /// frozen or cleaned up during Hub restart hydration.
 #[derive(Debug, Clone, Default)]
@@ -596,6 +599,37 @@ impl ReliabilityLedger {
             }
         }
         Some(rec)
+    }
+
+    /// Lists persisted dispatch key records, optionally filtered by `delivery_status`.
+    #[must_use]
+    pub fn list_dispatch_records(
+        &self,
+        status_filter: Option<DispatchDeliveryStatus>,
+    ) -> Vec<(String, DispatchKeyRecord)> {
+        let Ok(state) = self.read_state() else {
+            return Vec::new();
+        };
+        let mut out: Vec<(String, DispatchKeyRecord)> = state
+            .dispatch_keys
+            .iter()
+            .filter(|(_, rec)| status_filter.is_none_or(|st| rec.delivery_status == st))
+            .map(|(k, rec)| {
+                let mut cloned = rec.clone();
+                if cloned.node_id.is_none() || cloned.space_id.is_none() {
+                    if let Some(inf) = state.in_flight_turns.get(&cloned.turn_id) {
+                        cloned.node_id.get_or_insert_with(|| inf.node_id.clone());
+                        cloned.space_id.get_or_insert_with(|| inf.space_id.clone());
+                    } else if let Some(tr) = state.turn_receipts.get(&cloned.turn_id) {
+                        cloned.node_id.get_or_insert_with(|| tr.node_id.clone());
+                        cloned.space_id.get_or_insert_with(|| tr.space_id.clone());
+                    }
+                }
+                (k.clone(), cloned)
+            })
+            .collect();
+        out.sort_by(|a, b| a.0.cmp(&b.0));
+        out
     }
 
     /// Looks up whether `dispatch_key` already mapped to an existing `turn_id`.
@@ -864,14 +898,15 @@ impl ReliabilityLedger {
     /// `UnknownFrozen` when the turn is stopped/recovered without a business completion receipt.
     /// Stopping a process does not prove whether external business effects were committed, so
     /// the key stays blocked until explicit human verification (`resolve_frozen_dispatch`).
+    /// Returns `(frozen_key_names, updated_dispatch_keys_map)` when at least one key was frozen.
     pub fn freeze_unconfirmed_dispatch_for_turn(
         &self,
         turn_id: &str,
         now_ts: i64,
-    ) -> Result<Option<HashMap<String, DispatchKeyRecord>>, ErrCode> {
+    ) -> Result<Option<FrozenDispatchBatch>, ErrCode> {
         let mut state = self.write_state()?;
-        let mut changed = false;
-        for rec in state.dispatch_keys.values_mut() {
+        let mut frozen_keys = Vec::new();
+        for (key, rec) in &mut state.dispatch_keys {
             if rec.turn_id == turn_id
                 && matches!(
                     rec.delivery_status,
@@ -880,10 +915,11 @@ impl ReliabilityLedger {
             {
                 rec.delivery_status = DispatchDeliveryStatus::UnknownFrozen;
                 rec.updated_at = now_ts;
-                changed = true;
+                frozen_keys.push(key.clone());
             }
         }
-        Ok(changed.then(|| state.dispatch_keys.clone()))
+        frozen_keys.sort();
+        Ok((!frozen_keys.is_empty()).then(|| (frozen_keys, state.dispatch_keys.clone())))
     }
 
     /// Removes a turn from the in-flight table (on cancel/recovery/completion).

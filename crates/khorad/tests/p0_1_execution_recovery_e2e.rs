@@ -2786,3 +2786,313 @@ async fn p0_1_r6_regression_build_late_ack_aborted_cooldown_and_audit_rotation_l
     );
     assert!(rx2.try_recv().is_err());
 }
+
+#[tokio::test]
+async fn p0_1_r7_regression_restart_telemetry_heartbeat_chunk_newcommand_ahead_seq_and_alert_dedup()
+{
+    let tmp = TempDirGuard::new("khora_p01_r7");
+    let db = tmp.path().join("r7_p01.db");
+    let base_ts = 1_797_970_000_i64;
+    let policy = StallPolicyConfig {
+        post_command_stall_sec: 120,
+        telemetry_stale_sec: 90,
+        wake_grace_sec: 60,
+        generic_stall_alert_sec: 600,
+        recovery_confirm_timeout_sec: 60,
+        max_recovery_attempts_per_turn: 3,
+        max_recovery_attempts_per_node: 10,
+        node_recovery_window_sec: 3_600,
+    };
+    let make_meta = |id: &str| NodeMeta {
+        node_id: id.to_string(),
+        meta_version: 1,
+        lifecycle_state: LifecycleState::Offline,
+        reason_code: ReasonCode::Normal,
+        feature_flags: FeatureFlags::empty(),
+        contract: NodeContract {
+            cap_codes: vec![1],
+            effective_ctx_tokens: 32_000,
+            protocol_caps: PROTOCOL_CAP_TARGETED_TURN_RECOVERY,
+            allowed_tools: vec!["fs.read".to_string()],
+            approval_required_tools: Vec::new(),
+            idle_sleep_sec: 300,
+            token_budget_daily: 500_000,
+        },
+        empirical: EmpiricalStats::default(),
+        core_payload: CorePayload::default(),
+        metrics: BTreeMap::new(),
+        metric_rules: Vec::new(),
+        runtime_control: None,
+        capability_note: None,
+    };
+    let make_reg = |id: &str| RegisterPayload {
+        node_id: id.to_string(),
+        node_kind: NodeKind::ExternalAdapter,
+        cached_meta_version: 0,
+        local_tools: vec!["fs.read".to_string()],
+        quota_ratio: 1.0,
+        load_ratio: 0.1,
+        security_policy: None,
+    };
+
+    // 1. Stall alert dedup across restart (1 -> 0 -> restart 0) + new alert after genuine progress
+    let engine = Arc::new(HubEngine::with_db_path(&db).expect("engine"));
+    engine.set_stall_policy(policy).expect("policy");
+    engine
+        .spaces()
+        .create_space(Space {
+            space_id: "sp_r7".to_string(),
+            space_type: SpaceType::DynamicGroup,
+            gov_policy: GovPolicy::Autonomous,
+            member_ids: vec!["n_r7".to_string()],
+            shared_mem_scope_id: "mem_r7".to_string(),
+            stage_hint: None,
+            max_turns: 50,
+            token_budget_cap: 100_000,
+            on_close_archive_mode: 0,
+        })
+        .expect("space");
+    engine
+        .nodes()
+        .upsert_profile(make_meta("n_r7"))
+        .expect("meta");
+    engine
+        .handle_node_register(make_reg("n_r7"), base_ts)
+        .expect("reg");
+    let state = Arc::new(HubState::new(
+        Arc::clone(&engine),
+        Arc::new(TokenStore::new()),
+    ));
+    let (tx1, mut rx1) = tokio::sync::mpsc::channel(16);
+    state.bind_node_conn("n_r7", 1, tx1).expect("bind");
+
+    let disp = engine
+        .submit_client_input(
+            "admin_0",
+            ClientInputPayload {
+                space_id: "sp_r7".to_string(),
+                target_node_id: Some("n_r7".to_string()),
+                input_type: 0,
+                content: "r7 regression task".to_string(),
+            },
+            base_ts + 1,
+        )
+        .expect("disp");
+    let t1 = disp.payload.turn_id;
+    let t_cmd1 = base_ts + 10;
+    let t_stall = base_ts + 300;
+    engine
+        .ingest_execution_telemetry(
+            "n_r7",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(t_cmd1),
+                progress_seq: Some(4),
+                reported_at: Some(t_stall),
+                ..Default::default()
+            },
+            t_stall,
+        )
+        .expect("stall tel");
+    assert_eq!(
+        engine
+            .sweep_execution_stalls(t_stall + 1)
+            .expect("s1")
+            .len(),
+        1
+    );
+    assert_eq!(
+        engine
+            .sweep_execution_stalls(t_stall + 2)
+            .expect("s2")
+            .len(),
+        0
+    );
+
+    // 2. Ahead expected_progress_seq=6 capped to Hub real snapshot 4 + post-request WS heartbeat
+    //    telemetry (BuildTesting + 2 children) surviving Hub restart
+    let (r_req, _) = state
+        .recover_stalled_turn("admin_0", "n_r7", &t1, Some(6), None, true, t_stall + 3)
+        .expect("req");
+    assert!(r_req.pending_confirmation);
+    let req_id = r_req.recovery_request_id.clone().expect("req id");
+    let frame = rx1.try_recv().expect("control frame");
+    assert_eq!(frame.p["expected_progress_seq"], json!(4));
+
+    // Deliver BuildTesting(2) via real heartbeat telemetry path (op=103)
+    engine
+        .handle_node_heartbeat_with_telemetry(
+            khora_proto::HeartbeatPayload {
+                node_id: "n_r7".to_string(),
+                lifecycle_state: LifecycleState::Busy,
+                quota_ratio: 1.0,
+                load_ratio: 0.4,
+            },
+            Some(&ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::BuildTesting),
+                active_child_processes: Some(2),
+                reported_at: Some(t_stall + 4),
+                ..Default::default()
+            }),
+            t_stall + 4,
+        )
+        .expect("hb tel");
+
+    drop(state);
+    drop(engine);
+
+    // Restart Hub, hydrate, re-register, reconcile same turn -> alert still deduped (0) AND
+    // stale TargetStopped(seq=4, children=0) MUST NOT release turn!
+    let engine2 = Arc::new(HubEngine::with_db_path(&db).expect("engine2"));
+    engine2.hydrate_from_store().expect("hydrate2");
+    engine2.set_stall_policy(policy).expect("policy2");
+    engine2
+        .nodes()
+        .upsert_profile(make_meta("n_r7"))
+        .expect("meta2");
+    engine2
+        .handle_node_register(make_reg("n_r7"), t_stall + 5)
+        .expect("reg2");
+    let _ = engine2
+        .reconcile_node_state(
+            "n_r7",
+            khora_core::NodeReconcileRequest {
+                in_flight_turn_ids: vec![t1.clone()],
+                completed_turns: vec![],
+            },
+            t_stall + 5,
+        )
+        .expect("rec2");
+    let state2 = Arc::new(HubState::new(
+        Arc::clone(&engine2),
+        Arc::new(TokenStore::new()),
+    ));
+    let (tx2, mut rx2) = tokio::sync::mpsc::channel(16);
+    state2.bind_node_conn("n_r7", 2, tx2).expect("bind2");
+
+    let (r_stale, _) = state2
+        .confirm_stalled_turn_recovery(
+            "n_r7",
+            "n_r7",
+            &khora_core::TurnRecoveryConfirmation {
+                target_turn_id: t1.clone(),
+                recovery_request_id: req_id,
+                observed_progress_seq: Some(4),
+                command_exit_code: Some(0),
+                active_child_processes: Some(0),
+                result_code: RecoveryConfirmationCode::TargetStopped,
+            },
+            t_stall + 6,
+        )
+        .expect("stale confirm");
+    assert!(!r_stale.recovered);
+    assert_eq!(
+        r_stale.outcome,
+        RecoveryActionOutcome::EscalatedInsufficientEvidence
+    );
+    assert!(engine2.nodes().get_active_turn("n_r7", &t1).is_ok());
+
+    // Re-report same stalled telemetry (same seq=4, same cmd_fin=t_cmd1) -> still 0 alert!
+    let t_same = t_stall + 100;
+    engine2
+        .ingest_execution_telemetry(
+            "n_r7",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(t_cmd1),
+                progress_seq: Some(4),
+                reported_at: Some(t_same),
+                ..Default::default()
+            },
+            t_same,
+        )
+        .expect("same stall tel");
+    assert_eq!(
+        engine2
+            .sweep_execution_stalls(t_same + 1)
+            .expect("s3")
+            .len(),
+        0
+    );
+
+    // 3. New command completion without progress_seq increment resets alert & aborts recovery
+    let (r_req2, _) = state2
+        .recover_stalled_turn("admin_0", "n_r7", &t1, None, None, true, t_same + 2)
+        .expect("req2");
+    assert!(r_req2.pending_confirmation);
+    let req_id2 = r_req2.recovery_request_id.expect("req2 id");
+    let _ = rx2.try_recv().expect("frame2");
+    let t_cmd2 = t_same + 3;
+    engine2
+        .ingest_execution_telemetry(
+            "n_r7",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(t_cmd2),
+                reported_at: Some(t_cmd2),
+                ..Default::default()
+            },
+            t_cmd2,
+        )
+        .expect("new cmd tel");
+    let (r_newcmd, _) = state2
+        .confirm_stalled_turn_recovery(
+            "n_r7",
+            "n_r7",
+            &khora_core::TurnRecoveryConfirmation {
+                target_turn_id: t1.clone(),
+                recovery_request_id: req_id2,
+                observed_progress_seq: Some(4),
+                command_exit_code: Some(0),
+                active_child_processes: Some(0),
+                result_code: RecoveryConfirmationCode::TargetStopped,
+            },
+            t_cmd2 + 1,
+        )
+        .expect("newcmd confirm");
+    assert!(!r_newcmd.recovered);
+    assert_eq!(r_newcmd.outcome, RecoveryActionOutcome::AbortedNewProgress);
+    assert!(engine2.nodes().get_active_turn("n_r7", &t1).is_ok());
+    // After new command completion + full new silence window, a NEW stall cycle alerts once!
+    let t_stall2 = t_cmd2 + 200;
+    engine2
+        .ingest_execution_telemetry(
+            "n_r7",
+            &ExecutionTelemetry {
+                turn_id: Some(t1.clone()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                active_child_processes: Some(0),
+                last_command_exit_code: Some(0),
+                last_command_finished_at: Some(t_cmd2),
+                progress_seq: Some(4),
+                reported_at: Some(t_stall2),
+                ..Default::default()
+            },
+            t_stall2,
+        )
+        .expect("new stall tel");
+    assert_eq!(
+        engine2
+            .sweep_execution_stalls(t_stall2 + 1)
+            .expect("s4")
+            .len(),
+        1
+    );
+    assert_eq!(
+        engine2
+            .sweep_execution_stalls(t_stall2 + 2)
+            .expect("s5")
+            .len(),
+        0
+    );
+}

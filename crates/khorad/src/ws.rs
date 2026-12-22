@@ -190,6 +190,7 @@ fn process_node_frame(
     let now_ts = state.now_ts();
     let result = match env.op {
         OpCode::NodeRegister => {
+            let in_flight_field_present = env.p.get("in_flight_turn_ids").is_some();
             let in_flight_turn_ids: Vec<String> = env
                 .p
                 .get("in_flight_turn_ids")
@@ -239,15 +240,28 @@ fn process_node_frame(
                     } else {
                         *bound_node_id = Some(node_id.clone());
                         let mut stale_turn_ids = Vec::new();
-                        if let Ok((report, dispatches)) = state.engine().reconcile_node_state(
-                            &node_id,
-                            NodeReconcileRequest {
-                                in_flight_turn_ids,
-                                completed_turns: Vec::new(),
-                            },
-                            now_ts,
-                        ) {
+                        let mut reconciled_frozen_unknown = Vec::new();
+                        if let Ok((report, dispatches)) =
+                            state.engine().reconcile_node_state_with_mode(
+                                &node_id,
+                                NodeReconcileRequest {
+                                    in_flight_turn_ids,
+                                    completed_turns: Vec::new(),
+                                },
+                                in_flight_field_present,
+                                now_ts,
+                            )
+                        {
                             stale_turn_ids = report.stale_turn_ids;
+                            reconciled_frozen_unknown = report.reconciled_frozen_unknown;
+                            if !reconciled_frozen_unknown.is_empty() {
+                                tracing::warn!(
+                                    node_id = %node_id,
+                                    authoritative_in_flight_snapshot = in_flight_field_present,
+                                    frozen_turns = ?reconciled_frozen_unknown,
+                                    "ws_node_reconcile_frozen_unknown_pending_human_verification"
+                                );
+                            }
                             state.forward_handoffs(&dispatches);
                         }
                         state.notify_peers_of_world_event(
@@ -268,6 +282,12 @@ fn process_node_frame(
                                 obj.insert(
                                     "stale_turn_ids".to_string(),
                                     serde_json::json!(stale_turn_ids),
+                                );
+                            }
+                            if !reconciled_frozen_unknown.is_empty() {
+                                obj.insert(
+                                    "reconciled_frozen_unknown".to_string(),
+                                    serde_json::json!(reconciled_frozen_unknown),
                                 );
                             }
                         }
