@@ -11,7 +11,7 @@
 //! - Runs `<candidate> --self-check` before touching the live binary.
 //! - Swaps atomically on Unix (`rename`) and safely renames the running `.exe` on Windows.
 //! - Spawns the upgraded process with a health-marker handshake probe (25s timeout); if the
-//!   upgraded process crashes or fails to complete `NodeWelcome`, rolls back to `.prev`
+//!   upgraded process crashes or fails to complete runtime, heartbeat and MCP checks, rolls back to `.prev`
 //!   automatically and reports `rolled_back` to Hub.
 
 use std::env;
@@ -54,7 +54,7 @@ pub fn git_commit() -> &'static str {
 #[must_use]
 pub fn self_check_json() -> String {
     json!({
-        "ok": true,
+        "ok": true, "health_protocol": 2,
         "version": adapter_version(),
         "target": target_triple(),
         "commit": git_commit(),
@@ -109,32 +109,56 @@ pub fn detect_source_repo_dir() -> Option<PathBuf> {
 fn is_khora_source_repo(dir: &Path) -> bool {
     dir.join(".git").exists()
         && dir.join("Cargo.toml").is_file()
-        && dir.join("crates").join("khora-adapter").join("Cargo.toml").is_file()
+        && dir
+            .join("crates")
+            .join("khora-adapter")
+            .join("Cargo.toml")
+            .is_file()
 }
 
-/// Writes the upgrade health marker file right after `NodeRegister -> NodeWelcome` succeeds,
-/// signaling the parent old process to exit cleanly, and cleans up any stale `.prev` backup.
-pub fn confirm_post_upgrade_health() {
-    if let Ok(marker) = env::var(HEALTH_MARKER_ENV) {
-        let trimmed = marker.trim();
-        if !trimmed.is_empty() {
-            let _ = fs::write(
-                trimmed,
-                json!({
-                    "ok": true,
-                    "pid": std::process::id(),
-                    "version": adapter_version(),
-                })
-                .to_string(),
-            );
-        }
+/// Protocol 2 requires the parent to accept the child before any dispatch can execute.
+/// A legacy parent only removes the ready file, so require acceptance only when negotiated.
+pub(crate) async fn confirm_post_upgrade_health(marker: &Path) -> std::io::Result<()> {
+    let tmp = marker.with_extension("tmp");
+    fs::write(
+        &tmp,
+        json!({"ok":true,"pid":std::process::id(),"version":adapter_version(),"health_protocol":2})
+            .to_string(),
+    )?;
+    fs::rename(tmp, marker)?;
+    if env::var_os("KHORA_ACCEPT_REQUIRED").is_some() {
+        let go = marker.with_extension("go");
+        timeout(HANDOVER_HEALTH_TIMEOUT, async {
+            while !go.is_file() {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        })
+        .await
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::TimedOut))?;
+        fs::remove_file(go)?;
     }
-    if let Ok(exe) = env::current_exe() {
-        let backup = backup_path_for(&exe);
-        if backup.is_file() {
-            let _ = fs::remove_file(&backup);
-        }
+    Ok(())
+}
+
+pub(crate) async fn mcp_probe(client: &reqwest::Client, base: &str, token: &str) -> bool {
+    let url = format!("{}/v1/mcp", base.trim_end_matches('/'));
+    let body = json!({"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"khora_world_observe","arguments":{}}});
+    let Ok(resp) = client.post(url).bearer_auth(token).json(&body).send().await else {
+        return false;
+    };
+    if !resp.status().is_success() {
+        return false;
     }
+    let Ok(v) = resp.json::<Value>().await else {
+        return false;
+    };
+    v["id"] == 1
+        && v["jsonrpc"] == "2.0"
+        && v.get("error").is_none()
+        && v["result"]["isError"] != true
+        && v["result"]["content"]
+            .as_array()
+            .is_some_and(|a| !a.is_empty())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -178,6 +202,8 @@ impl UpgradePlan {
 
 #[derive(Debug, Clone)]
 pub struct PreparedHandover {
+    staging: PathBuf,
+    quarantine: PathBuf,
     pub current_exe: PathBuf,
     pub backup_exe: PathBuf,
     pub from_version: String,
@@ -190,10 +216,13 @@ pub struct PreparedHandover {
 pub enum HandoverOutcome {
     SucceededExitNow,
     RolledBackContinue,
+    RecoveryRequired,
 }
 
 #[derive(Debug, Deserialize)]
 struct SelfCheckOutput {
+    target: String,
+    health_protocol: u16,
     ok: bool,
     #[serde(default)]
     version: String,
@@ -255,9 +284,7 @@ fn staging_path_for(exe: &Path) -> PathBuf {
 }
 
 async fn report_upgrade_status(
-    hub_http: &str,
-    node_id: &str,
-    token: &str,
+    (hub_http, node_id, token, client): (&str, &str, &str, &reqwest::Client),
     state: &str,
     to_version: Option<&str>,
     method: Option<&str>,
@@ -277,38 +304,46 @@ async fn report_upgrade_status(
         command_id,
         detail,
     };
-    let Ok(client) = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-    else {
-        return;
-    };
-    let _ = client
-        .post(url)
-        .bearer_auth(token)
-        .json(&body)
-        .send()
-        .await;
+
+    let _ = client.post(url).bearer_auth(token).json(&body).send().await;
 }
 
-/// Downloads (or source-builds), verifies (`--self-check`), and atomically swaps the
-/// live `khora-adapter` binary, returning a [`PreparedHandover`] for restart supervision.
+/// Stage and validate only. Installation requires a separate idle and Offline-ACK barrier.
 pub async fn prepare_upgrade(
     hub_http: &str,
     node_id: &str,
     token: &str,
     plan: &UpgradePlan,
+    relay: Option<&str>,
+    report_client: &reqwest::Client,
 ) -> Result<PreparedHandover, String> {
     let current_exe = env::current_exe().map_err(|e| format!("current_exe_error: {e}"))?;
+    if let Some(sha) = plan.sha256.as_deref().map(str::trim)
+        && sha.len() == 64
+        && sha.bytes().all(|b| b.is_ascii_hexdigit())
+        && current_exe
+            .with_extension(format!("rejected-{}", sha.to_ascii_lowercase()))
+            .try_exists()
+            .map_err(|_| "quarantine_read")?
+    {
+        report_upgrade_status(
+            (hub_http, node_id, token, report_client),
+            "failed",
+            plan.target_version.as_deref(),
+            Some("binary"),
+            plan.command_id.as_deref(),
+            Some("candidate_quarantined"),
+        )
+        .await;
+        return Err("candidate_quarantined".into());
+    }
     let staging = staging_path_for(&current_exe);
     let method: String;
 
     if let Some(ref download_path) = plan.download_path {
         method = "binary".to_string();
         report_upgrade_status(
-            hub_http,
-            node_id,
-            token,
+            (hub_http, node_id, token, report_client),
             "downloading",
             plan.target_version.as_deref(),
             Some(&method),
@@ -321,7 +356,8 @@ pub async fn prepare_upgrade(
             hub_http.trim_end_matches('/'),
             download_path.trim_start_matches('/')
         );
-        let client = reqwest::Client::builder()
+        let client = khora_client::recovery::http_builder(relay)
+            .map_err(|_| "invalid_proxy")?
             .timeout(DOWNLOAD_TIMEOUT)
             .build()
             .map_err(|e| format!("http_client_error: {e}"))?;
@@ -334,9 +370,7 @@ pub async fn prepare_upgrade(
         if !resp.status().is_success() {
             let err = format!("download_http_status_{}", resp.status().as_u16());
             report_upgrade_status(
-                hub_http,
-                node_id,
-                token,
+                (hub_http, node_id, token, report_client),
                 "failed",
                 plan.target_version.as_deref(),
                 Some(&method),
@@ -358,9 +392,7 @@ pub async fn prepare_upgrade(
         if bytes.is_empty() {
             let err = "downloaded_binary_empty".to_string();
             report_upgrade_status(
-                hub_http,
-                node_id,
-                token,
+                (hub_http, node_id, token, report_client),
                 "failed",
                 plan.target_version.as_deref(),
                 Some(&method),
@@ -371,14 +403,10 @@ pub async fn prepare_upgrade(
             return Err(err);
         }
         let expected_sha = plan.sha256.as_deref().or(header_sha.as_deref());
-        if let Some(expected) = expected_sha
-            && !verify_sha256(&bytes, expected)
-        {
+        if !expected_sha.is_some_and(|expected| verify_sha256(&bytes, expected)) {
             let err = "sha256_mismatch".to_string();
             report_upgrade_status(
-                hub_http,
-                node_id,
-                token,
+                (hub_http, node_id, token, report_client),
                 "failed",
                 plan.target_version.as_deref(),
                 Some(&method),
@@ -388,15 +416,17 @@ pub async fn prepare_upgrade(
             .await;
             return Err(err);
         }
-        fs::write(&staging, &bytes).map_err(|e| format!("write_staging_error: {e}"))?;
+        // Never overwrite a pre-existing entry. Stage next to the executable.
+        let mut file = fs::File::create_new(&staging).map_err(|_| "stage_create")?;
+        std::io::Write::write_all(&mut file, &bytes)
+            .and_then(|_| file.sync_all())
+            .map_err(|_| "stage_write")?;
     } else if plan.allow_source_build
         && let Some(repo_dir) = detect_source_repo_dir()
     {
         method = "source_build".to_string();
         report_upgrade_status(
-            hub_http,
-            node_id,
-            token,
+            (hub_http, node_id, token, report_client),
             "building",
             plan.target_version.as_deref(),
             Some(&method),
@@ -407,9 +437,7 @@ pub async fn prepare_upgrade(
         if let Err(err) = run_source_build(&repo_dir, &staging).await {
             let _ = fs::remove_file(&staging);
             report_upgrade_status(
-                hub_http,
-                node_id,
-                token,
+                (hub_http, node_id, token, report_client),
                 "failed",
                 plan.target_version.as_deref(),
                 Some(&method),
@@ -422,9 +450,7 @@ pub async fn prepare_upgrade(
     } else {
         let err = "no_binary_artifact_or_source_repo".to_string();
         report_upgrade_status(
-            hub_http,
-            node_id,
-            token,
+            (hub_http, node_id, token, report_client),
             "failed",
             plan.target_version.as_deref(),
             Some("none"),
@@ -435,12 +461,16 @@ pub async fn prepare_upgrade(
         return Err(err);
     }
 
+    let digest = sha256_hex(&fs::read(&staging).map_err(|_| "stage_read")?);
+    let quarantine = current_exe.with_extension(format!("rejected-{digest}"));
+    if quarantine.try_exists().map_err(|_| "quarantine_read")? {
+        let _ = fs::remove_file(&staging);
+        return Err("candidate_quarantined".into());
+    }
     set_executable_permissions(&staging)?;
 
     report_upgrade_status(
-        hub_http,
-        node_id,
-        token,
+        (hub_http, node_id, token, report_client),
         "verifying",
         plan.target_version.as_deref(),
         Some(&method),
@@ -449,14 +479,16 @@ pub async fn prepare_upgrade(
     )
     .await;
 
-    let verified = match run_self_check(&staging).await {
+    let verified = match run_self_check(&staging)
+        .await
+        .and_then(|v| validate_candidate(v, plan.target_version.as_deref()))
+    {
         Ok(v) => v,
         Err(err) => {
+            let _ = fs::write(&quarantine, b"1");
             let _ = fs::remove_file(&staging);
             report_upgrade_status(
-                hub_http,
-                node_id,
-                token,
+                (hub_http, node_id, token, report_client),
                 "failed",
                 plan.target_version.as_deref(),
                 Some(&method),
@@ -468,44 +500,11 @@ pub async fn prepare_upgrade(
         }
     };
 
-    let resolved_to = if !verified.version.is_empty() {
-        verified.version
-    } else {
-        plan.target_version
-            .clone()
-            .unwrap_or_else(|| "latest".to_string())
-    };
-
+    let resolved_to = verified.version;
     let backup_exe = backup_path_for(&current_exe);
-    if let Err(err) = atomic_swap_binary(&current_exe, &staging, &backup_exe) {
-        let _ = fs::remove_file(&staging);
-        report_upgrade_status(
-            hub_http,
-            node_id,
-            token,
-            "failed",
-            Some(&resolved_to),
-            Some(&method),
-            plan.command_id.as_deref(),
-            Some(&err),
-        )
-        .await;
-        return Err(err);
-    }
-
-    report_upgrade_status(
-        hub_http,
-        node_id,
-        token,
-        "restarting",
-        Some(&resolved_to),
-        Some(&method),
-        plan.command_id.as_deref(),
-        Some("Binary swapped atomically; launching new process with rollback supervision."),
-    )
-    .await;
-
     Ok(PreparedHandover {
+        staging,
+        quarantine,
         current_exe,
         backup_exe,
         from_version: adapter_version().to_string(),
@@ -515,112 +514,121 @@ pub async fn prepare_upgrade(
     })
 }
 
-/// Spawns the newly swapped binary and waits up to 25 seconds for its `NodeWelcome` health
-/// marker. Automatically rolls back to `.prev` if the new process exits early or times out.
+impl Drop for PreparedHandover {
+    fn drop(&mut self) {
+        let _ = fs::remove_file(&self.staging);
+    }
+}
+
+impl PreparedHandover {
+    pub(crate) fn install(&self) -> Result<(), String> {
+        let digest = sha256_hex(&fs::read(&self.staging).map_err(|_| "stage_read")?);
+        if self
+            .current_exe
+            .with_extension(format!("rejected-{digest}"))
+            != self.quarantine
+            || self.backup_exe.exists()
+        {
+            return Err("handover_conflict".into());
+        }
+        atomic_swap_binary(&self.current_exe, &self.staging, &self.backup_exe)
+    }
+}
+
+fn validate_candidate(v: SelfCheckOutput, target: Option<&str>) -> Result<SelfCheckOutput, String> {
+    if !v.ok
+        || v.protocol != PROTOCOL_VERSION
+        || v.health_protocol != 2
+        || v.target != target_triple()
+        || v.version.trim().is_empty()
+        || target.is_some_and(|t| t != v.version)
+    {
+        return Err("incompatible_candidate".into());
+    }
+    Ok(v)
+}
+
+fn ready(marker: &Path, pid: u32, version: &str) -> bool {
+    fs::read(marker)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+        .is_some_and(|v| {
+            v["pid"] == pid
+                && v["version"] == version
+                && v["ok"] == true
+                && v["health_protocol"] == 2
+        })
+}
+
+/// A failed digest is suppressed across restarts, including ambiguous network outages.
 pub async fn supervise_handover_with_rollback(
-    handover: &PreparedHandover,
+    h: &PreparedHandover,
     hub_http: &str,
     node_id: &str,
     token: &str,
+    report_client: &reqwest::Client,
 ) -> HandoverOutcome {
-    let ts = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis();
-    let marker = env::temp_dir().join(format!(
-        "khora_upg_ok_{}_{ts}.marker",
-        std::process::id()
-    ));
-    let _ = fs::remove_file(&marker);
+    let outcome = supervise(h, HANDOVER_HEALTH_TIMEOUT).await;
+    if outcome != HandoverOutcome::SucceededExitNow {
+        let state = if outcome == HandoverOutcome::RolledBackContinue {
+            "rolled_back"
+        } else {
+            "failed"
+        };
+        report_upgrade_status(
+            (hub_http, node_id, token, report_client),
+            state,
+            Some(&h.to_version),
+            Some(&h.method),
+            h.command_id.as_deref(),
+            Some("handover_health_failed"),
+        )
+        .await;
+    }
+    outcome
+}
 
-    let orig_args: Vec<String> = env::args().skip(1).collect();
-    let mut cmd = StdCommand::new(&handover.current_exe);
-    cmd.args(&orig_args)
+async fn supervise(h: &PreparedHandover, limit: Duration) -> HandoverOutcome {
+    let marker = staging_path_for(&h.current_exe).with_extension("marker");
+    let go = marker.with_extension("go");
+    let mut cmd = StdCommand::new(&h.current_exe);
+    cmd.args(env::args_os().skip(1))
         .env(HEALTH_MARKER_ENV, &marker)
+        .env("KHORA_ACCEPT_REQUIRED", "1")
         .stdin(Stdio::inherit())
         .stdout(Stdio::inherit())
         .stderr(Stdio::inherit());
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(err) => {
-            let _ = rollback_binary(&handover.current_exe, &handover.backup_exe);
-            let detail = format!("spawn_new_binary_failed: {err}; rolled back to {}", handover.from_version);
-            report_upgrade_status(
-                hub_http,
-                node_id,
-                token,
-                "rolled_back",
-                Some(&handover.to_version),
-                Some(&handover.method),
-                handover.command_id.as_deref(),
-                Some(&detail),
-            )
-            .await;
-            return HandoverOutcome::RolledBackContinue;
-        }
-    };
-
-    let deadline = Instant::now() + HANDOVER_HEALTH_TIMEOUT;
-    loop {
-        if marker.is_file() {
-            let _ = fs::remove_file(&marker);
-            return HandoverOutcome::SucceededExitNow;
-        }
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                let _ = fs::remove_file(&marker);
-                let _ = rollback_binary(&handover.current_exe, &handover.backup_exe);
-                let detail = format!(
-                    "new_process_exited_early ({status}); rolled back to {}",
-                    handover.from_version
-                );
-                report_upgrade_status(
-                    hub_http,
-                    node_id,
-                    token,
-                    "rolled_back",
-                    Some(&handover.to_version),
-                    Some(&handover.method),
-                    handover.command_id.as_deref(),
-                    Some(&detail),
-                )
-                .await;
-                return HandoverOutcome::RolledBackContinue;
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    let _ = fs::remove_file(&marker);
-                    let _ = rollback_binary(&handover.current_exe, &handover.backup_exe);
-                    let detail = format!(
-                        "new_process_handshake_timeout_25s; rolled back to {}",
-                        handover.from_version
-                    );
-                    report_upgrade_status(
-                        hub_http,
-                        node_id,
-                        token,
-                        "rolled_back",
-                        Some(&handover.to_version),
-                        Some(&handover.method),
-                        handover.command_id.as_deref(),
-                        Some(&detail),
-                    )
-                    .await;
-                    return HandoverOutcome::RolledBackContinue;
+    if let Ok(mut child) = cmd.spawn() {
+        let deadline = Instant::now() + limit;
+        loop {
+            match child.try_wait() {
+                Ok(Some(_)) => break,
+                Ok(None) if Instant::now() < deadline => {
+                    if ready(&marker, child.id(), &h.to_version) && fs::write(&go, b"1").is_ok() {
+                        let _ = fs::remove_file(&marker);
+                        let _ = fs::remove_file(&h.backup_exe);
+                        return HandoverOutcome::SucceededExitNow;
+                    }
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                 }
-                tokio::time::sleep(Duration::from_millis(250)).await;
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                let _ = fs::remove_file(&marker);
-                let _ = rollback_binary(&handover.current_exe, &handover.backup_exe);
-                return HandoverOutcome::RolledBackContinue;
+                _ => {
+                    if child.kill().is_err() && !matches!(child.try_wait(), Ok(Some(_))) {
+                        return HandoverOutcome::RecoveryRequired;
+                    }
+                    if child.wait().is_err() {
+                        return HandoverOutcome::RecoveryRequired;
+                    }
+                    break;
+                }
             }
         }
+    }
+    let _ = fs::remove_file(marker);
+    let suppressed = fs::write(&h.quarantine, b"1").is_ok();
+    if rollback_binary(&h.current_exe, &h.backup_exe).is_ok() && suppressed {
+        HandoverOutcome::RolledBackContinue
+    } else {
+        HandoverOutcome::RecoveryRequired
     }
 }
 
@@ -632,8 +640,7 @@ async fn run_source_build(repo_dir: &Path, staging: &Path) -> Result<(), String>
         .await
         .map_err(|e| format!("git_pull_spawn_error: {e}"))?;
     if !pull.status.success() {
-        let stderr = String::from_utf8_lossy(&pull.stderr);
-        return Err(format!("git_pull_failed: {}", stderr.trim()));
+        return Err("git_pull_failed".into());
     }
 
     let build = TokioCommand::new("cargo")
@@ -643,9 +650,7 @@ async fn run_source_build(repo_dir: &Path, staging: &Path) -> Result<(), String>
         .await
         .map_err(|e| format!("cargo_build_spawn_error: {e}"))?;
     if !build.status.success() {
-        let stderr = String::from_utf8_lossy(&build.stderr);
-        let tail: String = stderr.chars().rev().take(320).collect::<String>().chars().rev().collect();
-        return Err(format!("cargo_build_failed: {}", tail.trim()));
+        return Err("cargo_build_failed".into());
     }
 
     let bin_name = if cfg!(windows) {
@@ -664,7 +669,10 @@ async fn run_source_build(repo_dir: &Path, staging: &Path) -> Result<(), String>
 async fn run_self_check(candidate: &Path) -> Result<SelfCheckOutput, String> {
     let out = timeout(
         SELF_CHECK_TIMEOUT,
-        TokioCommand::new(candidate).arg("--self-check").output(),
+        TokioCommand::new(candidate)
+            .kill_on_drop(true)
+            .arg("--self-check")
+            .output(),
     )
     .await
     .map_err(|_| "self_check_timeout".to_string())?
@@ -754,7 +762,9 @@ pub struct RuntimeInfoBootstrap {
 }
 
 /// Reports live adapter version/target/host/model to Hub and retrieves cloud policy + latest release hint.
-pub async fn report_runtime_bootstrap(
+pub(crate) async fn report_runtime_bootstrap(
+    client: &reqwest::Client,
+    strict: bool,
     hub_http: &str,
     node_id: &str,
     token: &str,
@@ -774,10 +784,7 @@ pub async fn report_runtime_bootstrap(
         "source_repo_dir": source_repo,
         "host_name": detect_host_name(),
     });
-    let client = reqwest::Client::builder()
-        .timeout(Duration::from_secs(8))
-        .build()
-        .ok()?;
+
     let resp = client
         .post(url)
         .bearer_auth(token)
@@ -789,6 +796,9 @@ pub async fn report_runtime_bootstrap(
         return None;
     }
     let val: Value = resp.json().await.ok()?;
+    if strict && (val["ok"] != true || val["node_id"] != node_id) {
+        return None;
+    }
     serde_json::from_value(val).ok()
 }
 
@@ -797,7 +807,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sha256_and_atomic_swap_with_rollback_work() {
+    fn sha256_and_atomic_swap_with_rollback_work() -> Result<(), Box<dyn std::error::Error>> {
         let data = b"khora-adapter-test-binary";
         let digest = sha256_hex(data);
         assert!(verify_sha256(data, &digest));
@@ -811,28 +821,41 @@ mod tests {
                 .unwrap_or_default()
                 .as_nanos()
         ));
-        fs::create_dir_all(&dir).expect("mkdir");
+        fs::create_dir_all(&dir)?;
         let cur = dir.join("adapter.bin");
         let stg = dir.join("adapter.new");
         let bak = backup_path_for(&cur);
 
-        fs::write(&cur, b"v1").expect("write v1");
-        fs::write(&stg, b"v2").expect("write v2");
-        atomic_swap_binary(&cur, &stg, &bak).expect("swap");
-        assert_eq!(fs::read(&cur).expect("read cur"), b"v2");
-        assert_eq!(fs::read(&bak).expect("read bak"), b"v1");
+        fs::write(&cur, b"v1")?;
+        fs::write(&stg, b"v2")?;
+        atomic_swap_binary(&cur, &stg, &bak)?;
+        assert_eq!(fs::read(&cur)?, b"v2");
+        assert_eq!(fs::read(&bak)?, b"v1");
 
-        rollback_binary(&cur, &bak).expect("rollback");
-        assert_eq!(fs::read(&cur).expect("read rolled back"), b"v1");
-        let _ = fs::remove_dir_all(&dir);
+        rollback_binary(&cur, &bak)?;
+        assert_eq!(fs::read(&cur)?, b"v1");
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 
     #[test]
-    fn self_check_json_contains_protocol_and_version() {
-        let parsed: SelfCheckOutput =
-            serde_json::from_str(&self_check_json()).expect("valid json");
+    fn self_check_json_contains_protocol_and_version() -> Result<(), Box<dyn std::error::Error>> {
+        let parsed: SelfCheckOutput = serde_json::from_str(&self_check_json())?;
         assert!(parsed.ok);
         assert_eq!(parsed.protocol, PROTOCOL_VERSION);
         assert!(!parsed.version.is_empty());
+        assert!(validate_candidate(parsed, Some("other")).is_err());
+        for (field, bad) in [
+            ("target", json!("foreign")),
+            ("protocol", json!(0)),
+            ("health_protocol", json!(1)),
+            ("ok", json!(false)),
+            ("version", json!("")),
+        ] {
+            let mut v: Value = serde_json::from_str(&self_check_json())?;
+            v[field] = bad;
+            assert!(validate_candidate(serde_json::from_value(v)?, None).is_err());
+        }
+        Ok(())
     }
 }

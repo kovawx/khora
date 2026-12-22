@@ -19,7 +19,10 @@ pub use recall::{
     rank_and_truncate_associative, rank_and_truncate_associative_with_vectors,
     rank_and_truncate_hippocampal,
 };
-pub use sqlite::{SqliteMemoryStore, TurnUsageRecord};
+pub use sqlite::{
+    NamespaceStorageStat, SqliteMemoryStore, StoragePruneReport, StorageRetentionPolicy,
+    StorageStats, TurnUsageRecord,
+};
 
 use khora_proto::{ErrCode, MemScope, MemTier, MemoryCard, OffboardMemPolicy};
 

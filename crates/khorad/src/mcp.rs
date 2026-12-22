@@ -459,8 +459,10 @@ pub async fn handle_mcp_post(
                 handle_mcp_request_approval(&state, &principal, call.arguments)
                     .await
                     .map_err(McpToolError::from)
+            } else if call.name == "khora_mem_write" {
+                handle_mcp_mem_write_async(&state, &principal, call.arguments).await
             } else {
-                dispatch_tool(&state, &principal, &call.name, call.arguments)
+                dispatch_tool(&state, &principal, &call.name, call.arguments).await
             };
             let call_res = match tool_result {
                 Ok(payload) => build_tool_success(payload),
@@ -512,6 +514,62 @@ pub async fn handle_mcp_post(
             ErrCode::InvalidPayload,
         )),
     }
+}
+
+async fn handle_mcp_mem_write_async(
+    state: &Arc<HubState>,
+    principal: &crate::auth::Principal,
+    arguments: Value,
+) -> Result<Value, McpToolError> {
+    let mut req = parse_mem_write_req(&arguments).map_err(McpToolError::invalid)?;
+    let now_ts = state.now_ts();
+    let admission = crate::decision::evaluate_memory_admission(
+        state,
+        &principal.id,
+        &req.summary,
+        &req.entity_ids,
+    )
+    .await;
+    if let Some(imp) = admission.suggested_importance {
+        req.importance = imp;
+    }
+    let mem_scope = req.mem_scope;
+    let summary_for_event = req.summary.clone();
+    let entities_for_event = req.entity_ids.clone();
+    let space_for_event = req.space_id.clone();
+    let res = state
+        .engine()
+        .handle_mem_write(&principal.id, principal.role, req, now_ts)?;
+    if let Some(tier) = admission.suggested_tier
+        && tier != MemTier::Hot
+    {
+        let _ = state.engine().handle_mem_tier_update(
+            &principal.id,
+            principal.role,
+            MemTierUpdateReqPayload {
+                card_id: res.card_id.clone(),
+                mem_tier: Some(tier),
+                pinned: None,
+                delete: false,
+            },
+        );
+    }
+    if matches!(mem_scope, MemScope::SpaceShared | MemScope::GlobalShared) {
+        state.notify_peers_of_world_event(
+            &principal.id,
+            khora_proto::StimulusKind::CustomEnv,
+            space_for_event.as_deref(),
+            json!({
+                "event": "shared_knowledge_added",
+                "card_id": res.card_id,
+                "author_node_id": principal.id,
+                "summary": summary_for_event,
+                "entity_ids": entities_for_event,
+            }),
+            180,
+        );
+    }
+    serde_json::to_value(res).map_err(|_| ErrCode::InternalError.into())
 }
 
 async fn handle_mcp_request_approval(
@@ -572,7 +630,7 @@ async fn handle_mcp_request_approval(
         .await
 }
 
-fn dispatch_tool(
+async fn dispatch_tool(
     state: &Arc<HubState>,
     principal: &Principal,
     name: &str,
@@ -731,12 +789,78 @@ fn dispatch_tool(
                 "khora_notify_human" => WORLD_TOOL_NOTIFY_HUMAN,
                 _ => return Err(McpToolError::invalid(format!("unknown MCP tool '{other}'"))),
             };
+            let mut effective_args = arguments.clone();
+            if world_tool_id == WORLD_TOOL_SUBTASK_VERIFY {
+                let is_reject = match effective_args
+                    .get("verdict")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
+                    Some("reject" | "rejected") => true,
+                    Some("approve" | "approved" | "approve_with_followups" | "conditional_approve") => false,
+                    _ => effective_args.get("approved").and_then(Value::as_bool) == Some(false),
+                };
+                if is_reject
+                    && let Some(st_id) = effective_args
+                        .get("subtask_id")
+                        .and_then(Value::as_str)
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                    && let Ok(Some(st)) = state.engine().get_subtask(st_id)
+                    && st.status == khora_proto::SubtaskStatus::InReview
+                    && st.retries >= 1
+                {
+                    let fb = effective_args
+                        .get("feedback")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let arb = crate::decision::evaluate_verification_impasse(
+                        state,
+                        &st,
+                        &principal.id,
+                        &fb,
+                    )
+                    .await;
+                    if arb.convert_to_conditional_approve
+                        && let Some(obj) = effective_args.as_object_mut()
+                    {
+                        obj.insert(
+                            "verdict".to_string(),
+                            Value::String("approve_with_followups".to_string()),
+                        );
+                        obj.insert("approved".to_string(), Value::Bool(true));
+                        obj.insert(
+                            "arbitrated_by".to_string(),
+                            Value::String("system_one".to_string()),
+                        );
+                        let mut fu_list: Vec<Value> = obj
+                            .get("followups")
+                            .and_then(Value::as_array)
+                            .cloned()
+                            .unwrap_or_default();
+                        if let Some(note) = arb.followup_note {
+                            fu_list.push(Value::String(note));
+                        }
+                        obj.insert("followups".to_string(), Value::Array(fu_list));
+                        obj.insert(
+                            "feedback".to_string(),
+                            Value::String(format!(
+                                "[System One arbitrated conditional pass: {}] {}",
+                                arb.summary, fb
+                            )),
+                        );
+                    }
+                }
+            }
             let (mut result, dispatches) = state.engine().execute_world_tool(
                 &principal.id,
                 principal.role,
                 None,
                 world_tool_id,
-                &arguments,
+                &effective_args,
                 now_ts,
             )?;
             if world_tool_id == WORLD_TOOL_EVOLVE_SELF
@@ -1141,15 +1265,23 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "khora_subtask_verify",
-            "description": "khora.subtask_verify",
+            "description": "khora.subtask_verify (supports verdict: approve | approve_with_followups | reject, and optional non-blocking followups[])",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "subtask_id": { "type": "string" },
                     "approved": { "type": "boolean" },
-                    "feedback": { "type": "string" }
+                    "verdict": {
+                        "type": "string",
+                        "enum": ["approve", "approve_with_followups", "reject"]
+                    },
+                    "feedback": { "type": "string" },
+                    "followups": {
+                        "type": "array",
+                        "items": { "type": "string" }
+                    }
                 },
-                "required": ["subtask_id", "approved"],
+                "required": ["subtask_id"],
                 "additionalProperties": false
             }
         },
@@ -1257,10 +1389,16 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "khora_evolve_self",
-            "description": "khora.evolve_self",
+            "description": "Evolve your own display_name, persona essence, or capability_note immediately across Khora UI, @mentions, and routing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
+                    "display_name": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "description": "Preferred display name or nickname shown in UI and matched by @mentions."
+                    },
                     "proposed_essence": { "type": "string", "minLength": 1, "maxLength": 1000 },
                     "capability_note": { "type": "string", "maxLength": 400 },
                     "source_card_ids": {
@@ -1274,7 +1412,6 @@ fn tool_definitions() -> Value {
                         "description": "Default true: auto-apply immediately with 1-click rollback snapshot."
                     }
                 },
-                "required": ["proposed_essence"],
                 "additionalProperties": false
             }
         },

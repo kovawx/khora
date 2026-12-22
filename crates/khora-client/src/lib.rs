@@ -4,6 +4,7 @@
 //! decodes typed broadcast frames (`op=401..405`, `900`, `999`), sends `op=201`/`209` commands,
 //! and provides a pure data-driven [`PresentationMap`] loader with zero hardcoded presentation strings.
 
+pub mod recovery;
 use std::collections::BTreeMap;
 use std::fmt;
 use std::fs;
@@ -250,7 +251,7 @@ impl KhoraClient {
             .map_err(|err| ClientError::InvalidHeader(err.to_string()))?;
         request.headers_mut().insert(AUTHORIZATION, auth_header);
 
-        let (ws, _) = tokio_tungstenite::connect_async(request)
+        let (ws, relay) = recovery::connect(request)
             .await
             .map_err(|err| ClientError::WebSocket(err.to_string()))?;
 
@@ -259,7 +260,9 @@ impl KhoraClient {
             next_seq: 1,
             http_base_url,
             token,
-            http: reqwest::Client::new(),
+            http: recovery::http_builder(relay.as_deref())
+                .and_then(|builder| builder.build())
+                .map_err(|_| ClientError::Config("KHORA_HUB_PROXY"))?,
         })
     }
 

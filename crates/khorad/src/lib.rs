@@ -1,6 +1,7 @@
 //! Khora headless HTTP/WebSocket daemon library (`khorad`).
 #![recursion_limit = "256"]
 
+pub mod access;
 pub mod action_links;
 pub mod auth;
 pub mod channels;
@@ -87,10 +88,40 @@ fn parse_json_body<T: DeserializeOwned>(
 pub fn build_router(state: Arc<HubState>) -> Router {
     Router::new()
         .route("/v1/spec", get(get_spec))
+        .route("/v1/auth/me", get(get_auth_me))
+        .route(
+            "/v1/access/passes",
+            get(list_access_passes_handler).post(create_access_pass_handler),
+        )
+        .route("/v1/access/passes/purge", post(purge_access_passes_handler))
+        .route(
+            "/v1/access/passes/{pass_id}/revoke",
+            post(revoke_access_pass_handler),
+        )
+        .route(
+            "/v1/access/passes/{pass_id}",
+            delete(delete_access_pass_handler),
+        )
+        .route("/v1/access/claim", post(claim_guest_invite_handler))
+        .route("/v1/access/renew", post(submit_renewal_handler))
+        .route("/v1/access/renewals", get(list_renewals_handler))
+        .route(
+            "/v1/access/renewals/{renewal_id}",
+            post(resolve_renewal_handler),
+        )
         .route("/v1/spaces", post(create_space).get(list_spaces))
         .route(
             "/v1/spaces/{space_id}/members/{node_id}",
             post(join_space_member).delete(leave_space_member),
+        )
+        .route("/v1/world/storage", get(get_world_storage_handler))
+        .route(
+            "/v1/world/retention",
+            get(get_world_retention_handler).put(put_world_retention_handler),
+        )
+        .route(
+            "/v1/world/storage/prune",
+            post(post_world_storage_prune_handler),
         )
         .route("/v1/flows", post(create_flow).get(list_flows))
         .route("/v1/flows/{flow_id}", delete(delete_flow))
@@ -102,11 +133,30 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             patch(patch_memory_card).delete(delete_memory_card),
         )
         .route("/v1/goals", post(create_goal).get(list_goals))
-        .route("/v1/goals/{goal_id}", get(get_goal_detail))
+        .route(
+            "/v1/goals/{goal_id}",
+            get(get_goal_detail).delete(delete_goal_handler),
+        )
+        .route(
+            "/v1/goals/{goal_id}/budget",
+            get(get_goal_budget_handler).put(put_goal_budget_handler),
+        )
+        .route(
+            "/v1/goals/{goal_id}/followups",
+            get(get_goal_followups_handler),
+        )
         .route("/v1/goals/{goal_id}/subtasks", post(create_goal_subtask))
         .route("/v1/goals/{goal_id}/advance", post(advance_goal_board))
         .route("/v1/goals/{goal_id}/plan", post(plan_goal_board))
         .route("/v1/subtasks/{subtask_id}", patch(patch_goal_subtask))
+        .route(
+            "/v1/subtasks/{subtask_id}/retry",
+            post(retry_subtask_handler),
+        )
+        .route(
+            "/v1/subtasks/{subtask_id}/accept",
+            post(accept_subtask_override_handler),
+        )
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/provision", post(provision_node))
         .route("/v1/nodes/{node_id}/records", get(list_node_records))
@@ -302,8 +352,62 @@ pub fn build_router(state: Arc<HubState>) -> Router {
                 .route("/v1/releases/adapter", post(upload_adapter_release_binary))
                 .layer(DefaultBodyLimit::max(releases::MAX_RELEASE_UPLOAD_BYTES)),
         )
+        .layer(middleware::from_fn_with_state(
+            Arc::clone(&state),
+            observer_guard_middleware,
+        ))
         .layer(middleware::from_fn(cors_middleware))
         .with_state(state)
+}
+
+async fn observer_guard_middleware(
+    State(state): State<Arc<HubState>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    let method = req.method().clone();
+    if method == Method::OPTIONS {
+        return next.run(req).await;
+    }
+    let path = req.uri().path().to_string();
+    let is_observer = state
+        .tokens()
+        .authorize(req.headers(), &[TokenRole::Admin, TokenRole::Client, TokenRole::Node])
+        .map(|p| p.read_only_observer)
+        .unwrap_or(false);
+    if is_observer {
+        // Hard read-only gate: block ALL non-read HTTP methods except public guest claim/renew endpoints.
+        if !matches!(method, Method::GET | Method::HEAD)
+            && path != "/v1/access/claim"
+            && path != "/v1/access/renew"
+        {
+            return ApiError(ErrCode::PermissionDenied).into_response();
+        }
+        // Block sensitive operator/secret read endpoints from public observers.
+        let blocked_prefix = path.starts_with("/v1/approvals")
+            || path.starts_with("/v1/world/decision")
+            || path.starts_with("/v1/world/channels")
+            || path.starts_with("/v1/world/webhooks")
+            || path.starts_with("/v1/world/storage")
+            || path.starts_with("/v1/world/retention")
+            || path.starts_with("/v1/files")
+            || path.starts_with("/v1/schedules")
+            || path.starts_with("/v1/evolution")
+            || path.starts_with("/v1/releases")
+            || path.starts_with("/v1/access")
+            || path.starts_with("/v1/mcp")
+            || path.starts_with("/v1/reliability")
+            || path.starts_with("/v1/effects")
+            || path.starts_with("/v1/security")
+            || path.ends_with("/security")
+            || path.ends_with("/security-boundary")
+            || path.ends_with("/pricing")
+            || path.ends_with("/policy");
+        if blocked_prefix {
+            return ApiError(ErrCode::PermissionDenied).into_response();
+        }
+    }
+    next.run(req).await
 }
 
 fn apply_cors_headers(headers: &mut HeaderMap, req_headers: Option<&HeaderValue>) {
@@ -519,7 +623,7 @@ async fn list_memory_cards(
     headers: HeaderMap,
     query: Result<Query<MemoryCardsQuery>, QueryRejection>,
 ) -> Result<Json<MemSearchResPayload>, ApiError> {
-    state
+    let principal = state
         .tokens()
         .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
         .map_err(ApiError)?;
@@ -530,10 +634,28 @@ async fn list_memory_cards(
         None => None,
     };
 
-    let cards = state
+    let mut cards = state
         .engine()
         .list_cards_audit(scope, params.owner_id.as_deref(), params.include_cold)
         .map_err(ApiError)?;
+    if principal.read_only_observer {
+        let public_space_ids: std::collections::HashSet<String> = state
+            .engine()
+            .spaces()
+            .list_spaces()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.space_type == khora_proto::SpaceType::GlobalPublic)
+            .map(|s| s.space_id)
+            .collect();
+        cards.retain(|c| {
+            c.mem_scope == MemScope::GlobalShared
+                || (c.mem_scope == MemScope::SpaceShared && public_space_ids.contains(&c.owner_id))
+        });
+        for c in &mut cards {
+            c.summary = access::redact_text_for_observer(&c.summary);
+        }
+    }
     Ok(Json(MemSearchResPayload { cards }))
 }
 
@@ -598,12 +720,21 @@ async fn list_nodes(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<NodeMeta>>, ApiError> {
-    state
+    let principal = state
         .tokens()
         .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
         .map_err(ApiError)?;
 
-    let nodes = state.engine().list_nodes().map_err(ApiError)?;
+    let mut nodes = state.engine().list_nodes().map_err(ApiError)?;
+    if principal.read_only_observer {
+        for n in &mut nodes {
+            n.core_payload.essence = access::redact_text_for_observer(&n.core_payload.essence);
+            if let Some(ref mut cap) = n.capability_note {
+                *cap = access::redact_text_for_observer(cap);
+            }
+            n.contract.approval_required_tools.clear();
+        }
+    }
     Ok(Json(nodes))
 }
 
@@ -652,7 +783,7 @@ async fn list_node_records(
     Path(node_id): Path<String>,
     query: Result<Query<NodeRecordsQuery>, QueryRejection>,
 ) -> Result<Json<NodeRecordsResponse>, ApiError> {
-    state
+    let principal = state
         .tokens()
         .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
         .map_err(ApiError)?;
@@ -681,7 +812,7 @@ async fn list_node_records(
         None => None,
     };
     let limit = params.limit.unwrap_or(50).clamp(1, 200);
-    let records = state
+    let mut records = state
         .engine()
         .query_node_records(
             &node_id,
@@ -691,6 +822,11 @@ async fn list_node_records(
             limit,
         )
         .map_err(ApiError)?;
+    if principal.read_only_observer {
+        for rec in &mut records.records {
+            access::redact_node_record_for_observer(rec);
+        }
+    }
     Ok(Json(records))
 }
 
@@ -959,8 +1095,20 @@ async fn post_client_input(
         .filter(|s| !s.is_empty())
         .map(str::to_string);
     let idem_key = header_idem.or(body_idem);
-    let req: ClientInputPayload = serde_json::from_value(raw)
+    let mut req: ClientInputPayload = serde_json::from_value(raw)
         .map_err(|_| DaemonError::new(ErrCode::InvalidPayload, "client_input_body"))?;
+    let target_missing = req
+        .target_node_id
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+    if target_missing
+        && let Some(route) =
+            decision::decide_inbound_route(&state, Some(&req.space_id), &req.content, 0).await
+        && let Some(picked) = route.target_node
+    {
+        req.target_node_id = Some(picked);
+    }
     let out = state
         .submit_and_dispatch_idempotent(&principal.id, req, idem_key.as_deref())
         .map_err(|code| DaemonError::new(code, "client_input_dispatch"))?;
@@ -1292,14 +1440,17 @@ async fn get_world_guardrails(
     State(state): State<Arc<HubState>>,
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state
+    let principal = state
         .tokens()
         .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
         .map_err(ApiError)?;
-    let snap = state
+    let mut snap = state
         .engine()
         .world_guardrails_snapshot(state.now_ts())
         .map_err(ApiError)?;
+    if principal.read_only_observer {
+        access::redact_value_strings(&mut snap);
+    }
     Ok(Json(snap))
 }
 
@@ -1701,7 +1852,10 @@ async fn post_world_stimulus(
 }
 
 fn guard_internal_ext_namespace(namespace: &str) -> Result<(), ApiError> {
-    if namespace.eq_ignore_ascii_case(state::PROVISIONED_TOKENS_EXT_NS) {
+    if namespace.eq_ignore_ascii_case(state::PROVISIONED_TOKENS_EXT_NS)
+        || namespace.eq_ignore_ascii_case(khora_core::WORLD_ACCESS_EXT_NS)
+        || namespace.eq_ignore_ascii_case(decision::DECISION_EXT_NS)
+    {
         return Err(ApiError(ErrCode::PermissionDenied));
     }
     Ok(())
@@ -1712,13 +1866,21 @@ async fn list_ext_docs(
     headers: HeaderMap,
     Path(namespace): Path<String>,
 ) -> Result<Json<Vec<ExtDocument>>, ApiError> {
-    state
+    let principal = state
         .tokens()
         .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
         .map_err(ApiError)?;
     guard_internal_ext_namespace(&namespace)?;
+    if principal.read_only_observer && !access::is_observer_allowed_ext_namespace(&namespace) {
+        return Err(ApiError(ErrCode::PermissionDenied));
+    }
 
-    let docs = state.engine().list_ext_docs(&namespace).map_err(ApiError)?;
+    let mut docs = state.engine().list_ext_docs(&namespace).map_err(ApiError)?;
+    if principal.read_only_observer {
+        for d in &mut docs {
+            access::redact_value_strings(&mut d.data);
+        }
+    }
     Ok(Json(docs))
 }
 
@@ -1727,16 +1889,22 @@ async fn get_ext_doc(
     headers: HeaderMap,
     Path((namespace, key)): Path<(String, String)>,
 ) -> Result<Json<ExtDocument>, ApiError> {
-    state
+    let principal = state
         .tokens()
         .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
         .map_err(ApiError)?;
     guard_internal_ext_namespace(&namespace)?;
+    if principal.read_only_observer && !access::is_observer_allowed_ext_namespace(&namespace) {
+        return Err(ApiError(ErrCode::PermissionDenied));
+    }
 
-    let doc = state
+    let mut doc = state
         .engine()
         .get_ext_doc(&namespace, &key)
         .map_err(ApiError)?;
+    if principal.read_only_observer {
+        access::redact_value_strings(&mut doc.data);
+    }
     Ok(Json(doc))
 }
 
@@ -1834,15 +2002,23 @@ async fn list_goals(
     headers: HeaderMap,
     Query(query): Query<GoalsQuery>,
 ) -> Result<Json<Vec<GoalRecord>>, ApiError> {
-    state
+    let principal = state
         .tokens()
         .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
         .map_err(ApiError)?;
 
-    let goals = state
+    let mut goals = state
         .engine()
         .list_goals(query.space_id.as_deref())
         .map_err(ApiError)?;
+    if principal.read_only_observer {
+        for g in &mut goals {
+            g.objective = access::redact_text_for_observer(&g.objective);
+            if let Some(ref mut ac) = g.acceptance_criteria {
+                *ac = access::redact_text_for_observer(ac);
+            }
+        }
+    }
     Ok(Json(goals))
 }
 
@@ -1851,15 +2027,27 @@ async fn get_goal_detail(
     headers: HeaderMap,
     Path(goal_id): Path<String>,
 ) -> Result<Json<GoalWithSubtasks>, ApiError> {
-    state
+    let principal = state
         .tokens()
         .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
         .map_err(ApiError)?;
 
-    let detail = state
+    let mut detail = state
         .engine()
         .get_goal_with_subtasks(&goal_id)
         .map_err(ApiError)?;
+    if principal.read_only_observer {
+        detail.goal.objective = access::redact_text_for_observer(&detail.goal.objective);
+        if let Some(ref mut ac) = detail.goal.acceptance_criteria {
+            *ac = access::redact_text_for_observer(ac);
+        }
+        for st in &mut detail.subtasks {
+            st.content = access::redact_text_for_observer(&st.content);
+            if let Some(ref mut summary) = st.result_summary {
+                *summary = access::redact_text_for_observer(summary);
+            }
+        }
+    }
     Ok(Json(detail))
 }
 
@@ -1874,7 +2062,26 @@ async fn create_goal_subtask(
         .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
         .map_err(|code| DaemonError::new(code, "create_goal_subtask_auth"))?;
 
-    let req: CreateSubtaskBody = parse_json_body(&body, "create_goal_subtask_body")?;
+    let mut req: CreateSubtaskBody = parse_json_body(&body, "create_goal_subtask_body")?;
+    let owner_missing = req
+        .owner_node_id
+        .as_deref()
+        .map(str::trim)
+        .is_none_or(str::is_empty);
+    if owner_missing
+        && let Some((picked_owner, picked_eff)) = decision::pick_subtask_owner(
+            &state,
+            &goal_id,
+            &req.content,
+            &req.required_caps,
+        )
+        .await
+    {
+        req.owner_node_id = Some(picked_owner);
+        if req.reasoning_effort.is_none() {
+            req.reasoning_effort = picked_eff;
+        }
+    }
     let (subtask, sweep) = state
         .engine()
         .add_subtask(&goal_id, req, state.now_ts())
@@ -1893,6 +2100,7 @@ async fn advance_goal_board(
         .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
         .map_err(ApiError)?;
 
+    let _ = decision::suggest_and_assign_goal_subtasks(&state, Some(&goal_id)).await;
     let _ = state.sweep_goal_boards(state.now_ts()).map_err(ApiError)?;
     let detail = state
         .engine()
@@ -2090,15 +2298,18 @@ async fn get_world_digest(
     headers: HeaderMap,
     query: Result<Query<WorldDigestQuery>, QueryRejection>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    state
+    let principal = state
         .tokens()
         .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
         .map_err(ApiError)?;
     let hours = query.ok().and_then(|q| q.0.hours).unwrap_or(24);
-    let snap = state
+    let mut snap = state
         .engine()
         .world_digest_snapshot(hours, state.now_ts())
         .map_err(ApiError)?;
+    if principal.read_only_observer {
+        access::redact_value_strings(&mut snap);
+    }
     Ok(Json(snap))
 }
 
@@ -3693,7 +3904,7 @@ async fn get_world_decision_audit(
 ) -> Result<Json<Value>, DaemonError> {
     state
         .tokens()
-        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
+        .authorize_write(&headers, &[TokenRole::Admin, TokenRole::Client])
         .map_err(|code| DaemonError::new(code, "world_decision_audit_auth"))?;
     let entries = decision::list_decision_audit(&state);
     Ok(Json(json!({
@@ -3757,7 +3968,7 @@ async fn post_node_telemetry(
 ) -> Result<Json<khora_core::NodeExecutionView>, DaemonError> {
     let principal = state
         .tokens()
-        .authorize(&headers, &[TokenRole::Node, TokenRole::Admin])
+        .authorize_write(&headers, &[TokenRole::Node, TokenRole::Admin])
         .map_err(|code| DaemonError::new(code, "node_telemetry_auth"))?;
     if principal.role == TokenRole::Node && principal.id != node_id {
         return Err(DaemonError::new(
@@ -3791,7 +4002,7 @@ async fn post_recover_stalled_turn(
 ) -> Result<Json<Value>, DaemonError> {
     let principal = state
         .tokens()
-        .authorize(&headers, &[TokenRole::Admin])
+        .authorize_write(&headers, &[TokenRole::Admin])
         .map_err(|code| DaemonError::new(code, "recover_turn_auth"))?;
     let req: RecoverTurnBody = if body.is_empty() {
         RecoverTurnBody {
@@ -3827,7 +4038,7 @@ async fn post_confirm_stalled_turn_recovery(
 ) -> Result<Json<Value>, DaemonError> {
     let principal = state
         .tokens()
-        .authorize(&headers, &[TokenRole::Node, TokenRole::Admin])
+        .authorize_write(&headers, &[TokenRole::Node, TokenRole::Admin])
         .map_err(|code| DaemonError::new(code, "confirm_recovery_auth"))?;
     if principal.role == TokenRole::Node && principal.id != node_id {
         return Err(DaemonError::new(
@@ -3874,7 +4085,7 @@ async fn post_node_reconcile(
 ) -> Result<Json<khora_core::NodeReconcileReport>, DaemonError> {
     let principal = state
         .tokens()
-        .authorize(&headers, &[TokenRole::Node, TokenRole::Admin])
+        .authorize_write(&headers, &[TokenRole::Node, TokenRole::Admin])
         .map_err(|code| DaemonError::new(code, "node_reconcile_auth"))?;
     if principal.role == TokenRole::Node && principal.id != node_id {
         return Err(DaemonError::new(
@@ -3927,7 +4138,7 @@ async fn post_effect_execute(
 ) -> Result<Json<Value>, DaemonError> {
     let principal = state
         .tokens()
-        .authorize(&headers, &[TokenRole::Node, TokenRole::Admin])
+        .authorize_write(&headers, &[TokenRole::Node, TokenRole::Admin])
         .map_err(|code| DaemonError::new(code, "effect_execute_auth"))?;
     let req: EffectExecuteBody = parse_json_body(&body, "effect_execute_body")?;
     let node_id = if principal.role == TokenRole::Admin {
@@ -4040,7 +4251,7 @@ async fn post_effect_resolve(
 ) -> Result<Json<Value>, DaemonError> {
     let principal = state
         .tokens()
-        .authorize(&headers, &[TokenRole::Admin])
+        .authorize_write(&headers, &[TokenRole::Admin])
         .map_err(|code| DaemonError::new(code, "effect_resolve_auth"))?;
     let req: EffectResolveBody = parse_json_body(&body, "effect_resolve_body")?;
     let record = state
@@ -4140,7 +4351,7 @@ async fn post_dispatch_key_resolve(
 ) -> Result<Json<Value>, DaemonError> {
     let principal = state
         .tokens()
-        .authorize(&headers, &[TokenRole::Admin])
+        .authorize_write(&headers, &[TokenRole::Admin])
         .map_err(|code| DaemonError::new(code, "dispatch_key_resolve_auth"))?;
     let req: DispatchKeyResolveBody = parse_json_body(&body, "dispatch_key_resolve_body")?;
     let record = state
@@ -4175,7 +4386,7 @@ async fn put_node_security_boundary(
 ) -> Result<Json<khora_core::SecurityBoundaryPolicy>, DaemonError> {
     state
         .tokens()
-        .authorize(&headers, &[TokenRole::Admin])
+        .authorize_write(&headers, &[TokenRole::Admin])
         .map_err(|code| DaemonError::new(code, "security_boundary_put_auth"))?;
     let policy: khora_core::SecurityBoundaryPolicy =
         parse_json_body(&body, "security_boundary_put_body")?;
@@ -4218,4 +4429,495 @@ async fn get_security_audit(
         query.limit.unwrap_or(100),
     );
     Ok(Json(json!({ "entries": entries })))
+}
+
+async fn get_auth_me(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    let p = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client, TokenRole::Node])
+        .map_err(ApiError)?;
+    let guest_policy = if p.is_guest {
+        state.engine().get_guest_policy(&p.id)
+    } else {
+        None
+    };
+    Ok(Json(json!({
+        "id": p.id,
+        "role": p.role as u8,
+        "read_only_observer": p.read_only_observer,
+        "is_guest": p.is_guest,
+        "pass_id": p.pass_id,
+        "expires_at": p.expires_at,
+        "guest_policy": guest_policy,
+    })))
+}
+
+async fn list_access_passes_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "access_passes_list_auth"))?;
+    let passes = access::list_access_passes(&state);
+    Ok(Json(json!({ "passes": passes })))
+}
+
+async fn create_access_pass_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "access_passes_create_auth"))?;
+    let req: access::CreateAccessPassBody = parse_json_body(&body, "access_passes_create_body")?;
+    let (view, raw_token, raw_invite) = access::create_access_pass(&state, req)
+        .map_err(|code| DaemonError::new(code, "access_passes_create"))?;
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "ok": true,
+            "pass": view,
+            "token": raw_token,
+            "invite_code": raw_invite,
+        })),
+    ))
+}
+
+async fn revoke_access_pass_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(pass_id): Path<String>,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "access_passes_revoke_auth"))?;
+    let view = access::revoke_access_pass(&state, &pass_id)
+        .map_err(|code| DaemonError::new(code, "access_passes_revoke"))?;
+    Ok(Json(json!({ "ok": true, "pass": view })))
+}
+
+async fn delete_access_pass_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(pass_id): Path<String>,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "access_passes_delete_auth"))?;
+    let view = access::delete_access_pass(&state, &pass_id)
+        .map_err(|code| DaemonError::new(code, "access_passes_delete"))?;
+    Ok(Json(json!({ "ok": true, "deleted": true, "pass": view })))
+}
+
+async fn purge_access_passes_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "access_passes_purge_auth"))?;
+    let now_ts = state.now_ts();
+    let report = access::purge_inactive_access_passes(&state, None, now_ts)
+        .map_err(|code| DaemonError::new(code, "access_passes_purge"))?;
+    Ok(Json(json!({ "ok": true, "report": report })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DeleteGoalQuery {
+    #[serde(default)]
+    force: bool,
+}
+
+async fn delete_goal_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(goal_id): Path<String>,
+    Query(query): Query<DeleteGoalQuery>,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "goal_delete_auth"))?;
+    let deleted = state
+        .engine()
+        .delete_goal(&goal_id, query.force)
+        .map_err(|code| DaemonError::new(code, "goal_delete"))?;
+    Ok(Json(json!({ "ok": true, "goal_id": goal_id, "deleted": deleted })))
+}
+
+async fn get_goal_budget_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(goal_id): Path<String>,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
+        .map_err(|code| DaemonError::new(code, "goal_budget_get_auth"))?;
+    let budget = state.engine().get_goal_budget(&goal_id);
+    Ok(Json(json!({ "ok": true, "budget": budget })))
+}
+
+async fn get_goal_followups_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(goal_id): Path<String>,
+) -> Result<Json<Value>, DaemonError> {
+    let principal = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
+        .map_err(|code| DaemonError::new(code, "goal_followups_get_auth"))?;
+    let mut items = state.engine().list_goal_followups(&goal_id);
+    if principal.read_only_observer {
+        for item in &mut items {
+            item.summary = access::redact_text_for_observer(&item.summary);
+        }
+    }
+    Ok(Json(json!({ "ok": true, "goal_id": goal_id, "followups": items })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PutGoalBudgetBody {
+    #[serde(default)]
+    soft_usd: f64,
+    #[serde(default)]
+    hard_usd: f64,
+}
+
+async fn put_goal_budget_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(goal_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "goal_budget_put_auth"))?;
+    let req: PutGoalBudgetBody = parse_json_body(&body, "goal_budget_put_body")?;
+    let saved = state
+        .engine()
+        .set_goal_budget(&goal_id, req.soft_usd, req.hard_usd, state.now_ts())
+        .map_err(|code| DaemonError::new(code, "goal_budget_put"))?;
+    Ok(Json(json!({ "ok": true, "budget": saved })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct RetrySubtaskBody {
+    #[serde(default)]
+    extra_retries: Option<u32>,
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn retry_subtask_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(subtask_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "subtask_retry_auth"))?;
+    let req: RetrySubtaskBody = if body.is_empty() {
+        RetrySubtaskBody::default()
+    } else {
+        parse_json_body(&body, "subtask_retry_body")?
+    };
+    let (subtask, dispatches) = state
+        .engine()
+        .retry_failed_subtask(
+            &subtask_id,
+            req.extra_retries.unwrap_or(1),
+            req.note,
+            state.now_ts(),
+        )
+        .map_err(|code| DaemonError::new(code, "subtask_retry"))?;
+    let dispatched = dispatches.len();
+    for inst in dispatches {
+        let _ = state.send_dispatch(&inst);
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "subtask": subtask,
+        "dispatched": dispatched,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AcceptSubtaskBody {
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn accept_subtask_override_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(subtask_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "subtask_accept_auth"))?;
+    let req: AcceptSubtaskBody = if body.is_empty() {
+        AcceptSubtaskBody::default()
+    } else {
+        parse_json_body(&body, "subtask_accept_body")?
+    };
+    let (subtask, dispatches) = state
+        .engine()
+        .accept_subtask_override(&subtask_id, req.note, state.now_ts())
+        .map_err(|code| DaemonError::new(code, "subtask_accept"))?;
+    let dispatched = dispatches.len();
+    for inst in dispatches {
+        let _ = state.send_dispatch(&inst);
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "subtask": subtask,
+        "dispatched": dispatched,
+    })))
+}
+
+async fn get_world_storage_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "world_storage_auth"))?;
+    let stats = state
+        .engine()
+        .storage_stats()
+        .map_err(|code| DaemonError::new(code, "world_storage_stats"))?;
+    let policy = state.engine().get_retention_policy();
+    let last_report = state
+        .engine()
+        .get_ext_doc(khora_core::WORLD_RETENTION_EXT_NS, "last_report")
+        .ok()
+        .map(|d| d.data);
+    Ok(Json(json!({
+        "ok": true,
+        "stats": stats,
+        "policy": policy,
+        "last_report": last_report,
+    })))
+}
+
+async fn get_world_retention_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "world_retention_get_auth"))?;
+    Ok(Json(json!({
+        "ok": true,
+        "policy": state.engine().get_retention_policy(),
+    })))
+}
+
+async fn put_world_retention_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "world_retention_put_auth"))?;
+    let policy: khora_core::StorageRetentionPolicy =
+        parse_json_body(&body, "world_retention_put_body")?;
+    let saved = state
+        .engine()
+        .set_retention_policy(policy, state.now_ts())
+        .map_err(|code| DaemonError::new(code, "world_retention_put"))?;
+    Ok(Json(json!({ "ok": true, "policy": saved })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct PruneStorageBody {
+    #[serde(default)]
+    vacuum: bool,
+    #[serde(default)]
+    purge_inactive_passes: bool,
+}
+
+async fn post_world_storage_prune_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "world_storage_prune_auth"))?;
+    let req: PruneStorageBody = if body.is_empty() {
+        PruneStorageBody::default()
+    } else {
+        parse_json_body(&body, "world_storage_prune_body")?
+    };
+    let now_ts = state.now_ts();
+    let pass_report = if req.purge_inactive_passes {
+        Some(
+            access::purge_inactive_access_passes(&state, None, now_ts)
+                .map_err(|code| DaemonError::new(code, "world_storage_prune_passes"))?,
+        )
+    } else {
+        None
+    };
+    let mut report = state
+        .engine()
+        .prune_storage(now_ts, req.vacuum)
+        .map_err(|code| DaemonError::new(code, "world_storage_prune"))?;
+    if let Some(pp) = pass_report {
+        report.pruned_passes = pp.deleted_passes;
+        report.pruned_renewals = pp.deleted_renewals;
+        report.purged_guest_nodes = pp.purged_guest_nodes;
+    }
+    let stats = state
+        .engine()
+        .storage_stats()
+        .map_err(|code| DaemonError::new(code, "world_storage_stats_after"))?;
+    Ok(Json(json!({
+        "ok": true,
+        "report": report,
+        "stats": stats,
+    })))
+}
+
+/// Public one-time guest invite claim endpoint (`POST /v1/access/claim`).
+async fn claim_guest_invite_handler(
+    State(state): State<Arc<HubState>>,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), DaemonError> {
+    let req: access::ClaimGuestInviteBody = parse_json_body(&body, "access_claim_body")?;
+    let (view, raw_token) = access::claim_guest_invite(&state, req)
+        .map_err(|code| DaemonError::new(code, "access_claim"))?;
+    state.emit_webhook_event(
+        "guest_pass_claimed",
+        format!("Guest pass claimed: {} ({})", view.label, view.principal_id),
+        format!(
+            "pass_id={} | node_id={} | space={} | rate_limit={}/hr",
+            view.pass_id, view.principal_id, view.allowed_space_id, view.max_turns_per_hour
+        ),
+        json!({
+            "pass_id": view.pass_id,
+            "node_id": view.principal_id,
+            "label": view.label,
+            "allowed_space_id": view.allowed_space_id,
+            "expires_at": view.expires_at,
+        }),
+    );
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "ok": true,
+            "pass": view,
+            "token": raw_token,
+            "ws_node_path": "/v1/ws/node",
+            "mcp_path": "/v1/mcp",
+        })),
+    ))
+}
+
+/// Guest pass self-renewal request (`POST /v1/access/renew`).
+/// Accepts either `Authorization: Bearer khg_*` or `body.token`, even if recently expired.
+async fn submit_renewal_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<(StatusCode, Json<Value>), DaemonError> {
+    let req: access::SubmitRenewalBody = parse_json_body(&body, "access_renew_body")?;
+    let principal = if let Some(raw_tok) = req
+        .token
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        state
+            .tokens()
+            .resolve_allow_expired(raw_tok)
+            .map_err(|code| DaemonError::new(code, "access_renew_auth"))?
+    } else {
+        state
+            .tokens()
+            .authorize_allow_expired(&headers)
+            .map_err(|code| DaemonError::new(code, "access_renew_auth"))?
+    };
+    let record = access::submit_renewal_request(&state, &principal, req)
+        .map_err(|code| DaemonError::new(code, "access_renew"))?;
+    state.emit_webhook_event(
+        "guest_renewal_requested",
+        format!(
+            "Guest renewal request: {} (+{}h)",
+            record.label, record.requested_extend_hours
+        ),
+        format!(
+            "renewal_id={} | pass_id={} | node={} | reason={}",
+            record.renewal_id, record.pass_id, record.principal_id, record.reason
+        ),
+        json!({
+            "renewal_id": record.renewal_id,
+            "pass_id": record.pass_id,
+            "node_id": record.principal_id,
+            "requested_extend_hours": record.requested_extend_hours,
+            "reason": record.reason,
+            "contact": record.contact,
+        }),
+    );
+    Ok((
+        StatusCode::CREATED,
+        Json(json!({
+            "ok": true,
+            "renewal": record,
+        })),
+    ))
+}
+
+async fn list_renewals_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "access_renewals_list_auth"))?;
+    let renewals = access::load_renewals(&state);
+    Ok(Json(json!({ "renewals": renewals })))
+}
+
+async fn resolve_renewal_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(renewal_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    let admin = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "access_renewals_resolve_auth"))?;
+    let req: access::ResolveRenewalBody = parse_json_body(&body, "access_renewals_resolve_body")?;
+    let (resolved, updated_pass) =
+        access::resolve_renewal_request(&state, &renewal_id, &admin.id, req)
+            .map_err(|code| DaemonError::new(code, "access_renewals_resolve"))?;
+    Ok(Json(json!({
+        "ok": true,
+        "renewal": resolved,
+        "pass": updated_pass,
+    })))
 }

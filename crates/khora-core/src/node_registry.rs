@@ -1243,6 +1243,12 @@ impl NodeRegistry {
         Ok(state.nodes.get(node_id).cloned())
     }
 
+    /// Permanently removes a node from the in-memory registry (used when purging offboarded or expired guest nodes).
+    pub fn remove_node(&self, node_id: &str) -> Result<bool, ErrCode> {
+        let mut state = self.write_state()?;
+        Ok(state.nodes.remove(node_id).is_some())
+    }
+
     /// Returns snapshots of all registered `NodeMeta` records in deterministic `node_id` order.
     pub fn list_nodes(&self) -> Result<Vec<NodeMeta>, ErrCode> {
         let state = self.read_state()?;

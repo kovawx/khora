@@ -144,10 +144,17 @@ async fn send_ws_envelope<T: Serialize>(
 }
 
 async fn recv_ws_envelope(ws: &mut WsClient) -> TestResult<Envelope> {
-    let frame = timeout(Duration::from_secs(5), async {
+    let env = timeout(Duration::from_secs(5), async {
         loop {
             match ws.next().await {
-                Some(Ok(Message::Text(text))) => return Ok::<String, String>(text.to_string()),
+                Some(Ok(Message::Text(text))) => {
+                    let parsed: Envelope = serde_json::from_str(&text)
+                        .map_err(|e| format!("bad_envelope:{e}"))?;
+                    if parsed.op == OpCode::ExtDocBroadcast {
+                        continue;
+                    }
+                    return Ok::<Envelope, String>(parsed);
+                }
                 Some(Ok(Message::Ping(_) | Message::Pong(_))) => continue,
                 Some(Ok(other)) => return Err(format!("unexpected_ws_frame:{other:?}")),
                 Some(Err(err)) => return Err(format!("ws_err:{err}")),
@@ -157,7 +164,6 @@ async fn recv_ws_envelope(ws: &mut WsClient) -> TestResult<Envelope> {
     })
     .await??;
 
-    let env: Envelope = serde_json::from_str(&frame)?;
     Ok(env)
 }
 

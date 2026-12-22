@@ -187,6 +187,54 @@ export interface UpgradeDispatchOutcome {
 
 export type ApprovalAutoMode = 'advisory_only' | 'auto_allow_low_risk' | 'auto_allow_all';
 
+export interface AuthMeView {
+  id: string;
+  role: number;
+  read_only_observer: boolean;
+  is_guest: boolean;
+  pass_id?: string | null;
+  expires_at?: number | null;
+}
+
+export interface AccessPassView {
+  pass_id: string;
+  kind: 'observer' | 'guest';
+  label: string;
+  principal_id: string;
+  token_hint: string;
+  one_time_invite: boolean;
+  invite_hint: string;
+  claimed: boolean;
+  claimed_at?: number | null;
+  ttl_hours: number;
+  issued_at: number;
+  expires_at?: number | null;
+  expired: boolean;
+  revoked: boolean;
+  status: string;
+  allowed_space_id: string;
+  max_turns_per_hour: number;
+  turns_used_this_hour: number;
+  max_daily_tokens: number;
+  allowed_tools: string[];
+}
+
+export interface RenewalRequestView {
+  renewal_id: string;
+  pass_id: string;
+  principal_id: string;
+  label: string;
+  requested_extend_hours: number;
+  reason: string;
+  contact?: string | null;
+  status: string;
+  created_at: number;
+  resolved_at?: number | null;
+  resolved_by?: string | null;
+  approved_extend_hours?: number | null;
+  note?: string | null;
+}
+
 export interface DecisionConfigView {
   enabled: boolean;
   endpoint_url: string;
@@ -197,6 +245,8 @@ export interface DecisionConfigView {
   enable_inbound_routing: boolean;
   enable_handoff_supervision: boolean;
   enable_approval_triage: boolean;
+  enable_subtask_matching: boolean;
+  enable_memory_admission: boolean;
   approval_auto_mode: ApprovalAutoMode;
 }
 
@@ -211,6 +261,8 @@ export interface DecisionConfigPatch {
   enable_inbound_routing?: boolean;
   enable_handoff_supervision?: boolean;
   enable_approval_triage?: boolean;
+  enable_subtask_matching?: boolean;
+  enable_memory_admission?: boolean;
   approval_auto_mode?: ApprovalAutoMode;
 }
 
@@ -747,7 +799,7 @@ export class KhoraRestClient {
 
   async sendClientInputHttp(
     spaceId: string,
-    targetNodeId: string,
+    targetNodeId: string | undefined,
     content: string,
     inputType = 0,
   ): Promise<{ turn_id?: string; node_id?: string; space_id?: string; status_code: number }> {
@@ -755,7 +807,7 @@ export class KhoraRestClient {
       method: 'POST',
       body: JSON.stringify({
         space_id: spaceId,
-        target_node_id: targetNodeId,
+        ...(targetNodeId ? { target_node_id: targetNodeId } : {}),
         input_type: inputType,
         content,
       }),
@@ -1388,6 +1440,259 @@ export class KhoraRestClient {
   async getWorldDecisionAudit(): Promise<{ entries: DecisionAuditEntry[] }> {
     return this.request<{ entries: DecisionAuditEntry[] }>('/v1/world/decision/audit', {
       method: 'GET',
+    });
+  }
+
+  async getAuthMe(): Promise<AuthMeView> {
+    return this.request<AuthMeView>('/v1/auth/me', { method: 'GET' });
+  }
+
+  async listAccessPasses(): Promise<{ passes: AccessPassView[] }> {
+    return this.request<{ passes: AccessPassView[] }>('/v1/access/passes', { method: 'GET' });
+  }
+
+  async createAccessPass(body: {
+    kind: 'observer' | 'guest';
+    label?: string;
+    ttl_hours?: number;
+    one_time_invite?: boolean;
+    allowed_space_id?: string;
+    max_turns_per_hour?: number;
+    max_daily_tokens?: number;
+  }): Promise<{
+    ok: boolean;
+    pass: AccessPassView;
+    token?: string | null;
+    invite_code?: string | null;
+  }> {
+    return this.request('/v1/access/passes', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async revokeAccessPass(passId: string): Promise<{ ok: boolean; pass: AccessPassView }> {
+    return this.request(`/v1/access/passes/${encodeURIComponent(passId)}/revoke`, {
+      method: 'POST',
+    });
+  }
+
+  async deleteAccessPass(passId: string): Promise<{ ok: boolean; deleted: boolean; pass: AccessPassView }> {
+    return this.request(`/v1/access/passes/${encodeURIComponent(passId)}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async purgeInactiveAccessPasses(): Promise<{
+    ok: boolean;
+    report: { deleted_passes: number; deleted_renewals: number; purged_guest_nodes: number };
+  }> {
+    return this.request('/v1/access/passes/purge', {
+      method: 'POST',
+    });
+  }
+
+  async deleteGoal(goalId: string, force = false): Promise<{ ok: boolean; goal_id: string; deleted: boolean }> {
+    const qs = force ? '?force=true' : '';
+    return this.request(`/v1/goals/${encodeURIComponent(goalId)}${qs}`, {
+      method: 'DELETE',
+    });
+  }
+
+  async retryFailedSubtask(
+    subtaskId: string,
+    extraRetries = 1,
+    note?: string,
+  ): Promise<{ ok: boolean; dispatched: number }> {
+    return this.request(`/v1/subtasks/${encodeURIComponent(subtaskId)}/retry`, {
+      method: 'POST',
+      body: JSON.stringify({ extra_retries: extraRetries, note }),
+    });
+  }
+
+  async acceptSubtaskOverride(
+    subtaskId: string,
+    note?: string,
+  ): Promise<{ ok: boolean; dispatched: number }> {
+    return this.request(`/v1/subtasks/${encodeURIComponent(subtaskId)}/accept`, {
+      method: 'POST',
+      body: JSON.stringify({ note }),
+    });
+  }
+
+  async getGoalBudget(goalId: string): Promise<{
+    ok: boolean;
+    budget: {
+      goal_id: string;
+      soft_usd: number;
+      hard_usd: number;
+      spent_usd: number;
+      turns: number;
+      soft_alerted: boolean;
+      hard_paused: boolean;
+    };
+  }> {
+    return this.request(`/v1/goals/${encodeURIComponent(goalId)}/budget`, { method: 'GET' });
+  }
+
+  async setGoalBudget(
+    goalId: string,
+    softUsd: number,
+    hardUsd: number,
+  ): Promise<{ ok: boolean; budget: Record<string, unknown> }> {
+    return this.request(`/v1/goals/${encodeURIComponent(goalId)}/budget`, {
+      method: 'PUT',
+      body: JSON.stringify({ soft_usd: softUsd, hard_usd: hardUsd }),
+    });
+  }
+
+  async getWorldStorage(): Promise<{
+    ok: boolean;
+    stats: {
+      page_size: number;
+      page_count: number;
+      freelist_count: number;
+      db_bytes: number;
+      reclaimable_bytes: number;
+      event_log_rows: number;
+      event_log_bytes: number;
+      memory_cards_rows: number;
+      memory_synapses_rows: number;
+      goals_rows: number;
+      goal_subtasks_rows: number;
+      ext_documents_rows: number;
+      ext_documents_bytes: number;
+      nodes_state_rows: number;
+      evolution_proposals_rows: number;
+      scheduled_tasks_rows: number;
+      blob_files_count: number;
+      blob_disk_bytes: number;
+      top_ext_namespaces: Array<{ namespace: string; doc_count: number; total_bytes: number }>;
+    };
+    policy: {
+      event_log_retention_days: number;
+      event_log_max_rows: number;
+      artifact_retention_days: number;
+      resolved_proposal_retention_days: number;
+      cold_memory_retention_days: number;
+      inactive_pass_retention_days: number;
+      event_payload_compact_days: number;
+      offload_large_ext_docs: boolean;
+      compact_wal: boolean;
+    };
+    last_report?: {
+      ran_at: number;
+      pruned_events: number;
+      compacted_event_payloads: number;
+      pruned_artifacts: number;
+      pruned_proposals: number;
+      pruned_cold_cards: number;
+      pruned_orphan_synapses: number;
+      pruned_orphan_sync_hashes: number;
+      pruned_passes: number;
+      pruned_renewals: number;
+      purged_guest_nodes: number;
+      offloaded_ext_docs: number;
+      offloaded_ext_bytes: number;
+      gc_orphan_blobs: number;
+      vacuumed: boolean;
+      db_bytes_before: number;
+      db_bytes_after: number;
+    } | null;
+  }> {
+    return this.request('/v1/world/storage', { method: 'GET' });
+  }
+
+  async updateWorldRetentionPolicy(policy: {
+    event_log_retention_days: number;
+    event_log_max_rows: number;
+    artifact_retention_days: number;
+    resolved_proposal_retention_days: number;
+    cold_memory_retention_days: number;
+    inactive_pass_retention_days: number;
+    event_payload_compact_days: number;
+    offload_large_ext_docs: boolean;
+    compact_wal: boolean;
+  }): Promise<{ ok: boolean; policy: Record<string, unknown> }> {
+    return this.request('/v1/world/retention', {
+      method: 'PUT',
+      body: JSON.stringify(policy),
+    });
+  }
+
+  async pruneWorldStorage(body: {
+    vacuum?: boolean;
+    purge_inactive_passes?: boolean;
+  }): Promise<{
+    ok: boolean;
+    report: {
+      ran_at: number;
+      pruned_events: number;
+      compacted_event_payloads: number;
+      pruned_artifacts: number;
+      pruned_proposals: number;
+      pruned_cold_cards: number;
+      pruned_orphan_synapses: number;
+      pruned_orphan_sync_hashes: number;
+      pruned_passes: number;
+      pruned_renewals: number;
+      purged_guest_nodes: number;
+      offloaded_ext_docs: number;
+      offloaded_ext_bytes: number;
+      gc_orphan_blobs: number;
+      vacuumed: boolean;
+      db_bytes_before: number;
+      db_bytes_after: number;
+    };
+  }> {
+    return this.request('/v1/world/storage/prune', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async claimGuestInvite(body: {
+    invite_code: string;
+    display_name?: string;
+    essence?: string;
+  }): Promise<{
+    ok: boolean;
+    pass: AccessPassView;
+    token: string;
+    ws_node_path: string;
+    mcp_path: string;
+  }> {
+    return this.request('/v1/access/claim', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async submitGuestRenewal(body: {
+    token: string;
+    requested_extend_hours?: number;
+    reason?: string;
+    contact?: string;
+  }): Promise<{ ok: boolean; renewal: RenewalRequestView }> {
+    return this.request('/v1/access/renew', {
+      method: 'POST',
+      body: JSON.stringify(body),
+    });
+  }
+
+  async listAccessRenewals(): Promise<{ renewals: RenewalRequestView[] }> {
+    return this.request<{ renewals: RenewalRequestView[] }>('/v1/access/renewals', {
+      method: 'GET',
+    });
+  }
+
+  async resolveAccessRenewal(
+    renewalId: string,
+    body: { approve: boolean; extend_hours?: number; note?: string },
+  ): Promise<{ ok: boolean; renewal: RenewalRequestView; pass?: AccessPassView | null }> {
+    return this.request(`/v1/access/renewals/${encodeURIComponent(renewalId)}`, {
+      method: 'POST',
+      body: JSON.stringify(body),
     });
   }
 

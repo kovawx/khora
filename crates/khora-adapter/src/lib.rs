@@ -25,7 +25,7 @@ use khora_proto::{
     HeartbeatPayload, LifecycleState, MetaSyncPayload, NodeControlPayload, NodeKind, OpCode,
     PROTOCOL_VERSION, PhaseCode, ReasonCode, ReasoningEffort, RegisterPayload, RuntimeControl,
     SecurityPolicy, SecurityTier, StateChangePayload, ToolStub, TurnChunkPayload,
-    TurnDispatchPayload, TurnDonePayload, UpgradePolicy, UsageStats, WelcomePayload,
+    TurnDispatchPayload, TurnDonePayload, UpgradePolicy, UsageStats,
 };
 use serde::Serialize;
 use serde_json::{Map, Value};
@@ -901,8 +901,7 @@ fn parse_khora_attachment_tags(content: &str) -> Vec<ParsedAttachmentTag> {
         let mime_type =
             extract_field("mime").unwrap_or_else(|| "application/octet-stream".to_string());
         let filename = extract_field("name").unwrap_or_else(|| format!("{file_id}.bin"));
-        let download_path =
-            extract_field("path").unwrap_or_else(|| format!("/v1/files/{file_id}"));
+        let download_path = extract_field("path").unwrap_or_else(|| format!("/v1/files/{file_id}"));
         out.push(ParsedAttachmentTag {
             file_id,
             kind,
@@ -1941,15 +1940,17 @@ impl SubprocessBackend {
             .as_ref()
             .and_then(|rc| rc.model_override.clone())
             .filter(|m| !m.trim().is_empty());
-        let effort_override = dispatch.runtime_control.as_ref().and_then(|rc| {
-            match rc.reasoning_effort {
-                ReasoningEffort::Low => Some("low"),
-                ReasoningEffort::Medium => Some("medium"),
-                ReasoningEffort::High => Some("high"),
-                ReasoningEffort::Max => Some("xhigh"),
-                ReasoningEffort::Auto | ReasoningEffort::Off => None,
-            }
-        });
+        let effort_override =
+            dispatch
+                .runtime_control
+                .as_ref()
+                .and_then(|rc| match rc.reasoning_effort {
+                    ReasoningEffort::Low => Some("low"),
+                    ReasoningEffort::Medium => Some("medium"),
+                    ReasoningEffort::High => Some("high"),
+                    ReasoningEffort::Max => Some("xhigh"),
+                    ReasoningEffort::Auto | ReasoningEffort::Off => None,
+                });
 
         let mut lines = BufReader::new(stdout).lines();
         let mut output_buf = String::new();
@@ -2247,6 +2248,11 @@ where
     let mut current_delay_ms = initial_delay_ms;
     let mut consecutive_retries: u32 = 0;
 
+    let mut work = Work {
+        ledger: khora_client::recovery::Ledger::open(&config.node_id)
+            .map_err(|_| AdapterError::Config("node_recovery_lock"))?,
+        ..Work::default()
+    };
     let mut cached_meta = CachedNodeMeta::default();
     tokio::pin!(shutdown);
 
@@ -2256,6 +2262,7 @@ where
             &config,
             Arc::clone(&backend),
             &mut cached_meta,
+            &mut work,
             &mut handshake_succeeded,
             shutdown.as_mut(),
         )
@@ -2310,10 +2317,22 @@ where
     }
 }
 
+#[derive(Default)]
+struct Work {
+    ledger: khora_client::recovery::Ledger,
+    active_meta: Option<ActiveTurnMeta>,
+    active_chunk_rx: Option<mpsc::UnboundedReceiver<BackendChunk>>,
+    active_done_rx: Option<oneshot::Receiver<Result<BackendOutput, AdapterError>>>,
+    pending_dispatches: VecDeque<TurnDispatchPayload>,
+    pending_upgrade: Option<upgrade::UpgradePlan>,
+    probation_done: bool,
+}
+
 async fn run_adapter_session<B, S>(
     config: &AdapterConfig,
     backend: Arc<B>,
     cached_meta: &mut CachedNodeMeta,
+    work: &mut Work,
     handshake_succeeded: &mut bool,
     mut shutdown: Pin<&mut S>,
 ) -> Result<AdapterSessionEnd, AdapterError>
@@ -2321,6 +2340,15 @@ where
     B: ExternalBackend + 'static,
     S: Future<Output = ()> + Send,
 {
+    let Work {
+        ledger,
+        active_meta,
+        active_chunk_rx,
+        active_done_rx,
+        pending_dispatches,
+        pending_upgrade,
+        probation_done,
+    } = work;
     let mut req = config
         .hub_ws_url
         .as_str()
@@ -2330,10 +2358,10 @@ where
         .map_err(|_| AdapterError::Config("KHORA_TOKEN"))?;
     req.headers_mut().insert("authorization", auth_header);
 
-    let (ws_stream, _) = tokio::select! {
+    let (ws_stream, relay) = tokio::select! {
         biased;
         _ = shutdown.as_mut() => return Ok(AdapterSessionEnd::Shutdown),
-        res = tokio_tungstenite::connect_async(req) => res.map_err(map_ws_connect_error)?,
+        res = khora_client::recovery::connect(req) => res.map_err(map_ws_connect_error)?,
     };
     let (mut ws_tx, mut ws_rx) = ws_stream.split();
 
@@ -2345,14 +2373,21 @@ where
         &mut seq,
         OpCode::NodeRegister,
         None,
-        &RegisterPayload {
-            node_id: config.node_id.clone(),
-            node_kind: NodeKind::ExternalAdapter,
-            cached_meta_version: cached_meta.meta_version,
-            local_tools: config.local_tools.clone(),
-            quota_ratio: config.quota_ratio,
-            load_ratio: config.load_ratio,
-            security_policy: config.security_policy.clone(),
+        &khora_client::recovery::Registration {
+            in_flight_turn_ids: active_meta
+                .iter()
+                .map(|t| t.turn_id.as_str())
+                .chain(pending_dispatches.iter().map(|t| t.turn_id.as_str()))
+                .collect(),
+            base: RegisterPayload {
+                node_id: config.node_id.clone(),
+                node_kind: NodeKind::ExternalAdapter,
+                cached_meta_version: cached_meta.meta_version,
+                local_tools: config.local_tools.clone(),
+                quota_ratio: config.quota_ratio,
+                load_ratio: config.load_ratio,
+                security_policy: config.security_policy.clone(),
+            },
         },
     )
     .await?;
@@ -2361,9 +2396,18 @@ where
     let welcome = tokio::select! {
         biased;
         _ = shutdown.as_mut() => return Ok(AdapterSessionEnd::Shutdown),
-        res = await_welcome(&mut ws_tx, &mut ws_rx, reg_seq) => res?,
+        res = tokio::time::timeout(
+            khora_client::recovery::IO_LIMIT,
+            await_welcome(&mut ws_tx, &mut ws_rx, reg_seq),
+        ) => res.map_err(|_| AdapterError::Closed)??,
     };
-    *handshake_succeeded = true;
+    if welcome.base.node_id != config.node_id {
+        return Err(AdapterError::Protocol(ErrCode::PermissionDenied));
+    }
+    // Never cancel a running worker from this advisory list. Only discard work not yet started.
+    pending_dispatches.retain(|d| !welcome.stale_turn_ids.contains(&d.turn_id));
+    let welcome = welcome.base;
+
     let mut current_state = welcome.lifecycle_state;
     cached_meta.meta_version = welcome.meta_version;
     cached_meta.feature_flags = welcome.feature_flags;
@@ -2379,26 +2423,70 @@ where
     cached_meta.tool_stubs = welcome.tool_stubs;
     cached_meta.heartbeat_interval_sec = welcome.heartbeat_interval_sec;
 
-    upgrade::confirm_post_upgrade_health();
-
     let hub_http_base = resolve_hub_http_base_url(Some(&config.hub_ws_url))
         .unwrap_or_else(|| derive_hub_http_url(&config.hub_ws_url));
-    let bootstrap = upgrade::report_runtime_bootstrap(
-        &hub_http_base,
-        &config.node_id,
-        &config.token,
-        detect_initial_active_model(),
-    )
-    .await
-    .unwrap_or_default();
-
+    let client = khora_client::recovery::http_builder(relay.as_deref())
+        .map_err(|_| AdapterError::Config("KHORA_HUB_PROXY"))?
+        .timeout(Duration::from_secs(4))
+        .build()
+        .map_err(|_| AdapterError::Config("http_client"))?;
+    let mut deferred = VecDeque::new();
+    let marker =
+        env::var_os(upgrade::HEALTH_MARKER_ENV).filter(|v| !v.is_empty() && !*probation_done);
+    let mut bootstrap = upgrade::RuntimeInfoBootstrap::default();
+    for round in 0..if marker.is_some() { 2 } else { 1 } {
+        if round > 0 {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        }
+        let report = upgrade::report_runtime_bootstrap(
+            &client,
+            marker.is_some(),
+            &hub_http_base,
+            &config.node_id,
+            &config.token,
+            detect_initial_active_model(),
+        )
+        .await;
+        if marker.is_some() {
+            bootstrap = report.ok_or(AdapterError::Closed)?;
+            let sent = send_frame(
+                &mut ws_tx,
+                &mut seq,
+                OpCode::NodeHeartbeat,
+                None,
+                &HeartbeatPayload {
+                    node_id: config.node_id.clone(),
+                    lifecycle_state: current_state,
+                    quota_ratio: config.quota_ratio,
+                    load_ratio: config.load_ratio,
+                },
+            )
+            .await?;
+            wait_for_health_ack(&mut ws_rx, &mut deferred, sent, &config.node_id).await?;
+            if !upgrade::mcp_probe(&client, &hub_http_base, &config.token).await {
+                return Err(AdapterError::Closed);
+            }
+        } else {
+            bootstrap = report.unwrap_or_default();
+        }
+    }
+    if let Some(path) = marker {
+        upgrade::confirm_post_upgrade_health(std::path::Path::new(&path))
+            .await
+            .map_err(|_| AdapterError::Config("handover_accept"))?;
+        *probation_done = true;
+    }
+    *handshake_succeeded = true;
+    let mut ws_rx = futures_util::stream::iter(deferred).chain(ws_rx);
     let mut current_policy = bootstrap.adapter_policy.clone().unwrap_or(AdapterPolicy {
         upgrade_policy: UpgradePolicy::IdleAuto,
         allow_source_build_fallback: Some(true),
         ..AdapterPolicy::default()
     });
-    let mut pending_upgrade: Option<upgrade::UpgradePlan> =
-        if bootstrap.upgrade_available && current_policy.upgrade_policy == UpgradePolicy::IdleAuto {
+    if pending_upgrade.is_none() {
+        *pending_upgrade = if bootstrap.upgrade_available
+            && current_policy.upgrade_policy == UpgradePolicy::IdleAuto
+        {
             bootstrap.latest_release.as_ref().map(|h| {
                 upgrade::UpgradePlan::from_release_hint(
                     h,
@@ -2408,7 +2496,7 @@ where
         } else {
             None
         };
-
+    }
     let effective_sync = LocalSyncConfig::apply_cloud_policy(
         config.local_sync.as_ref(),
         &current_policy,
@@ -2433,65 +2521,58 @@ where
     heartbeat_ticker.set_missed_tick_behavior(MissedTickBehavior::Delay);
     heartbeat_ticker.reset();
 
-    let mut active_meta: Option<ActiveTurnMeta> = None;
-    let mut active_chunk_rx: Option<mpsc::UnboundedReceiver<BackendChunk>> = None;
-    let mut active_done_rx: Option<oneshot::Receiver<Result<BackendOutput, AdapterError>>> = None;
-    let mut pending_dispatches: VecDeque<TurnDispatchPayload> = VecDeque::new();
+    let mut link = khora_client::recovery::Link::default();
+    for done in ledger.pending.values() {
+        let id = send_frame(&mut ws_tx, &mut seq, OpCode::TurnDone, None, done).await?;
+        link.receipts.insert(id, done.turn_id.clone());
+    }
+    if active_meta.is_some() {
+        current_state = LifecycleState::Busy;
+    }
 
+    let mut preparing: Option<BackendFuture<'_, Result<upgrade::PreparedHandover, String>>> = None;
+    let mut staged = None;
     loop {
         if active_meta.is_none()
-            && pending_dispatches.is_empty()
-            && let Some(plan) = pending_upgrade.take()
+            && let Some(next_dispatch) = pending_dispatches.front().cloned()
         {
-            let already_same = !plan.force
-                && plan.target_version.as_deref() == Some(upgrade::adapter_version());
-            if !already_same
-                && let Ok(handover) = upgrade::prepare_upgrade(
-                    &hub_http_base,
-                    &config.node_id,
-                    &config.token,
-                    &plan,
-                )
-                .await
-            {
-                if let Ok(offline_seq) = send_frame(
-                    &mut ws_tx,
-                    &mut seq,
-                    OpCode::NodeStateChange,
-                    None,
-                    &StateChangePayload {
-                        node_id: config.node_id.clone(),
-                        space_id: None,
-                        prev_state: current_state,
-                        next_state: LifecycleState::Offline,
-                        reason_code: ReasonCode::GracefulDisconnect,
-                        turn_id: None,
-                    },
-                )
-                .await
-                {
-                    await_ack_best_effort(&mut ws_rx, offline_seq).await;
-                }
-                let _ = ws_tx.send(Message::Close(None)).await;
-                let _ = ws_tx.flush().await;
-                match upgrade::supervise_handover_with_rollback(
-                    &handover,
-                    &hub_http_base,
-                    &config.node_id,
-                    &config.token,
-                )
-                .await
-                {
-                    upgrade::HandoverOutcome::SucceededExitNow => {
-                        return Ok(AdapterSessionEnd::UpgradedExit);
-                    }
-                    upgrade::HandoverOutcome::RolledBackContinue => {
-                        return Ok(AdapterSessionEnd::Disconnected);
-                    }
-                }
+            let mut next_dispatch = next_dispatch;
+            if next_dispatch.security_policy.is_none() {
+                next_dispatch.security_policy = cached_meta.security_policy.clone();
             }
+            let started = start_turn(
+                &mut ws_tx,
+                &mut seq,
+                &config.node_id,
+                &mut current_state,
+                cached_meta,
+                Arc::clone(&backend),
+                next_dispatch,
+            )
+            .await?;
+            *active_meta = Some(started.meta);
+            *active_chunk_rx = Some(started.chunk_rx);
+            *active_done_rx = Some(started.done_rx);
+            pending_dispatches.pop_front();
         }
-
+        let idle = active_meta.is_none()
+            && current_state == LifecycleState::Idle
+            && ledger.pending.is_empty()
+            && pending_dispatches.is_empty();
+        if idle
+            && preparing.is_none()
+            && staged.is_none()
+            && let Some(plan) = pending_upgrade.clone()
+            && (plan.force || plan.target_version.as_deref() != Some(upgrade::adapter_version()))
+        {
+            let base = &hub_http_base;
+            let http = &client;
+            let relay = relay.as_deref();
+            preparing = Some(Box::pin(async move {
+                upgrade::prepare_upgrade(base, &config.node_id, &config.token, &plan, relay, http)
+                    .await
+            }));
+        }
         let poll_chunks = active_chunk_rx.is_some();
         let has_active_turn = active_done_rx.is_some();
 
@@ -2527,7 +2608,7 @@ where
                 return Ok(AdapterSessionEnd::Shutdown);
             }
 
-            maybe_chunk = recv_opt_chunk(&mut active_chunk_rx), if poll_chunks => {
+            maybe_chunk = recv_opt_chunk(active_chunk_rx), if poll_chunks => {
                 match maybe_chunk {
                     Some(chunk) => {
                         if let Some(meta) = active_meta.as_ref() {
@@ -2546,14 +2627,35 @@ where
                         }
                     }
                     None => {
-                        active_chunk_rx = None;
+                        *active_chunk_rx = None;
                     }
                 }
             }
 
-            done_res = recv_opt_done(&mut active_done_rx), if has_active_turn => {
-                active_done_rx = None;
+            done_res = recv_opt_done(active_done_rx), if has_active_turn => {
+                *active_done_rx = None;
                 if let Some(finished) = active_meta.take() {
+                    let outcome = match done_res {
+                        Ok(Ok(out)) => out,
+                        Ok(Err(_)) | Err(_) => BackendOutput {
+                            status_code: ErrCode::InternalError as u16,
+                            output: String::new(),
+                            usage: UsageStats::default(),
+                        },
+                    };
+
+                    let quota_blocked =
+                        outcome.status_code != 0 && is_quota_or_balance_error(&outcome.output);
+
+                    // 3. Send op=204 TurnDone with output + UsageStats.
+                    let done = TurnDonePayload {
+                        turn_id: finished.turn_id.clone(),
+                        status_code: outcome.status_code,
+                        output: outcome.output,
+                        usage: outcome.usage,
+                        phases: Vec::new(),
+                    };
+                    ledger.pending.insert(done.turn_id.clone(), done.clone());
                     // Drain any remaining buffered chunks strictly before sending op=204.
                     if let Some(mut chunk_rx) = active_chunk_rx.take() {
                         while let Ok(chunk) = chunk_rx.try_recv() {
@@ -2572,33 +2674,8 @@ where
                         }
                     }
 
-                    let outcome = match done_res {
-                        Ok(Ok(out)) => out,
-                        Ok(Err(_)) | Err(_) => BackendOutput {
-                            status_code: ErrCode::InternalError as u16,
-                            output: String::new(),
-                            usage: UsageStats::default(),
-                        },
-                    };
-
-                    let quota_blocked =
-                        outcome.status_code != 0 && is_quota_or_balance_error(&outcome.output);
-
-                    // 3. Send op=204 TurnDone with output + UsageStats.
-                    send_frame(
-                        &mut ws_tx,
-                        &mut seq,
-                        OpCode::TurnDone,
-                        None,
-                        &TurnDonePayload {
-                            turn_id: finished.turn_id.clone(),
-                            status_code: outcome.status_code,
-                            output: outcome.output,
-                            usage: outcome.usage,
-                            phases: Vec::new(),
-                        },
-                    )
-                    .await?;
+                    let sent = send_frame(&mut ws_tx, &mut seq, OpCode::TurnDone, None, &done).await?;
+                    link.receipts.insert(sent, done.turn_id);
 
                     // 4. Transition Busy(3) -> Blocked(4, QuotaExhausted) on 402/billing exhaustion,
                     // otherwise Busy(3) -> Idle(2) via op=104 (reason_code=Normal(0)).
@@ -2627,27 +2704,14 @@ where
                     if let Some(ref bridge) = sync_bridge {
                         let _ = bridge.sync_once(&config.node_id, &config.token).await;
                     }
-
-                    if let Some(next_dispatch) = pending_dispatches.pop_front() {
-                        let started = start_turn(
-                            &mut ws_tx,
-                            &mut seq,
-                            &config.node_id,
-                            &mut current_state,
-                            cached_meta,
-                            Arc::clone(&backend),
-                            next_dispatch,
-                        )
-                        .await?;
-                        active_meta = Some(started.meta);
-                        active_chunk_rx = Some(started.chunk_rx);
-                        active_done_rx = Some(started.done_rx);
-                    }
                 }
             }
 
             _ = heartbeat_ticker.tick() => {
-                send_frame(
+                if link.expired() {
+                    return Err(AdapterError::Closed);
+                }
+                let sent = send_frame(
                     &mut ws_tx,
                     &mut seq,
                     OpCode::NodeHeartbeat,
@@ -2660,6 +2724,7 @@ where
                     },
                 )
                 .await?;
+                link.sent(sent);
             }
 
             _ = async {
@@ -2676,9 +2741,6 @@ where
 
             maybe_frame = ws_rx.next() => {
                 let Some(frame_res) = maybe_frame else {
-                    if let Some(meta) = active_meta.take() {
-                        meta.handle.abort();
-                    }
                     return Ok(AdapterSessionEnd::Disconnected);
                 };
                 let msg = frame_res.map_err(|err| AdapterError::WebSocket(err.to_string()))?;
@@ -2689,31 +2751,43 @@ where
                         match env.op {
                             OpCode::TurnDispatch => {
                                 let mut dispatch: TurnDispatchPayload =
-                                    serde_json::from_value(env.p).map_err(|err| {
-                                        AdapterError::Serialization(err.to_string())
-                                    })?;
+                                    serde_json::from_value(env.p)
+                                        .map_err(|err| AdapterError::Serialization(err.to_string()))?;
                                 if dispatch.security_policy.is_none() {
                                     dispatch.security_policy = cached_meta.security_policy.clone();
                                 }
                                 if dispatch.runtime_control.is_none() {
                                     dispatch.runtime_control = cached_meta.runtime_control.clone();
                                 }
-                                if active_meta.is_none() {
-                                    let started = start_turn(
-                                        &mut ws_tx,
-                                        &mut seq,
-                                        &config.node_id,
-                                        &mut current_state,
-                                        cached_meta,
-                                        Arc::clone(&backend),
-                                        dispatch,
-                                    )
-                                    .await?;
-                                    active_meta = Some(started.meta);
-                                    active_chunk_rx = Some(started.chunk_rx);
-                                    active_done_rx = Some(started.done_rx);
-                                } else {
-                                    pending_dispatches.push_back(dispatch);
+                                match ledger
+                                    .claim(&dispatch.turn_id)
+                                    .map_err(|_| AdapterError::Config("turn_journal"))?
+                                {
+                                    khora_client::recovery::Claim::New => {
+                                        pending_dispatches.push_back(dispatch)
+                                    }
+                                    khora_client::recovery::Claim::Duplicate => continue,
+                                    khora_client::recovery::Claim::Uncertain => {
+                                        eprintln!(
+                                            "turn_outcome_unknown: manual reconciliation required"
+                                        );
+                                        send_frame(
+                                            &mut ws_tx,
+                                            &mut seq,
+                                            OpCode::NodeStateChange,
+                                            None,
+                                            &StateChangePayload {
+                                                node_id: config.node_id.clone(),
+                                                space_id: Some(dispatch.space_id),
+                                                prev_state: current_state,
+                                                next_state: LifecycleState::Blocked,
+                                                reason_code: ReasonCode::ApprovalRequired,
+                                                turn_id: Some(dispatch.turn_id),
+                                            },
+                                        )
+                                        .await?;
+                                        current_state = LifecycleState::Blocked;
+                                    }
                                 }
                             }
                             OpCode::NodeMetaSync => {
@@ -2773,7 +2847,8 @@ where
                                                 &config.hub_ws_url,
                                                 &config.node_id,
                                             );
-                                            sync_bridge = next_cfg.clone().map(LocalWorkspaceBridge::new);
+                                            sync_bridge =
+                                                next_cfg.clone().map(LocalWorkspaceBridge::new);
                                             periodic_sync_ticker = build_sync_ticker(
                                                 sync_bridge.is_some(),
                                                 next_cfg.as_ref().map_or(0, |s| s.sync_interval_sec),
@@ -2787,9 +2862,8 @@ where
                                     }
                                     "sync_now" => {
                                         if let Some(ref bridge) = sync_bridge {
-                                            let _ = bridge
-                                                .sync_once(&config.node_id, &config.token)
-                                                .await;
+                                            let _ =
+                                                bridge.sync_once(&config.node_id, &config.token).await;
                                         }
                                     }
                                     "upgrade" => {
@@ -2800,12 +2874,21 @@ where
                                         if let Some(fb) = current_policy.allow_source_build_fallback {
                                             plan.allow_source_build = plan.allow_source_build && fb;
                                         }
-                                        pending_upgrade = Some(plan);
+                                        if pending_upgrade.as_ref() != Some(&plan) {
+                                            preparing = None;
+                                            staged = None;
+                                            *pending_upgrade = Some(plan);
+                                        }
                                     }
                                     _ => {}
                                 }
                             }
-                            OpCode::Ack | OpCode::Error => {}
+                            OpCode::Ack => {
+                                if let Ok(ack) = serde_json::from_value::<AckPayload>(env.p) {
+                                    link.ack(ledger, env.ref_seq, &config.node_id, &ack)
+                                        .map_err(|_| AdapterError::Config("turn_journal"))?;
+                                }
+                            }
                             _ => {}
                         }
                     }
@@ -2816,16 +2899,132 @@ where
                             .map_err(|err| AdapterError::WebSocket(err.to_string()))?;
                     }
                     Message::Close(_) => {
-                        if let Some(meta) = active_meta.take() {
-                            meta.handle.abort();
-                        }
                         return Ok(AdapterSessionEnd::Disconnected);
                     }
                     Message::Binary(_) | Message::Pong(_) | Message::Frame(_) => {}
                 }
             }
+            result = async {
+                match preparing.as_mut() {
+                    Some(future) => future.await,
+                    None => std::future::pending().await,
+                }
+            }, if preparing.is_some() => {
+                preparing = None;
+                staged = result.ok();
+                if staged.is_none() {
+                    *pending_upgrade = None;
+                }
+            }
+            _ = std::future::ready(()), if idle && staged.is_some() => {
+                let Some(handover) = staged.take() else {
+                    continue;
+                };
+                let offline_seq = send_frame(
+                    &mut ws_tx,
+                    &mut seq,
+                    OpCode::NodeStateChange,
+                    None,
+                    &StateChangePayload {
+                        node_id: config.node_id.clone(),
+                        space_id: None,
+                        prev_state: current_state,
+                        next_state: LifecycleState::Offline,
+                        reason_code: ReasonCode::GracefulDisconnect,
+                        turn_id: None,
+                    },
+                )
+                .await?;
+                // Refuse replacement if the Hub sent more work before acknowledging Offline.
+                let mut raced = VecDeque::new();
+                wait_for_health_ack(&mut ws_rx, &mut raced, offline_seq, &config.node_id).await?;
+                if !raced.is_empty() {
+                    for frame in raced {
+                        if let Ok(Message::Text(text)) = frame
+                            && let Ok(env) = serde_json::from_str::<Envelope>(text.as_str())
+                            && env.op == OpCode::TurnDispatch
+                        {
+                            let dispatch: TurnDispatchPayload = serde_json::from_value(env.p)
+                                .map_err(|err| AdapterError::Serialization(err.to_string()))?;
+                            match ledger.claim(&dispatch.turn_id).map_err(|_| AdapterError::Config("turn_journal"))? {
+                                khora_client::recovery::Claim::New => pending_dispatches.push_back(dispatch),
+                                khora_client::recovery::Claim::Duplicate => {}
+                                khora_client::recovery::Claim::Uncertain => return Err(AdapterError::Config("turn_outcome_unknown")),
+                            }
+                        }
+                    }
+                    return Err(AdapterError::Closed);
+                }
+                *pending_upgrade = None;
+                let _ = timeout(Duration::from_secs(1), ws_tx.send(Message::Close(None))).await;
+                if handover.install().is_err() {
+                    return Err(AdapterError::Closed);
+                }
+                ledger.release();
+                match upgrade::supervise_handover_with_rollback(
+                    &handover,
+                    &hub_http_base,
+                    &config.node_id,
+                    &config.token,
+                    &client,
+                )
+                .await
+                {
+                    upgrade::HandoverOutcome::SucceededExitNow => {
+                        return Ok(AdapterSessionEnd::UpgradedExit);
+                    }
+                    upgrade::HandoverOutcome::RecoveryRequired => {
+                        return Err(AdapterError::Config("rollback_failed"));
+                    }
+                    upgrade::HandoverOutcome::RolledBackContinue => {
+                        ledger
+                            .acquire()
+                            .map_err(|_| AdapterError::Config("node_recovery_lock"))?;
+                        return Ok(AdapterSessionEnd::Disconnected);
+                    }
+                }
+            }
+
         }
     }
+}
+
+async fn wait_for_health_ack<Rx>(
+    rx: &mut Rx,
+    deferred: &mut VecDeque<Result<Message, tokio_tungstenite::tungstenite::Error>>,
+    sent: u64,
+    node: &str,
+) -> Result<(), AdapterError>
+where
+    Rx: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
+{
+    timeout(Duration::from_secs(4), async {
+        while let Some(Ok(msg)) = rx.next().await {
+            if let Message::Text(text) = &msg
+                && let Ok(env) = serde_json::from_str::<Envelope>(text.as_str())
+                && env.ref_seq == Some(sent)
+                && matches!(env.op, OpCode::Ack | OpCode::Error)
+            {
+                return if env.op == OpCode::Ack
+                    && serde_json::from_value::<AckPayload>(env.p)
+                        .is_ok_and(|a| a.node_id.as_deref() == Some(node) && a.status_code == 0)
+                {
+                    Ok(())
+                } else {
+                    Err(AdapterError::Closed)
+                };
+            }
+            if deferred.len() >= 256 || matches!(msg, Message::Close(_)) {
+                break;
+            }
+            if matches!(msg, Message::Text(_)) {
+                deferred.push_back(Ok(msg));
+            }
+        }
+        Err(AdapterError::Closed)
+    })
+    .await
+    .map_err(|_| AdapterError::Closed)?
 }
 
 fn build_sync_ticker(has_bridge: bool, interval_sec: u64) -> Option<Interval> {
@@ -2936,7 +3135,7 @@ async fn await_welcome<Tx, Rx>(
     ws_tx: &mut Tx,
     ws_rx: &mut Rx,
     expected_ref_seq: u64,
-) -> Result<WelcomePayload, AdapterError>
+) -> Result<khora_client::recovery::Welcome, AdapterError>
 where
     Tx: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
     Rx: StreamExt<Item = Result<Message, tokio_tungstenite::tungstenite::Error>> + Unpin,
@@ -2947,8 +3146,10 @@ where
             Message::Text(text) => {
                 let env: Envelope = serde_json::from_str(text.as_str())
                     .map_err(|err| AdapterError::Serialization(err.to_string()))?;
-                if env.op == OpCode::NodeWelcome {
-                    let welcome: WelcomePayload = serde_json::from_value(env.p)
+                if env.op == OpCode::NodeWelcome
+                    && env.ref_seq.is_none_or(|r| r == expected_ref_seq)
+                {
+                    let welcome: khora_client::recovery::Welcome = serde_json::from_value(env.p)
                         .map_err(|err| AdapterError::Serialization(err.to_string()))?;
                     return Ok(welcome);
                 }
@@ -3014,10 +3215,13 @@ where
     };
     let wire =
         serde_json::to_string(&env).map_err(|err| AdapterError::Serialization(err.to_string()))?;
-    ws_tx
-        .send(Message::Text(wire.into()))
-        .await
-        .map_err(|err| AdapterError::WebSocket(err.to_string()))?;
+    tokio::time::timeout(
+        khora_client::recovery::IO_LIMIT,
+        ws_tx.send(Message::Text(wire.into())),
+    )
+    .await
+    .map_err(|_| AdapterError::Closed)?
+    .map_err(|err| AdapterError::WebSocket(err.to_string()))?;
     Ok(current_seq)
 }
 
@@ -3308,7 +3512,7 @@ mod tests {
                                     samples: vec![],
                                 })
                             };
-                            let welcome = WelcomePayload {
+                            let welcome = khora_proto::WelcomePayload {
                                 node_id: reg.node_id,
                                 lifecycle_state: LifecycleState::Idle,
                                 meta_version: 7,

@@ -506,6 +506,9 @@ fn is_sensory_or_noise_text(ev: &EventLogRecord, text: &str) -> bool {
 }
 
 fn extract_event_snippet(ev: &EventLogRecord) -> Option<String> {
+    if ev.actor_id.starts_with("sys_") || ev.payload.get("service_kind").is_some() {
+        return None;
+    }
     match ev.op {
         OpCode::TurnDone => {
             let text = ev

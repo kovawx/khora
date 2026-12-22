@@ -820,6 +820,7 @@ version = "0.1.0"
 dependencies = [
  "axum",
  "futures-util",
+ "khora-client",
  "khora-core",
  "khora-discovery",
  "khora-proto",
@@ -862,6 +863,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sha2",
  "tokio",
  "tokio-tungstenite",
 ]
@@ -907,6 +909,7 @@ dependencies = [
  "axum",
  "clap",
  "futures-util",
+ "khora-client",
  "khora-core",
  "khora-discovery",
  "khora-proto",

@@ -41,9 +41,12 @@ import {
   type WorldArtifactItem,
   type WorldDigestSnapshot,
 } from '../worldSkins';
+import { KhoraRestClient } from '../khoraClient';
 
 interface GoalsViewProps {
   mode: ConsoleMode;
+  hubUrl?: string;
+  token?: string;
   goals: GoalWithSubtasks[];
   nodes: NodeMeta[];
   spaces: Space[];
@@ -78,6 +81,8 @@ interface GoalsViewProps {
 
 export function GoalsView({
   mode,
+  hubUrl,
+  token,
   goals,
   nodes,
   spaces,
@@ -113,6 +118,43 @@ export function GoalsView({
   const [replayIndex, setReplayIndex] = useState<number>(0);
   const [replayPlaying, setReplayPlaying] = useState<boolean>(false);
   const [exportCopied, setExportCopied] = useState<boolean>(false);
+  const [subtaskActionBusy, setSubtaskActionBusy] = useState<string | null>(null);
+  const [subtaskActionMsg, setSubtaskActionMsg] = useState<string | null>(null);
+
+  const handleSubtaskRetry = async (subtaskId: string) => {
+    if (!hubUrl || !token) return;
+    setSubtaskActionBusy(subtaskId);
+    setSubtaskActionMsg(null);
+    try {
+      const client = new KhoraRestClient(hubUrl, token);
+      await client.retryFailedSubtask(subtaskId, 1, 'Admin granted +1 retry from Console');
+      setSubtaskActionMsg(`已为子任务 ${subtaskId} 增加 +1 次重试并重新入队调度。`);
+      await onRefreshGoals();
+    } catch (err) {
+      setSubtaskActionMsg(err instanceof Error ? `重试失败：${err.message}` : '重试失败');
+    } finally {
+      setSubtaskActionBusy(null);
+    }
+  };
+
+  const handleSubtaskAcceptOverride = async (subtaskId: string) => {
+    if (!hubUrl || !token) return;
+    setSubtaskActionBusy(subtaskId);
+    setSubtaskActionMsg(null);
+    try {
+      const client = new KhoraRestClient(hubUrl, token);
+      await client.acceptSubtaskOverride(
+        subtaskId,
+        'Admin accepted current deliverable and unblocked downstream DAG',
+      );
+      setSubtaskActionMsg(`已采纳子任务 ${subtaskId} 当前成果并标记通过，下游依赖任务已解锁。`);
+      await onRefreshGoals();
+    } catch (err) {
+      setSubtaskActionMsg(err instanceof Error ? `放行失败：${err.message}` : '放行失败');
+    } finally {
+      setSubtaskActionBusy(null);
+    }
+  };
 
   const [selectedGoalId, setSelectedGoalId] = useState<string>(goals[0]?.goal.goal_id ?? '');
   const [refreshing, setRefreshing] = useState(false);
@@ -616,6 +658,81 @@ export function GoalsView({
             </section>
           ) : (
             <>
+              {/* Executive Narrative Hero Card */}
+              {(() => {
+                const rows = worldDigest.consumption.by_node ?? [];
+                const agentRows = rows.filter(
+                  (r) => !((r as { is_system_service?: boolean }).is_system_service || r.node_id.startsWith('sys_')),
+                );
+                const sysRows = rows.filter(
+                  (r) => Boolean((r as { is_system_service?: boolean }).is_system_service || r.node_id.startsWith('sys_')),
+                );
+                const sortedAgents = [...agentRows].sort((a, b) => b.turns - a.turns || b.spent_tokens - a.spent_tokens);
+                const topAgent = sortedAgents[0];
+                const topLabel = topAgent
+                  ? ((topAgent as { display_name?: string | null }).display_name || topAgent.node_id)
+                  : null;
+                const activeAgentCnt = agentRows.filter((r) => r.turns > 0).length;
+                const jevCalls = sysRows.reduce((acc, r) => acc + r.turns, 0);
+                const jevTokens = sysRows.reduce((acc, r) => acc + r.spent_tokens, 0);
+                const highlightCnt = worldDigest.recent_highlights?.length ?? 0;
+                return (
+                  <section
+                    className="card"
+                    style={{
+                      background:
+                        'linear-gradient(135deg, rgba(14,165,233,0.09) 0%, rgba(139,92,246,0.08) 100%)',
+                      border: '1px solid rgba(56,189,248,0.3)',
+                    }}
+                  >
+                    <div
+                      style={{
+                        display: 'flex',
+                        justifyContent: 'space-between',
+                        alignItems: 'center',
+                        flexWrap: 'wrap',
+                        gap: 8,
+                        marginBottom: 8,
+                      }}
+                    >
+                      <div style={{ fontWeight: 800, fontSize: 14 }}>
+                        📰 过去 {worldDigest.window_hours} 小时 · 世界执行简报
+                      </div>
+                      <span
+                        className={`badge ${worldDigest.autonomy_paused ? 'tone-amber' : 'tone-emerald'}`}
+                        style={{ fontSize: 11 }}
+                      >
+                        {worldDigest.autonomy_paused ? '⏸ 自治已暂停' : '🟢 无人值守运行中'}
+                      </span>
+                    </div>
+                    <div style={{ fontSize: 13, lineHeight: 1.7, color: 'var(--text-primary)' }}>
+                      过去 <strong>{worldDigest.window_hours} 小时</strong>内，共有{' '}
+                      <strong>{activeAgentCnt}</strong> 位角色保持活跃，累计完成{' '}
+                      <strong>{worldDigest.consumption.total_turns}</strong> 轮执行、消耗{' '}
+                      <strong>{worldDigest.consumption.total_spent_tokens.toLocaleString()}</strong> tokens
+                      {worldDigest.consumption.total_cost_usd > 0
+                        ? `（预估费用 $${worldDigest.consumption.total_cost_usd.toFixed(4)}）`
+                        : ''}
+                      {topLabel && topAgent.turns > 0
+                        ? `；其中最活跃的是「${topLabel}」（${topAgent.turns} 回合）`
+                        : ''}
+                      。
+                      {jevCalls > 0 && (
+                        <>
+                          {' '}
+                          引擎决策大脑（JEV）共介入 <strong>{jevCalls}</strong> 次快速裁决（{jevTokens.toLocaleString()} tok）。
+                        </>
+                      )}{' '}
+                      当前累计交付目标 <strong>{worldDigest.goals.completed}</strong> 个
+                      {worldDigest.goals.active > 0 ? `（另有 ${worldDigest.goals.active} 个进行中）` : ''}
+                      ，沉淀共享产物 <strong>{worldDigest.stats.artifacts ?? worldArtifacts.length}</strong> 份、人设演化{' '}
+                      <strong>{worldDigest.stats.evolutions}</strong> 次、精选动态{' '}
+                      <strong>{highlightCnt}</strong> 条。
+                    </div>
+                  </section>
+                );
+              })()}
+
               {/* 4 KPI Summary Cards */}
               <div
                 style={{
@@ -667,6 +784,92 @@ export function GoalsView({
                 </div>
               </div>
 
+              {/* Goal Progress Overview inside Digest */}
+              {worldDigest.goals.items.length > 0 && (
+                <section className="card">
+                  <div className="card-header">
+                    <div>
+                      <div className="card-title">🎯 目标交付进度一览</div>
+                      <div className="card-subtitle">
+                        展示进行中与近期已交付的无人值守目标及其子任务完成度
+                      </div>
+                    </div>
+                    <span className="badge tone-neutral mono">
+                      {worldDigest.goals.items.length} 项
+                    </span>
+                  </div>
+                  <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
+                    {[...worldDigest.goals.items]
+                      .sort((a, b) => b.updated_at - a.updated_at)
+                      .slice(0, 6)
+                      .map((g) => {
+                        const pct =
+                          g.subtask_total > 0
+                            ? Math.round((g.subtask_done / g.subtask_total) * 100)
+                            : g.status === 2
+                              ? 100
+                              : 0;
+                        const statusLabel =
+                          g.status === 2 ? '✅ 已完成' : g.status === 3 ? '❌ 失败' : '⚡ 进行中';
+                        const tone =
+                          g.status === 2 ? 'tone-emerald' : g.status === 3 ? 'tone-rose' : 'tone-cyan';
+                        return (
+                          <div
+                            key={g.goal_id}
+                            style={{
+                              padding: '9px 12px',
+                              borderRadius: 9,
+                              background: 'var(--bg-surface-subtle)',
+                              border: '1px solid var(--border-subtle)',
+                              display: 'flex',
+                              flexDirection: 'column',
+                              gap: 5,
+                            }}
+                          >
+                            <div
+                              style={{
+                                display: 'flex',
+                                justifyContent: 'space-between',
+                                alignItems: 'center',
+                                gap: 8,
+                                flexWrap: 'wrap',
+                              }}
+                            >
+                              <span style={{ fontWeight: 700, fontSize: 12.5 }}>
+                                {g.objective.length > 88 ? `${g.objective.slice(0, 88)}…` : g.objective}
+                              </span>
+                              <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
+                                <span className={`badge ${tone}`} style={{ fontSize: 10.5 }}>
+                                  {statusLabel}
+                                </span>
+                                <span className="mono muted" style={{ fontSize: 11 }}>
+                                  {g.subtask_done}/{g.subtask_total} ({pct}%)
+                                </span>
+                              </div>
+                            </div>
+                            <div
+                              style={{
+                                height: 5,
+                                borderRadius: 999,
+                                background: 'var(--bg-input)',
+                                overflow: 'hidden',
+                              }}
+                            >
+                              <div
+                                style={{
+                                  width: `${pct}%`,
+                                  height: '100%',
+                                  background: g.status === 2 ? '#10b981' : '#0ea5e9',
+                                }}
+                              />
+                            </div>
+                          </div>
+                        );
+                      })}
+                  </div>
+                </section>
+              )}
+
               {/* Per-Node Local CLI Consumption Ledger */}
               <section className="card">
                 <div className="card-header">
@@ -695,8 +898,18 @@ export function GoalsView({
                       }}
                     >
                       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: 8 }}>
-                        <span className="mono" style={{ fontWeight: 700, fontSize: 13 }}>
-                          {row.node_id}
+                        <span style={{ fontWeight: 700, fontSize: 13, display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          {row.node_id === 'sys_decision_engine'
+                            ? '🧠 决策引擎 (JEV)'
+                            : (row as { display_name?: string | null }).display_name || row.node_id}
+                          <span className="mono muted" style={{ fontSize: 11, fontWeight: 400 }}>
+                            {row.node_id}
+                          </span>
+                          {((row as { is_system_service?: boolean }).is_system_service || row.node_id.startsWith('sys_')) && (
+                            <span className="badge tone-indigo" style={{ fontSize: 10 }}>
+                              ⚙️ 引擎服务 · 非 Agent
+                            </span>
+                          )}
                           {row.budget_exhausted && (
                             <span className="badge tone-rose" style={{ marginLeft: 6, fontSize: 10 }}>
                               日预算已熔断
@@ -855,13 +1068,14 @@ export function GoalsView({
                   <div className="pill-row">
                     {[
                       { id: 'all', label: '全部' },
-                      { id: 'world_interact', label: '物件交互' },
-                      { id: 'artifact_put', label: '产物交付' },
+                      { id: 'turn_completed', label: '💬 对话与工作' },
+                      { id: 'subtask_progress', label: '📌 进度汇报' },
+                      { id: 'artifact_put', label: '📦 产物交付' },
+                      { id: 'persona_evolution', label: '✨ 人设演化' },
+                      { id: 'inner_thought', label: '💭 内心独白' },
                       { id: 'self_organize_assign', label: '自组织派单' },
-                      { id: 'late_bind_verifier', label: '补派验收' },
-                      { id: 'goal_auto_plan', label: '目标拆解' },
+                      { id: 'world_interact', label: '物件交互' },
                       { id: 'world_law', label: '动力学法则' },
-                      { id: 'persona_evolution', label: '人设演化' },
                     ].map((opt) => (
                       <button
                         key={opt.id}
@@ -1577,9 +1791,61 @@ export function GoalsView({
                         交付摘要：<span className="mono">{st.result_summary}</span>
                       </div>
                     )}
+
+                    {mode === 'live' &&
+                      hubUrl &&
+                      token &&
+                      (st.status === 5 || st.status === 3) && (
+                        <div
+                          style={{
+                            display: 'flex',
+                            gap: 6,
+                            flexWrap: 'wrap',
+                            marginTop: 4,
+                            paddingTop: 6,
+                            borderTop: '1px dashed var(--border-subtle)',
+                          }}
+                        >
+                          {st.status === 5 && (
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              disabled={subtaskActionBusy === st.subtask_id}
+                              onClick={() => void handleSubtaskRetry(st.subtask_id)}
+                              title="增加 +1 次重试额度并重新唤醒父目标调度"
+                            >
+                              <RefreshCw size={11} /> +1 重试继续
+                            </button>
+                          )}
+                          <button
+                            type="button"
+                            className="btn btn-xs btn-primary"
+                            disabled={subtaskActionBusy === st.subtask_id}
+                            onClick={() => void handleSubtaskAcceptOverride(st.subtask_id)}
+                            title="管理员采纳当前补丁/成果直接标记通过，并立即解锁下游依赖子任务"
+                          >
+                            <CheckCircle2 size={11} /> 采纳当前成果并放行
+                          </button>
+                        </div>
+                      )}
                   </div>
                 );
               })}
+            </div>
+          )}
+
+          {subtaskActionMsg && (
+            <div
+              style={{
+                padding: '6px 10px',
+                borderRadius: 8,
+                marginBottom: 10,
+                fontSize: 12,
+                background: 'rgba(14,165,233,0.1)',
+                border: '1px solid rgba(14,165,233,0.35)',
+              }}
+            >
+              {subtaskActionMsg}
             </div>
           )}
 

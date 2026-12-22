@@ -317,13 +317,35 @@ export function AgentRecordsView({
     });
   }, [memoryCards, node.node_id, nodeSpaceIds]);
 
+  const isPerceptionOrMonologue407 = (rec: NodeRecordItem): boolean => {
+    if (rec.op !== 407) return false;
+    const kind = asString(rec.payload.trajectory_kind, 'stimulus');
+    return (
+      kind === 'stimulus' ||
+      kind === 'inner_thought' ||
+      kind === 'step_aside' ||
+      kind === 'world_interact' ||
+      kind === 'agent_action'
+    );
+  };
+
+  const extractThinkingMonologueText = (rec: NodeRecordItem): string => {
+    if (rec.op !== 204) return '';
+    return extractPhases(rec.payload)
+      .filter((p) => p.phase_code === 1 && p.content.trim().length > 0)
+      .map((p) => p.content.trim())
+      .join('\n\n');
+  };
+
   const categoryCounts = useMemo(() => {
     let trajectory = 0;
     let thinking = streamingMessages.length;
     let tools = 0;
     let activity = 0;
     for (const rec of mergedRecords) {
-      if (rec.op === 407) trajectory++;
+      const isSensory407 = isPerceptionOrMonologue407(rec);
+      const hasTurnMonologue = rec.op === 204 && extractThinkingMonologueText(rec).length > 0;
+      if (isSensory407 || hasTurnMonologue) trajectory++;
       const nonOutputPhases =
         rec.op === 204 ? extractPhases(rec.payload).filter((p) => p.phase_code !== 0) : [];
       if (rec.op === 204 && nonOutputPhases.length > 0) thinking++;
@@ -336,7 +358,7 @@ export function AgentRecordsView({
       ) {
         tools++;
       }
-      if (rec.op === 104 || rec.op === 105) activity++;
+      if (rec.op === 104 || rec.op === 105 || (rec.op === 407 && !isSensory407)) activity++;
     }
     const meaningfulAll = mergedRecords.filter(
       (rec) => rec.op !== 104 && rec.op !== 105 && rec.op !== 403,
@@ -355,6 +377,7 @@ export function AgentRecordsView({
 
   const filteredRecords = useMemo(() => {
     return mergedRecords.filter((rec) => {
+      const isSensory407 = isPerceptionOrMonologue407(rec);
       const nonOutputPhases =
         rec.op === 204 ? extractPhases(rec.payload).filter((p) => p.phase_code !== 0) : [];
       if (category === 'all') {
@@ -362,7 +385,8 @@ export function AgentRecordsView({
         // in the default overview so real work, tool calls, and approvals stay front-and-center.
         if (rec.op === 104 || rec.op === 105 || rec.op === 403) return false;
       } else if (category === 'trajectory') {
-        if (rec.op !== 407) return false;
+        const hasTurnMonologue = rec.op === 204 && extractThinkingMonologueText(rec).length > 0;
+        if (!isSensory407 && !hasTurnMonologue) return false;
       } else if (category === 'thinking') {
         if (rec.op !== 204 || nonOutputPhases.length === 0) return false;
       } else if (category === 'tools') {
@@ -370,7 +394,7 @@ export function AgentRecordsView({
         const hasToolPhase = rec.op === 204 && nonOutputPhases.some((p) => p.phase_code === 2);
         if (!isToolOp && !hasToolPhase) return false;
       } else if (category === 'activity') {
-        if (rec.op !== 104 && rec.op !== 105) return false;
+        if (rec.op !== 104 && rec.op !== 105 && !(rec.op === 407 && !isSensory407)) return false;
       } else if (category === 'memory') {
         return false;
       }
@@ -957,6 +981,82 @@ export function AgentRecordsView({
 
               // 1. TURN & THINKING CARD (op === 204)
               if (rec.op === 204) {
+                // In the Perception & Monologue tab, surface the turn's real inner reasoning
+                // directly as a zero-extra-token monologue card.
+                if (category === 'trajectory') {
+                  const monologueText = extractThinkingMonologueText(rec);
+                  if (monologueText) {
+                    const isLong = monologueText.length > 260;
+                    const expanded = Boolean(expandedPhases[`mono_${rec.event_id}`]);
+                    const visibleText =
+                      isLong && !expanded
+                        ? `${monologueText.slice(0, 260)}…`
+                        : monologueText;
+                    const turnId = asString(rec.payload.turn_id);
+                    return (
+                      <div key={rec.event_id} className="traj-item">
+                        <span className="traj-dot dot-violet" aria-hidden="true" />
+                        <article className="records-card records-traj-card kind-inner-thought">
+                          <div className="records-card-head">
+                            <div className="records-card-head-left">
+                              <span className="badge tone-violet">💭 思考独白（零额外消耗）</span>
+                              {turnId && (
+                                <span className="badge tone-neutral mono">{turnId}</span>
+                              )}
+                              {showRawCodes && (
+                                <span className="records-code-hint mono">op=204·p1</span>
+                              )}
+                            </div>
+                            <div className="records-card-head-right">
+                              <span className="records-time mono">
+                                <Clock size={10} />
+                                {formatRecordTime(rec.ts)}
+                              </span>
+                              <button
+                                type="button"
+                                className="records-mini-icon-btn"
+                                onClick={() => handleCopyText(rec.event_id, monologueText)}
+                                title="复制思考独白"
+                              >
+                                {copiedId === rec.event_id ? (
+                                  <Check size={11} />
+                                ) : (
+                                  <Copy size={11} />
+                                )}
+                              </button>
+                            </div>
+                          </div>
+                          <blockquote
+                            className="traj-thought-quote"
+                            style={{ whiteSpace: 'pre-wrap' }}
+                          >
+                            “{visibleText}”
+                          </blockquote>
+                          {isLong && (
+                            <div className="records-json-wrap">
+                              <button
+                                type="button"
+                                className="records-json-toggle"
+                                onClick={() => togglePhases(`mono_${rec.event_id}`)}
+                              >
+                                {expanded ? (
+                                  <ChevronDown size={11} />
+                                ) : (
+                                  <ChevronRight size={11} />
+                                )}
+                                <span>
+                                  {expanded
+                                    ? '收起完整独白'
+                                    : `展开完整独白（共 ${monologueText.length} 字）`}
+                                </span>
+                              </button>
+                            </div>
+                          )}
+                        </article>
+                      </div>
+                    );
+                  }
+                }
                 const p = rec.payload;
                 const statusCode = asNumber(p.status_code, 0);
                 const output = asString(p.output);

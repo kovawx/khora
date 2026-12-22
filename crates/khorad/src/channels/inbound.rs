@@ -363,9 +363,30 @@ pub fn parse_bot_command(raw: &str) -> BotCommand {
     }
 
     if let Some(rest) = text.strip_prefix('@') {
-        let mut parts = rest.splitn(2, char::is_whitespace);
+        let is_sep = |c: char| {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    ',' | ':'
+                        | ';'
+                        | '!'
+                        | '?'
+                        | '\u{ff0c}'
+                        | '\u{ff1a}'
+                        | '\u{3001}'
+                        | '\u{ff1b}'
+                        | '\u{3002}'
+                        | '\u{ff01}'
+                        | '\u{ff1f}'
+                )
+        };
+        let mut parts = rest.splitn(2, is_sep);
         let target = parts.next().unwrap_or("").trim();
-        let body = parts.next().unwrap_or("").trim();
+        let body = parts
+            .next()
+            .unwrap_or("")
+            .trim_start_matches(is_sep)
+            .trim();
         if !target.is_empty() && !body.is_empty() {
             return BotCommand::Chat {
                 target_node: Some(target.to_string()),
@@ -380,8 +401,9 @@ pub fn parse_bot_command(raw: &str) -> BotCommand {
     }
 }
 
-/// Resolves a short alias (e.g. `codex`, `gemini`, `alice`) dynamically against live registered
-/// node IDs without hardcoding any environment-specific node names.
+/// Resolves a short alias, display name, or model hint (e.g. `codex`, `gpt`, `gemini`, or a
+/// node's self-evolved `display_name`) dynamically against live registered nodes without
+/// hardcoding any environment-specific node names.
 #[must_use]
 pub fn resolve_live_node_id(state: &HubState, raw: &str) -> String {
     let trimmed = raw.trim();
@@ -391,23 +413,75 @@ pub fn resolve_live_node_id(state: &HubState, raw: &str) -> String {
     let Ok(nodes) = state.engine().list_nodes() else {
         return trimmed.to_string();
     };
-    let lower = trimmed.to_ascii_lowercase();
-    if let Some(exact) = nodes
+    let lower = trimmed.to_lowercase();
+    let active: Vec<_> = nodes
+        .into_iter()
+        .filter(|n| n.lifecycle_state != LifecycleState::Offboarded)
+        .collect();
+
+    // 1. Exact node_id match
+    if let Some(exact) = active
         .iter()
-        .find(|n| n.node_id.eq_ignore_ascii_case(&lower))
+        .find(|n| n.node_id.eq_ignore_ascii_case(trimmed))
     {
         return exact.node_id.clone();
     }
-    let matches: Vec<&str> = nodes
+    // 2. Exact canonical display_name match (supports Unicode/CJK nicknames)
+    let display_names: Vec<(String, String)> = active
+        .iter()
+        .filter_map(|n| {
+            state
+                .engine()
+                .get_node_display_name(&n.node_id)
+                .map(|dn| (n.node_id.clone(), dn))
+        })
+        .collect();
+    if let Some((nid, _)) = display_names
+        .iter()
+        .find(|(_, dn)| dn.to_lowercase() == lower)
+    {
+        return nid.clone();
+    }
+    // 3. Unique substring match on node_id
+    let id_matches: Vec<&str> = active
+        .iter()
+        .filter(|n| n.node_id.to_lowercase().contains(&lower))
+        .map(|n| n.node_id.as_str())
+        .collect();
+    if id_matches.len() == 1 {
+        return id_matches[0].to_string();
+    }
+    // 4. Unique substring match on display_name or active/override model (e.g. @gpt -> gpt-6.3-astra)
+    let alias_matches: Vec<&str> = active
         .iter()
         .filter(|n| {
-            n.lifecycle_state != LifecycleState::Offboarded
-                && n.node_id.to_ascii_lowercase().contains(&lower)
+            let dn_hit = display_names
+                .iter()
+                .find(|(nid, _)| nid == &n.node_id)
+                .is_some_and(|(_, dn)| dn.to_lowercase().contains(&lower));
+            let model_hit = n
+                .runtime_control
+                .as_ref()
+                .and_then(|rc| rc.active_model.as_deref().or(rc.model_override.as_deref()))
+                .is_some_and(|m| m.to_lowercase().contains(&lower));
+            dn_hit || model_hit
         })
         .map(|n| n.node_id.as_str())
         .collect();
-    if matches.len() == 1 {
-        return matches[0].to_string();
+    if alias_matches.len() == 1 {
+        return alias_matches[0].to_string();
+    }
+    // 5. Unique substring match in the opening 60 chars of essence (fallback for legacy nicknames)
+    let essence_matches: Vec<&str> = active
+        .iter()
+        .filter(|n| {
+            let head: String = n.core_payload.essence.chars().take(60).collect();
+            head.to_lowercase().contains(&lower)
+        })
+        .map(|n| n.node_id.as_str())
+        .collect();
+    if essence_matches.len() == 1 {
+        return essence_matches[0].to_string();
     }
     trimmed.to_string()
 }
@@ -677,11 +751,17 @@ pub async fn execute_inbound_message_with_progress(
                         .map(|raw| resolve_live_node_id(state, raw))
                 });
 
+            let hint_space_id =
+                resolve_engine_space_id(state, msg.explicit_space_id.as_deref(), None);
             let mut jev_picked: Option<String> = None;
             if explicit_target.is_none()
-                && let Some(route) =
-                    crate::decision::decide_inbound_route(state, &msg_text, msg.attachments.len())
-                        .await
+                && let Some(route) = crate::decision::decide_inbound_route(
+                    state,
+                    Some(&hint_space_id),
+                    &msg_text,
+                    msg.attachments.len(),
+                )
+                .await
             {
                 if route.intent == "world_status" && route.intent_confidence >= 0.80 {
                     return InboundReply {
@@ -997,6 +1077,20 @@ mod tests {
             BotCommand::Chat {
                 target_node: Some("alpha".to_string()),
                 content: "inspect logs".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_bot_command("@gpt\u{ff0c}your name is dragon"),
+            BotCommand::Chat {
+                target_node: Some("gpt".to_string()),
+                content: "your name is dragon".to_string(),
+            }
+        );
+        assert_eq!(
+            parse_bot_command("@alpha\u{ff1a}check build"),
+            BotCommand::Chat {
+                target_node: Some("alpha".to_string()),
+                content: "check build".to_string(),
             }
         );
         assert_eq!(
