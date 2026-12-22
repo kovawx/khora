@@ -70,6 +70,7 @@ const AGENT_PALETTE = [
 
 function agentColor(nodeId: string, index: number): string {
   const lower = nodeId.toLowerCase();
+  if (lower.startsWith('sys_') || lower.includes('decision_engine')) return '#8b5cf6';
   if (lower.includes('deepseek')) return '#6366f1';
   if (lower.includes('gemini')) return '#10b981';
   if (lower.includes('codex') || lower.includes('gpt')) return '#f59e0b';
@@ -282,6 +283,8 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
 
   const displayName = useCallback(
     (nodeId: string): string => {
+      if (nodeId === 'sys_decision_engine') return '决策引擎 (JEV)';
+      if (nodeId.startsWith('sys_')) return `引擎服务 (${nodeId})`;
       const binding = avatarBindings[nodeId];
       if (binding?.display_name?.trim()) return binding.display_name.trim();
       const meta = nodes.find((n) => n.node_id === nodeId);
@@ -1139,6 +1142,7 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
               >
                 {nodeSummaries.map((n) => {
                   const color = nodeColorMap[n.node_id] ?? '#6366f1';
+                  const isSysService = Boolean(n.is_system_service || n.node_id.startsWith('sys_'));
                   const st = lifecycleLabel(n.lifecycle_state);
                   const isBusy = busyNodeId === n.node_id;
                   const isEditing = editingBudgetNode === n.node_id;
@@ -1186,13 +1190,15 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                               background: 'none',
                               border: 'none',
                               padding: 0,
-                              cursor: onOpenNodeInspector ? 'pointer' : 'default',
+                              cursor: !isSysService && onOpenNodeInspector ? 'pointer' : 'default',
                               fontWeight: 700,
                               fontSize: 13.5,
                               color: 'var(--text-primary)',
                             }}
-                            onClick={() => onOpenNodeInspector?.(n.node_id)}
-                            title="点击查看该员工详情"
+                            onClick={() => {
+                              if (!isSysService) onOpenNodeInspector?.(n.node_id);
+                            }}
+                            title={isSysService ? '引擎内置基础设施服务（非 Agent 节点），计入总成本消耗' : '点击查看该员工详情'}
                           >
                             {displayName(n.node_id)}
                           </button>
@@ -1212,51 +1218,64 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                               {n.model_override || n.active_model}
                             </span>
                           )}
-                          {(() => {
-                            const eff = effortBadgeInfo(n.reasoning_effort ?? 0);
-                            return (
-                              <span
-                                className={`badge ${eff.tone}`}
-                                style={{ fontSize: 10 }}
-                                title="默认思考强度（高强度适合干活，轻聊会自动降级）"
-                              >
-                                🧠 {eff.label}
-                              </span>
-                            );
-                          })()}
+                          {!isSysService &&
+                            (() => {
+                              const eff = effortBadgeInfo(n.reasoning_effort ?? 0);
+                              return (
+                                <span
+                                  className={`badge ${eff.tone}`}
+                                  style={{ fontSize: 10 }}
+                                  title="默认思考强度（高强度适合干活，轻聊会自动降级）"
+                                >
+                                  🧠 {eff.label}
+                                </span>
+                              );
+                            })()}
                         </div>
                         <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                          <span className={`badge ${st.tone}`} style={{ fontSize: 10 }}>
-                            {st.text}
-                          </span>
-                          {(() => {
-                            const w = n.dispatch_weight ?? 100;
-                            const label =
-                              w === 0
-                                ? '仅人工 · 0'
-                                : w <= 50
-                                  ? `轻载 · ${w}`
-                                  : w >= 130
-                                    ? `主力 · ${w}`
-                                    : `常规 · ${w}`;
-                            const tone =
-                              w === 0
-                                ? 'tone-slate'
-                                : w <= 50
-                                  ? 'tone-amber'
-                                  : w >= 130
-                                    ? 'tone-indigo'
-                                    : 'tone-slate';
-                            return (
-                              <span
-                                className={`badge ${tone}`}
-                                style={{ fontSize: 10 }}
-                                title="自主巡检、任务自动指派与独立交叉验收的派单权重（0=仅人工/显式，15=轻辅助，100=常规，160=主力）"
-                              >
-                                {label}
+                          {isSysService ? (
+                            <span
+                              className="badge tone-indigo"
+                              style={{ fontSize: 10 }}
+                              title="引擎级系统服务，不属于员工 Agent，但计入世界总 Token 与费用成本"
+                            >
+                              ⚙️ 引擎服务 · 非 Agent
+                            </span>
+                          ) : (
+                            <>
+                              <span className={`badge ${st.tone}`} style={{ fontSize: 10 }}>
+                                {st.text}
                               </span>
-                            );
-                          })()}
+                              {(() => {
+                                const w = n.dispatch_weight ?? 100;
+                                const label =
+                                  w === 0
+                                    ? '仅人工 · 0'
+                                    : w <= 50
+                                      ? `轻载 · ${w}`
+                                      : w >= 130
+                                        ? `主力 · ${w}`
+                                        : `常规 · ${w}`;
+                                const tone =
+                                  w === 0
+                                    ? 'tone-slate'
+                                    : w <= 50
+                                      ? 'tone-amber'
+                                      : w >= 130
+                                        ? 'tone-indigo'
+                                        : 'tone-slate';
+                                return (
+                                  <span
+                                    className={`badge ${tone}`}
+                                    style={{ fontSize: 10 }}
+                                    title="自主巡检、任务自动指派与独立交叉验收的派单权重（0=仅人工/显式，15=轻辅助，100=常规，160=主力）"
+                                  >
+                                    {label}
+                                  </span>
+                                );
+                              })()}
+                            </>
+                          )}
                           {n.budget_exhausted && (
                             <span className="badge tone-rose" style={{ fontSize: 10 }}>
                               ⛔ 已熔断
@@ -1360,7 +1379,7 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                       </div>
 
                       {/* Dispatch priority selector (1-click workload balancing) */}
-                      {onUpdateDispatchWeight && (
+                      {!isSysService && onUpdateDispatchWeight && (
                         <div
                           style={{
                             display: 'flex',
@@ -1409,7 +1428,7 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                           marginTop: 2,
                         }}
                       >
-                        {n.lifecycle_state === 4 && onRecoverNode && (
+                        {!isSysService && n.lifecycle_state === 4 && onRecoverNode && (
                           <button
                             type="button"
                             className="btn btn-sm btn-primary"
@@ -1420,7 +1439,7 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                             {isBusy ? '恢复中...' : '🔄 恢复入池（无需重启）'}
                           </button>
                         )}
-                        {n.budget_exhausted && (
+                        {!isSysService && n.budget_exhausted && (
                           <button
                             type="button"
                             className="btn btn-sm btn-primary"
@@ -1431,7 +1450,7 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                             {isBusy ? '处理中...' : '🔓 解除今日熔断（保留计数）'}
                           </button>
                         )}
-                        {n.budget_overridden_today && (
+                        {!isSysService && n.budget_overridden_today && (
                           <button
                             type="button"
                             className="btn btn-sm"
@@ -1442,7 +1461,7 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                             {isBusy ? '处理中...' : '🔒 恢复熔断限制'}
                           </button>
                         )}
-                        {!isEditing ? (
+                        {!isSysService && (!isEditing ? (
                           <button
                             type="button"
                             className="btn btn-sm"
@@ -1516,7 +1535,7 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                               取消
                             </button>
                           </div>
-                        )}
+                        ))}
                         {onUpdatePricing && editingPricingNode !== n.node_id && (
                           <button
                             type="button"
@@ -1543,7 +1562,7 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                             💲 {n.pricing_configured ? '调整单价' : '配置单价'}
                           </button>
                         )}
-                        {onUpdateRuntimeControl && editingRuntimeNode !== n.node_id && (
+                        {!isSysService && onUpdateRuntimeControl && editingRuntimeNode !== n.node_id && (
                           <button
                             type="button"
                             className="btn btn-sm"
@@ -1559,7 +1578,7 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                             🧠 调整模型与强度
                           </button>
                         )}
-                        {onUpdateRuntimeControl && editingRuntimeNode === n.node_id && (
+                        {!isSysService && onUpdateRuntimeControl && editingRuntimeNode === n.node_id && (
                           <div
                             style={{
                               width: '100%',

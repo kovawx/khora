@@ -9,7 +9,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use khora_memory::{
     DecayConfig, EmbeddingProvider, MemoryStore, OpenAiCompatConsolidator, OpenAiCompatEmbedder,
-    RuleConsolidator, SleepConsolidator, SqliteMemoryStore, estimate_tokens,
+    RuleConsolidator, SleepConsolidator, SqliteMemoryStore, StoragePruneReport,
+    StorageRetentionPolicy, StorageStats, estimate_tokens,
 };
 use khora_proto::{
     ApprovalDecision, ApprovalDecisionPayload, ApprovalPendingPayload, ApprovalTimeoutAction,
@@ -46,6 +47,103 @@ use crate::{ToolGateDecision, collect_triggered_hints, evaluate_tool_gate};
 
 /// Default node heartbeat interval advertised in `op=102`.
 pub const DEFAULT_HEARTBEAT_INTERVAL_SEC: u32 = 30;
+
+/// Reserved actor identifier for engine-level System One (JEV) usage & cost telemetry.
+/// Never registered as an Agent node in `NodeRegistry`.
+pub const SYSTEM_DECISION_ENGINE_ACTOR_ID: &str = "sys_decision_engine";
+
+/// Engine-owned external document namespace for canonical node identities (`display_name`, etc.).
+pub const WORLD_IDENTITIES_EXT_NS: &str = "world.identities";
+
+/// Engine-owned external document namespace for dynamic observer tokens, guest passes, and renewals.
+pub const WORLD_ACCESS_EXT_NS: &str = "world.access";
+
+/// Engine-owned external document namespace for storage retention policies & last prune reports.
+pub const WORLD_RETENTION_EXT_NS: &str = "world.retention";
+
+/// Engine-owned external document namespace for per-goal budget caps and accumulated USD spend.
+pub const WORLD_GOAL_BUDGETS_EXT_NS: &str = "world.goal_budgets";
+
+/// Engine-owned external document namespace for non-blocking follow-up items filed during conditional verification.
+pub const WORLD_FOLLOWUPS_EXT_NS: &str = "world.followups";
+
+/// Non-blocking follow-up item recorded when a verifier approves a milestone with edge-case follow-ups
+/// (or when System One adjudicates a Round 2+ re-verification impasse so main-path delivery never deadlocks).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct GoalFollowupItem {
+    pub followup_id: String,
+    pub goal_id: String,
+    pub source_subtask_id: String,
+    pub filed_by: String,
+    pub summary: String,
+    #[serde(default)]
+    pub arbitrated_by: Option<String>,
+    #[serde(default)]
+    pub resolved: bool,
+    pub created_at: i64,
+}
+
+/// Per-goal cost guardrail configuration and live accumulated spend (`world.goal_budgets/<goal_id>`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct GoalBudgetState {
+    pub goal_id: String,
+    #[serde(default)]
+    pub soft_usd: f64,
+    #[serde(default)]
+    pub hard_usd: f64,
+    #[serde(default)]
+    pub spent_usd: f64,
+    #[serde(default)]
+    pub turns: u64,
+    #[serde(default)]
+    pub soft_alerted: bool,
+    #[serde(default)]
+    pub hard_paused: bool,
+    #[serde(default)]
+    pub updated_at: i64,
+}
+
+/// Engine-enforced sandbox rules for temporary external guest agent passes (`khg_*`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuestSandboxPolicy {
+    pub pass_id: String,
+    pub allowed_space_id: String,
+    pub max_turns_per_hour: u32,
+    pub expires_at: i64,
+    #[serde(default = "default_guest_allowed_tools")]
+    pub allowed_tools: Vec<String>,
+}
+
+/// Default safe tool allowlist for temporary external guest agents:
+/// allows observation, lobby conversation, expressions, inner monologue, public memory search,
+/// and self-display-name evolution; strictly blocks goals, schedules, human paging, skills,
+/// artifacts, handoffs, and world object mutations.
+#[must_use]
+pub fn default_guest_allowed_tools() -> Vec<String> {
+    vec![
+        WORLD_TOOL_WORLD_OBSERVE.to_string(),
+        WORLD_TOOL_SPEAK.to_string(),
+        WORLD_TOOL_EXPRESS_ACTION.to_string(),
+        WORLD_TOOL_INNER_THOUGHT.to_string(),
+        WORLD_TOOL_STEP_ASIDE.to_string(),
+        WORLD_TOOL_MEM_SEARCH.to_string(),
+        WORLD_TOOL_EVOLVE_SELF.to_string(),
+    ]
+}
+
+/// Minimum cooldown floor (seconds) for automated peer/same-zone sensory LLM wakes so
+/// active perception & monologues stay lightweight and never spam tokens.
+const MIN_LIGHT_SENSORY_COOLDOWN_SEC: u64 = 1_800;
+
+/// Maximum token budget for lightweight sensory reflex/monologue turns.
+const LIGHT_SENSORY_TOKEN_BUDGET: u64 = 600;
+
+/// Returns `true` when `actor_id` represents an engine-level infrastructure service
+/// (not an Agent node) tracked for token/USD cost accounting.
+#[must_use]
+pub fn is_system_service_actor(actor_id: &str) -> bool {
+    actor_id.starts_with("sys_")
+}
 
 /// Default hard recall token budget injected into `TurnDispatchPayload.recalled_cards`.
 pub const DEFAULT_RECALL_TOKEN_BUDGET: u32 = 1024;
@@ -409,6 +507,8 @@ pub struct HubEngine {
     recent_handoffs: Mutex<VecDeque<RecentHandoffEdge>>,
     handoff_reminder_cooldowns: Mutex<HashMap<String, i64>>,
     alerted_stalled_turns: Mutex<HashSet<String>>,
+    guest_policies: Mutex<HashMap<String, GuestSandboxPolicy>>,
+    guest_hourly_turns: Mutex<HashMap<String, (i64, u32)>>,
     supervisor: Arc<dyn EngineSupervisor>,
     autonomy_paused: AtomicBool,
     require_independent_verify: AtomicBool,
@@ -506,6 +606,8 @@ impl HubEngine {
             recent_handoffs: Mutex::new(VecDeque::new()),
             handoff_reminder_cooldowns: Mutex::new(HashMap::new()),
             alerted_stalled_turns: Mutex::new(HashSet::new()),
+            guest_policies: Mutex::new(HashMap::new()),
+            guest_hourly_turns: Mutex::new(HashMap::new()),
             supervisor: Arc::new(DeterministicSupervisor::new(
                 HANDOFF_LOOP_PAIR_THRESHOLD,
                 HANDOFF_LOOP_SPACE_THRESHOLD,
@@ -1266,6 +1368,105 @@ impl HubEngine {
         Ok(false)
     }
 
+    /// Returns live SQLite storage telemetry (file size, freelist, table row counts, top ext namespaces).
+    pub fn storage_stats(&self) -> Result<StorageStats, ErrCode> {
+        let store = self.lock_memory()?;
+        store.storage_stats()
+    }
+
+    /// Loads the persisted `StorageRetentionPolicy` from `world.retention/policy` (or defaults).
+    pub fn get_retention_policy(&self) -> StorageRetentionPolicy {
+        self.get_ext_doc(WORLD_RETENTION_EXT_NS, "policy")
+            .ok()
+            .and_then(|doc| serde_json::from_value::<StorageRetentionPolicy>(doc.data).ok())
+            .unwrap_or_default()
+    }
+
+    /// Persists an updated `StorageRetentionPolicy` into `world.retention/policy`.
+    pub fn set_retention_policy(
+        &self,
+        policy: StorageRetentionPolicy,
+        now_ts: i64,
+    ) -> Result<StorageRetentionPolicy, ErrCode> {
+        let data = serde_json::to_value(&policy).map_err(|_| ErrCode::InvalidPayload)?;
+        let _ = self.put_ext_doc(WORLD_RETENTION_EXT_NS, "policy", data, now_ts)?;
+        Ok(policy)
+    }
+
+    /// Runs a 0-Token storage retention & garbage-collection sweep using the active policy.
+    /// Automatically protects artifact keys linked to active (`InProgress` / `Active`) goals.
+    pub fn prune_storage(
+        &self,
+        now_ts: i64,
+        vacuum: bool,
+    ) -> Result<StoragePruneReport, ErrCode> {
+        let policy = self.get_retention_policy();
+        let mut protected_keys = HashSet::new();
+        {
+            let store = self.lock_memory()?;
+            if let Ok(goals) = store.list_goals(None) {
+                for g in goals.into_iter().filter(|g| g.status == GoalStatus::Active) {
+                    let gid = g.goal_id;
+                    if let Ok(docs) = store.list_ext_docs(WORLD_ARTIFACTS_EXT_NS) {
+                        for doc in docs {
+                            if doc.data.get("goal_id").and_then(Value::as_str) == Some(gid.as_str())
+                            {
+                                protected_keys.insert(doc.key);
+                            }
+                        }
+                    }
+                    if let Ok(docs) = store.list_ext_docs(WORLD_SUBTASK_PROGRESS_EXT_NS) {
+                        for doc in docs {
+                            if doc.data.get("goal_id").and_then(Value::as_str) == Some(gid.as_str())
+                            {
+                                protected_keys.insert(doc.key);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        let report = {
+            let mut store = self.lock_memory()?;
+            store.prune_storage(&policy, now_ts, &protected_keys, vacuum)?
+        };
+        if let Ok(val) = serde_json::to_value(&report) {
+            let _ = self.put_ext_doc(WORLD_RETENTION_EXT_NS, "last_report", val, now_ts);
+        }
+        Ok(report)
+    }
+
+    /// Permanently deletes a goal and all its subtasks.
+    /// Refuses deleting an `Active` goal unless `force == true`.
+    pub fn delete_goal(&self, goal_id: &str, force: bool) -> Result<bool, ErrCode> {
+        let store = self.lock_memory()?;
+        let Some(goal) = store.get_goal(goal_id)? else {
+            return Ok(false);
+        };
+        if goal.status == GoalStatus::Active && !force {
+            return Err(ErrCode::InvalidPayload);
+        }
+        store.delete_goal(goal_id)
+    }
+
+    /// Permanently removes a non-busy node (e.g. expired/deleted guest node or offboarded node)
+    /// from in-memory registries and SQLite persistence tables.
+    pub fn purge_node(&self, node_id: &str) -> Result<bool, ErrCode> {
+        if let Some(rec) = self.nodes.get_node(node_id)?
+            && rec.meta.lifecycle_state == LifecycleState::Busy
+        {
+            return Err(ErrCode::InvalidPayload);
+        }
+        self.remove_guest_policy(node_id);
+        let _ = self.set_node_display_name(node_id, None, 0);
+        let removed_mem = self.nodes.remove_node(node_id)?;
+        let removed_db = {
+            let store = self.lock_memory()?;
+            store.delete_node_state(node_id)?
+        };
+        Ok(removed_mem || removed_db)
+    }
+
     fn lock_memory(&self) -> Result<MutexGuard<'_, SqliteMemoryStore>, ErrCode> {
         self.memory.lock().map_err(|_| ErrCode::InternalError)
     }
@@ -1317,6 +1518,27 @@ impl HubEngine {
     ) -> Result<Vec<EventLogRecord>, ErrCode> {
         let store = self.lock_memory()?;
         store.poll_events(space_id, after_event_id, limit)
+    }
+
+    /// Loads the latest dialogue events (`ClientInput` & `TurnDone`) in chronological order,
+    /// excluding engine infrastructure service records (`sys_*`).
+    pub fn recent_dialogue_events(
+        &self,
+        space_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EventLogRecord>, ErrCode> {
+        let store = self.lock_memory()?;
+        store.load_recent_dialogue_events(space_id, limit)
+    }
+
+    /// Loads up to `limit` newest events since `since_ts` in chronological order.
+    pub fn recent_events_since(
+        &self,
+        since_ts: i64,
+        limit: usize,
+    ) -> Result<Vec<EventLogRecord>, ErrCode> {
+        let store = self.lock_memory()?;
+        store.load_events_since(since_ts, limit)
     }
 
     /// Queries node-scoped `event_log` records in reverse chronological (`seq_id DESC`) order.
@@ -1472,6 +1694,134 @@ impl HubEngine {
         Ok(pricing)
     }
 
+    /// Registers or updates an engine-enforced [`GuestSandboxPolicy`] for a guest node.
+    pub fn set_guest_policy(&self, node_id: &str, policy: GuestSandboxPolicy) {
+        if let Ok(mut map) = self.guest_policies.lock() {
+            map.insert(node_id.to_string(), policy);
+        }
+    }
+
+    /// Removes any guest sandbox policy bound to `node_id`.
+    pub fn remove_guest_policy(&self, node_id: &str) {
+        if let Ok(mut map) = self.guest_policies.lock() {
+            map.remove(node_id);
+        }
+    }
+
+    /// Returns the active [`GuestSandboxPolicy`] for `node_id`, if it is a guest node.
+    #[must_use]
+    pub fn get_guest_policy(&self, node_id: &str) -> Option<GuestSandboxPolicy> {
+        self.guest_policies
+            .lock()
+            .ok()
+            .and_then(|m| m.get(node_id).cloned())
+    }
+
+    /// Returns how many turns `node_id` has consumed in the current UTC hour bucket.
+    #[must_use]
+    pub fn guest_hourly_turns_used(&self, node_id: &str, now_ts: i64) -> u32 {
+        let hour_bucket = now_ts.div_euclid(3_600);
+        self.guest_hourly_turns
+            .lock()
+            .ok()
+            .and_then(|m| m.get(node_id).copied())
+            .filter(|(b, _)| *b == hour_bucket)
+            .map_or(0, |(_, count)| count)
+    }
+
+    /// Checks and consumes 1 turn from a guest node's hourly interaction quota.
+    pub fn consume_guest_turn_quota(&self, node_id: &str, now_ts: i64) -> Result<u32, ErrCode> {
+        let Some(policy) = self.get_guest_policy(node_id) else {
+            return Ok(0);
+        };
+        if policy.expires_at > 0 && now_ts >= policy.expires_at {
+            return Err(ErrCode::AuthInvalid);
+        }
+        if policy.max_turns_per_hour == 0 {
+            return Ok(0);
+        }
+        let hour_bucket = now_ts.div_euclid(3_600);
+        let mut map = self
+            .guest_hourly_turns
+            .lock()
+            .map_err(|_| ErrCode::InternalError)?;
+        let entry = map.entry(node_id.to_string()).or_insert((hour_bucket, 0));
+        if entry.0 != hour_bucket {
+            *entry = (hour_bucket, 0);
+        }
+        if entry.1 >= policy.max_turns_per_hour {
+            return Err(ErrCode::MaxTurnsExceeded);
+        }
+        entry.1 = entry.1.saturating_add(1);
+        Ok(entry.1)
+    }
+
+    /// Enforces engine-level guest sandbox rules on every native world tool invocation.
+    fn enforce_guest_tool_policy(
+        &self,
+        node_id: &str,
+        tool_id: &str,
+        active_space_id: Option<&str>,
+        args: &Value,
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
+        let Some(policy) = self.get_guest_policy(node_id) else {
+            return Ok(());
+        };
+        if policy.expires_at > 0 && now_ts >= policy.expires_at {
+            return Err(ErrCode::AuthInvalid);
+        }
+        if !policy.allowed_tools.iter().any(|t| t == tool_id) {
+            return Err(ErrCode::PermissionDenied);
+        }
+        let allowed_space = policy.allowed_space_id.trim();
+        let requested_space = args
+            .get("space_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .or(active_space_id);
+        match tool_id {
+            WORLD_TOOL_SPEAK | WORLD_TOOL_SPACE_POST => {
+                if let Some(sid) = requested_space
+                    && !allowed_space.is_empty()
+                    && sid != allowed_space
+                {
+                    return Err(ErrCode::PermissionDenied);
+                }
+                let _ = self.consume_guest_turn_quota(node_id, now_ts)?;
+            }
+            WORLD_TOOL_MOVE_SPACE | WORLD_TOOL_CONVENE_MEETING | WORLD_TOOL_DISMISS_MEETING => {
+                if let Some(sid) = requested_space
+                    && !allowed_space.is_empty()
+                    && sid != allowed_space
+                {
+                    return Err(ErrCode::PermissionDenied);
+                }
+            }
+            WORLD_TOOL_MEM_SEARCH => {
+                // Guests may only query Public (2) or their allowed guest space (1), never Private (0).
+                if let Some(scope_num) = args.get("mem_scope").and_then(Value::as_u64)
+                    && scope_num == 0
+                {
+                    return Err(ErrCode::MemScopeForbidden);
+                }
+                if let Some(sid) = args
+                    .get("space_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    && !allowed_space.is_empty()
+                    && sid != allowed_space
+                {
+                    return Err(ErrCode::MemScopeForbidden);
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     /// Returns a node's configured [`NodePricing`] rate card.
     pub fn get_node_pricing(&self, node_id: &str) -> Result<NodePricing, ErrCode> {
         let guard = self
@@ -1479,6 +1829,71 @@ impl HubEngine {
             .lock()
             .map_err(|_| ErrCode::InternalError)?;
         Ok(guard.get(node_id).cloned().unwrap_or_default())
+    }
+
+    /// Reads a node's canonical display name from `world.identities/default`, falling back
+    /// to legacy `ui.avatars/default` if present.
+    #[must_use]
+    pub fn get_node_display_name(&self, node_id: &str) -> Option<String> {
+        if let Ok(doc) = self.get_ext_doc(WORLD_IDENTITIES_EXT_NS, "default")
+            && let Some(name) = doc
+                .data
+                .get(node_id)
+                .and_then(|v| v.get("display_name").or(Some(v)))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return Some(name.to_string());
+        }
+        if let Ok(doc) = self.get_ext_doc("ui.avatars", "default")
+            && let Some(name) = doc
+                .data
+                .get(node_id)
+                .and_then(|v| v.get("display_name"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+        {
+            return Some(name.to_string());
+        }
+        None
+    }
+
+    /// Persists a node's canonical display name in `world.identities/default` and broadcasts
+    /// `op=406 ExtDocUpdated` so all frontends, IM channels, and routers reflect it immediately.
+    pub fn set_node_display_name(
+        &self,
+        node_id: &str,
+        display_name: Option<&str>,
+        now_ts: i64,
+    ) -> Result<Option<String>, ErrCode> {
+        if node_id.trim().is_empty() {
+            return Err(ErrCode::InvalidPayload);
+        }
+        let cleaned: Option<String> = display_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(64).collect());
+        let mut root = self
+            .get_ext_doc(WORLD_IDENTITIES_EXT_NS, "default")
+            .ok()
+            .and_then(|d| d.data.as_object().cloned())
+            .unwrap_or_default();
+        if let Some(ref name) = cleaned {
+            let mut entry = root
+                .get(node_id)
+                .and_then(Value::as_object)
+                .cloned()
+                .unwrap_or_default();
+            entry.insert("display_name".to_string(), json!(name));
+            entry.insert("updated_at".to_string(), json!(now_ts));
+            root.insert(node_id.to_string(), Value::Object(entry));
+        } else {
+            root.remove(node_id);
+        }
+        let _ = self.put_ext_doc(WORLD_IDENTITIES_EXT_NS, "default", Value::Object(root), now_ts)?;
+        Ok(cleaned)
     }
 
     /// Creates and persists a [`ScheduledTask`] with an explicit start time and responsible owner agent.
@@ -2479,13 +2894,72 @@ impl HubEngine {
                 continue;
             }
 
-            if subtasks.iter().any(|s| s.status == SubtaskStatus::Failed) {
-                goal.status = GoalStatus::Failed;
-                goal.updated_at = now_ts;
-                let mut store = self.lock_memory()?;
-                store.upsert_goal(&goal)?;
-                outcome.failed_goal_ids.push(goal.goal_id);
+            // Per-goal budget guardrail: if this goal has reached its hard USD cap, halt new
+            // dispatches and emit a single alert so one runaway goal never exhausts the daily budget.
+            let mut goal_budget = self.get_goal_budget(&goal.goal_id);
+            if goal_budget.hard_usd > 0.0 && goal_budget.spent_usd >= goal_budget.hard_usd {
+                if !goal_budget.hard_paused {
+                    goal_budget.hard_paused = true;
+                    goal_budget.updated_at = now_ts;
+                    let _ = self.save_goal_budget(&goal_budget, now_ts);
+                    self.events
+                        .publish_world_stimulus(WorldStimulusBroadcastPayload {
+                            event_id: self.next_event_id(),
+                            target_node_id: goal.created_by.clone(),
+                            source_node_id: Some(WORLD_RULE_ACTOR_ID.to_string()),
+                            stimulus_kind: None,
+                            trajectory_kind: "goal_budget_exceeded".to_string(),
+                            room_id: Some(goal.space_id.clone()),
+                            data: json!({
+                                "goal_id": goal.goal_id,
+                                "objective": goal.objective,
+                                "spent_usd": (goal_budget.spent_usd * 10_000.0).round() / 10_000.0,
+                                "hard_usd": goal_budget.hard_usd,
+                                "turns": goal_budget.turns,
+                            }),
+                        });
+                }
                 continue;
+            }
+
+            // DAG Fault Isolation: a single Failed subtask ONLY blocks subtasks that transitively
+            // depend on it. Independent parallel branches keep running to completion so one stuck
+            // branch never aborts partial delivery. Only mark the Goal Failed once zero runnable,
+            // running, or in-review subtasks remain.
+            let has_failed = subtasks.iter().any(|s| s.status == SubtaskStatus::Failed);
+            if has_failed {
+                let mut blocked_ids: HashSet<String> = subtasks
+                    .iter()
+                    .filter(|s| s.status == SubtaskStatus::Failed)
+                    .map(|s| s.subtask_id.clone())
+                    .collect();
+                let mut changed = true;
+                while changed {
+                    changed = false;
+                    for st in &subtasks {
+                        if !blocked_ids.contains(&st.subtask_id)
+                            && st.depends_on.iter().any(|d| blocked_ids.contains(d))
+                        {
+                            blocked_ids.insert(st.subtask_id.clone());
+                            changed = true;
+                        }
+                    }
+                }
+                let has_remaining_work = subtasks.iter().any(|s| {
+                    matches!(
+                        s.status,
+                        SubtaskStatus::Ready | SubtaskStatus::Running | SubtaskStatus::InReview
+                    ) || (s.status == SubtaskStatus::Pending
+                        && !blocked_ids.contains(&s.subtask_id))
+                });
+                if !has_remaining_work {
+                    goal.status = GoalStatus::Failed;
+                    goal.updated_at = now_ts;
+                    let mut store = self.lock_memory()?;
+                    store.upsert_goal(&goal)?;
+                    outcome.failed_goal_ids.push(goal.goal_id);
+                    continue;
+                }
             }
 
             if subtasks.iter().all(|s| s.status == SubtaskStatus::Done) {
@@ -3024,8 +3498,75 @@ impl HubEngine {
     }
 
     /// Records the independent verifier's decision (`approved = true/false`) on an `InReview (3)`
-    /// subtask: approves -> `Done (4)` + unlocks downstream DAG; rejects -> self-heals with
-    /// reviewer feedback (`retries += 1`, auto re-dispatch to owner) or fails Goal when exhausted.
+    /// Fetches a single persisted subtask by `subtask_id`.
+    pub fn get_subtask(&self, subtask_id: &str) -> Result<Option<SubtaskRecord>, ErrCode> {
+        let store = self.lock_memory()?;
+        store.get_subtask(subtask_id)
+    }
+
+    /// Lists non-blocking follow-up items recorded under `world.followups/<goal_id>`.
+    pub fn list_goal_followups(&self, goal_id: &str) -> Vec<GoalFollowupItem> {
+        self.get_ext_doc(WORLD_FOLLOWUPS_EXT_NS, goal_id)
+            .ok()
+            .and_then(|d| {
+                d.data
+                    .get("items")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value::<Vec<GoalFollowupItem>>(v).ok())
+            })
+            .unwrap_or_default()
+    }
+
+    /// Appends non-blocking follow-up items under `world.followups/<goal_id>` without blocking
+    /// the main Goal DAG.
+    pub fn record_goal_followups(
+        &self,
+        goal_id: &str,
+        source_subtask_id: &str,
+        filed_by: &str,
+        summaries: &[String],
+        arbitrated_by: Option<&str>,
+        now_ts: i64,
+    ) -> Result<Vec<GoalFollowupItem>, ErrCode> {
+        let cleaned: Vec<String> = summaries
+            .iter()
+            .map(|s| s.trim())
+            .filter(|s| !s.is_empty())
+            .map(|s| s.chars().take(600).collect::<String>())
+            .take(20)
+            .collect();
+        if cleaned.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut existing = self.list_goal_followups(goal_id);
+        let mut added = Vec::with_capacity(cleaned.len());
+        for summary in cleaned {
+            let item = GoalFollowupItem {
+                followup_id: format!("fu_{}", self.next_event_id()),
+                goal_id: goal_id.to_string(),
+                source_subtask_id: source_subtask_id.to_string(),
+                filed_by: filed_by.to_string(),
+                summary,
+                arbitrated_by: arbitrated_by.map(ToString::to_string),
+                resolved: false,
+                created_at: now_ts,
+            };
+            existing.push(item.clone());
+            added.push(item);
+        }
+        let _ = self.put_ext_doc(
+            WORLD_FOLLOWUPS_EXT_NS,
+            goal_id,
+            json!({ "items": existing, "updated_at": now_ts }),
+            now_ts,
+        )?;
+        Ok(added)
+    }
+
+    /// Verifier-only (or admin) decision for an `InReview (3)` subtask:
+    /// approves -> `Done (4)` + unlocks downstream DAG (and records optional non-blocking followups);
+    /// rejects -> self-heals with reviewer feedback (`retries += 1`, auto re-dispatch to owner)
+    /// or marks subtask `Failed` (emitting `subtask_blocked` stimulus while isolating parallel branches).
     pub fn verify_subtask(
         &self,
         verifier_id: &str,
@@ -3034,6 +3575,31 @@ impl HubEngine {
         feedback: String,
         now_ts: i64,
     ) -> Result<(SubtaskRecord, Vec<DispatchInstruction>), ErrCode> {
+        let (st, dispatches, _) = self.verify_subtask_with_followups(
+            verifier_id,
+            subtask_id,
+            approved,
+            feedback,
+            &[],
+            None,
+            now_ts,
+        )?;
+        Ok((st, dispatches))
+    }
+
+    /// Extended verifier decision supporting conditional approval (`approve_with_followups`):
+    /// marks the subtask `Done` to keep main-path delivery unblocked while persisting non-blocking
+    /// edge-case follow-up items under `world.followups/<goal_id>`.
+    pub fn verify_subtask_with_followups(
+        &self,
+        verifier_id: &str,
+        subtask_id: &str,
+        approved: bool,
+        feedback: String,
+        followups: &[String],
+        arbitrated_by: Option<&str>,
+        now_ts: i64,
+    ) -> Result<(SubtaskRecord, Vec<DispatchInstruction>, Vec<GoalFollowupItem>), ErrCode> {
         let mut st = {
             let store = self.lock_memory()?;
             store
@@ -3057,15 +3623,26 @@ impl HubEngine {
             if !feedback.trim().is_empty() {
                 st.last_feedback = Some(feedback);
             }
+            let recorded_followups = self
+                .record_goal_followups(
+                    &st.goal_id,
+                    &st.subtask_id,
+                    verifier_id,
+                    followups,
+                    arbitrated_by,
+                    now_ts,
+                )
+                .unwrap_or_default();
             {
                 let mut store = self.lock_memory()?;
                 store.upsert_subtask(&st)?;
             }
             let sweep = self.sweep_goal_boards(now_ts)?;
-            return Ok((st, sweep.dispatches));
+            return Ok((st, sweep.dispatches, recorded_followups));
         }
 
-        self.handle_subtask_failure_or_rejection(st, feedback, now_ts)
+        let (latest, dispatches) = self.handle_subtask_failure_or_rejection(st, feedback, now_ts)?;
+        Ok((latest, dispatches, Vec::new()))
     }
 
     fn handle_subtask_failure_or_rejection(
@@ -3083,6 +3660,27 @@ impl HubEngine {
             st.status = SubtaskStatus::Ready;
         } else {
             st.status = SubtaskStatus::Failed;
+            self.events
+                .publish_world_stimulus(WorldStimulusBroadcastPayload {
+                    event_id: self.next_event_id(),
+                    target_node_id: st
+                        .owner_node_id
+                        .clone()
+                        .unwrap_or_else(|| "admin".to_string()),
+                    source_node_id: Some(WORLD_RULE_ACTOR_ID.to_string()),
+                    stimulus_kind: None,
+                    trajectory_kind: "subtask_blocked".to_string(),
+                    room_id: Some(st.space_id.clone()),
+                    data: json!({
+                        "goal_id": st.goal_id,
+                        "subtask_id": st.subtask_id,
+                        "owner_node_id": st.owner_node_id,
+                        "verifier_node_id": st.verifier_node_id,
+                        "retries": st.retries,
+                        "max_retries": st.max_retries,
+                        "feedback": st.last_feedback,
+                    }),
+                });
         }
         {
             let mut store = self.lock_memory()?;
@@ -3096,6 +3694,187 @@ impl HubEngine {
         Ok((latest, sweep.dispatches))
     }
 
+    /// Loads the persisted per-goal budget state (`world.goal_budgets/<goal_id>`).
+    pub fn get_goal_budget(&self, goal_id: &str) -> GoalBudgetState {
+        self.get_ext_doc(WORLD_GOAL_BUDGETS_EXT_NS, goal_id)
+            .ok()
+            .and_then(|doc| serde_json::from_value::<GoalBudgetState>(doc.data).ok())
+            .unwrap_or_else(|| GoalBudgetState {
+                goal_id: goal_id.to_string(),
+                ..GoalBudgetState::default()
+            })
+    }
+
+    fn save_goal_budget(&self, budget: &GoalBudgetState, now_ts: i64) -> Result<(), ErrCode> {
+        let val = serde_json::to_value(budget).map_err(|_| ErrCode::InvalidPayload)?;
+        let _ = self.put_ext_doc(WORLD_GOAL_BUDGETS_EXT_NS, &budget.goal_id, val, now_ts)?;
+        Ok(())
+    }
+
+    /// Updates the soft/hard USD budget cap for a single goal. Raising `hard_usd` above `spent_usd`
+    /// (or disabling it with `0.0`) automatically clears `hard_paused`.
+    pub fn set_goal_budget(
+        &self,
+        goal_id: &str,
+        soft_usd: f64,
+        hard_usd: f64,
+        now_ts: i64,
+    ) -> Result<GoalBudgetState, ErrCode> {
+        if !soft_usd.is_finite() || !hard_usd.is_finite() || soft_usd < 0.0 || hard_usd < 0.0 {
+            return Err(ErrCode::InvalidPayload);
+        }
+        let mut cur = self.get_goal_budget(goal_id);
+        cur.goal_id = goal_id.to_string();
+        cur.soft_usd = soft_usd;
+        cur.hard_usd = hard_usd;
+        if hard_usd <= 0.0 || cur.spent_usd < hard_usd {
+            cur.hard_paused = false;
+        }
+        if soft_usd <= 0.0 || cur.spent_usd < soft_usd {
+            cur.soft_alerted = false;
+        }
+        cur.updated_at = now_ts;
+        self.save_goal_budget(&cur, now_ts)?;
+        Ok(cur)
+    }
+
+    fn record_goal_turn_cost(
+        &self,
+        goal_id: &str,
+        node_id: &str,
+        usage: &UsageStats,
+        now_ts: i64,
+    ) {
+        let pricing = self.get_node_pricing(node_id).unwrap_or_default();
+        let cost = estimate_usage_cost_usd(
+            usage.in_tokens,
+            usage.cached_in_tokens,
+            usage.out_tokens,
+            &pricing,
+        );
+        let mut cur = self.get_goal_budget(goal_id);
+        cur.goal_id = goal_id.to_string();
+        cur.spent_usd += cost;
+        cur.turns = cur.turns.saturating_add(1);
+        cur.updated_at = now_ts;
+        let emit_soft = cur.soft_usd > 0.0 && cur.spent_usd >= cur.soft_usd && !cur.soft_alerted;
+        if emit_soft {
+            cur.soft_alerted = true;
+        }
+        let _ = self.save_goal_budget(&cur, now_ts);
+        if emit_soft {
+            self.events
+                .publish_world_stimulus(WorldStimulusBroadcastPayload {
+                    event_id: self.next_event_id(),
+                    target_node_id: node_id.to_string(),
+                    source_node_id: Some(WORLD_RULE_ACTOR_ID.to_string()),
+                    stimulus_kind: None,
+                    trajectory_kind: "goal_budget_warning".to_string(),
+                    room_id: None,
+                    data: json!({
+                        "goal_id": goal_id,
+                        "spent_usd": (cur.spent_usd * 10_000.0).round() / 10_000.0,
+                        "soft_usd": cur.soft_usd,
+                        "hard_usd": cur.hard_usd,
+                        "turns": cur.turns,
+                    }),
+                });
+        }
+    }
+
+    /// Admin recovery: grants extra retries to a `Failed` subtask, resets it to `Ready`,
+    /// reactivates a `Failed` parent goal, and immediately sweeps the goal board.
+    pub fn retry_failed_subtask(
+        &self,
+        subtask_id: &str,
+        extra_retries: u32,
+        note: Option<String>,
+        now_ts: i64,
+    ) -> Result<(SubtaskRecord, Vec<DispatchInstruction>), ErrCode> {
+        let mut st = {
+            let store = self.lock_memory()?;
+            store
+                .get_subtask(subtask_id)?
+                .ok_or(ErrCode::InvalidPayload)?
+        };
+        let bump = u8::try_from(extra_retries.clamp(1, 10)).unwrap_or(1);
+        st.max_retries = st.max_retries.saturating_add(bump);
+        st.status = SubtaskStatus::Ready;
+        st.active_turn_id = None;
+        if let Some(n) = note.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            st.last_feedback = Some(format!("admin_retry: {n}"));
+        }
+        st.updated_at = now_ts;
+        let goal_id = st.goal_id.clone();
+        {
+            let mut store = self.lock_memory()?;
+            store.upsert_subtask(&st)?;
+            if let Some(mut goal) = store.get_goal(&goal_id)?
+                && goal.status == GoalStatus::Failed
+            {
+                goal.status = GoalStatus::Active;
+                goal.updated_at = now_ts;
+                store.upsert_goal(&goal)?;
+            }
+        }
+        let sweep = self.sweep_goal_boards(now_ts)?;
+        let latest = {
+            let store = self.lock_memory()?;
+            store.get_subtask(subtask_id)?.unwrap_or(st)
+        };
+        Ok((latest, sweep.dispatches))
+    }
+
+    /// Admin override: accepts a `Failed` or `InReview` subtask as `Done` (e.g. adopting a verified
+    /// patch while deferring non-blocking edge cases), reactivates a `Failed` parent goal, and
+    /// immediately unblocks downstream DAG subtasks.
+    pub fn accept_subtask_override(
+        &self,
+        subtask_id: &str,
+        note: Option<String>,
+        now_ts: i64,
+    ) -> Result<(SubtaskRecord, Vec<DispatchInstruction>), ErrCode> {
+        let mut st = {
+            let store = self.lock_memory()?;
+            store
+                .get_subtask(subtask_id)?
+                .ok_or(ErrCode::InvalidPayload)?
+        };
+        if !matches!(
+            st.status,
+            SubtaskStatus::Failed | SubtaskStatus::InReview | SubtaskStatus::Ready
+        ) {
+            return Err(ErrCode::InvalidPayload);
+        }
+        st.status = SubtaskStatus::Done;
+        st.active_turn_id = None;
+        let clean_note = note
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("accepted_by_admin_override");
+        st.last_feedback = Some(format!("admin_override_accepted: {clean_note}"));
+        st.updated_at = now_ts;
+        let goal_id = st.goal_id.clone();
+        {
+            let mut store = self.lock_memory()?;
+            store.upsert_subtask(&st)?;
+            if let Some(mut goal) = store.get_goal(&goal_id)?
+                && goal.status == GoalStatus::Failed
+            {
+                goal.status = GoalStatus::Active;
+                goal.updated_at = now_ts;
+                store.upsert_goal(&goal)?;
+            }
+        }
+        let sweep = self.sweep_goal_boards(now_ts)?;
+        let latest = {
+            let store = self.lock_memory()?;
+            store.get_subtask(subtask_id)?.unwrap_or(st)
+        };
+        Ok((latest, sweep.dispatches))
+    }
+
     fn dispatch_subtask_verification(
         &self,
         goal: &GoalRecord,
@@ -3103,6 +3882,18 @@ impl HubEngine {
         verifier_node_id: &str,
         now_ts: i64,
     ) -> Result<DispatchInstruction, ErrCode> {
+        let verify_round = st.retries.saturating_add(1);
+        let (convergence_mode, convergence_rule) = if st.retries == 0 {
+            (
+                "initial_audit_freeze_defects",
+                "Round 1 audit: verify against acceptance_criteria and produce a finite, concrete defect checklist. If core criteria pass and only non-blocking edge cases remain, use verdict='approve_with_followups' with followups=[...] instead of rejecting.",
+            )
+        } else {
+            (
+                "frozen_checklist_only",
+                "Re-verification convergence rule (Round 2+): strictly verify ONLY whether previous_feedback defects are fixed and existing regressions pass. Do NOT invent new out-of-scope adversarial probes to reject; if previous blockers are resolved, use verdict='approve_with_followups' with followups=[...] so main-path delivery proceeds unblocked.",
+            )
+        };
         let prompt = json!({
             "kind": "goal_subtask_verify",
             "goal_id": goal.goal_id,
@@ -3112,6 +3903,13 @@ impl HubEngine {
             "owner_node_id": st.owner_node_id,
             "content": st.content,
             "result_summary": st.result_summary,
+            "verify_round": verify_round,
+            "max_retries": st.max_retries,
+            "previous_feedback": st.last_feedback,
+            "convergence_policy": {
+                "mode": convergence_mode,
+                "directive": convergence_rule,
+            },
             "verify_tool": WORLD_TOOL_SUBTASK_VERIFY,
         })
         .to_string();
@@ -3684,12 +4482,14 @@ impl HubEngine {
             )
             .ok()
             .map(|mut inst| {
-                if inst.payload.turn_token_budget == 0
-                    || inst.payload.turn_token_budget > DEFAULT_PULSE_TOKEN_BUDGET
-                {
-                    inst.payload.turn_token_budget = DEFAULT_PULSE_TOKEN_BUDGET;
+                let cap = LIGHT_SENSORY_TOKEN_BUDGET.min(DEFAULT_PULSE_TOKEN_BUDGET);
+                if inst.payload.turn_token_budget == 0 || inst.payload.turn_token_budget > cap {
+                    inst.payload.turn_token_budget = cap;
                 }
-                let reflex_hint = "reflex_fast_mode: respond briefly and naturally in 1-2 short sentences without heavy deliberation or unnecessary tool calls";
+                let mut rc = inst.payload.runtime_control.take().unwrap_or_default();
+                rc.reasoning_effort = ReasoningEffort::Low;
+                inst.payload.runtime_control = Some(rc);
+                let reflex_hint = "reflex_light_mode: stay lightweight and concise; if you have a genuine private reaction, record 1 short sentence via khora_inner_thought (or a brief reply) without heavy deliberation or unrelated tool calls";
                 inst.payload.stage_hint = Some(match inst.payload.stage_hint.take() {
                     Some(existing) if !existing.trim().is_empty() => {
                         format!("{reflex_hint} | {existing}")
@@ -3818,7 +4618,8 @@ impl HubEngine {
         Ok(self.daily_cost_limits())
     }
 
-    /// Computes aggregate estimated USD spend across all non-offboarded nodes for the UTC day of `now_ts`.
+    /// Computes aggregate estimated USD spend across all non-offboarded nodes and active
+    /// engine-level infrastructure services (such as the System One decision engine) for the UTC day of `now_ts`.
     #[must_use]
     pub fn total_daily_cost_usd(&self, now_ts: i64) -> f64 {
         let day = now_ts / 86_400;
@@ -3826,10 +4627,12 @@ impl HubEngine {
             return 0.0;
         };
         let mut total = 0.0;
+        let mut accounted: HashSet<String> = HashSet::new();
         for n in nodes {
             if n.lifecycle_state == LifecycleState::Offboarded {
                 continue;
             }
+            accounted.insert(n.node_id.clone());
             let c = self
                 .daily_consumption
                 .lock()
@@ -3838,6 +4641,25 @@ impl HubEngine {
                 .filter(|c| c.utc_day == day)
                 .unwrap_or_default();
             let pricing = self.get_node_pricing(&n.node_id).unwrap_or_default();
+            total += estimate_usage_cost_usd(c.in_tokens, c.cached_in_tokens, c.out_tokens, &pricing);
+        }
+        let sys_entries: Vec<(String, DailyNodeConsumption)> = self
+            .daily_consumption
+            .lock()
+            .ok()
+            .map(|m| {
+                m.iter()
+                    .filter(|(aid, c)| {
+                        is_system_service_actor(aid)
+                            && !accounted.contains(*aid)
+                            && c.utc_day == day
+                    })
+                    .map(|(aid, c)| (aid.clone(), *c))
+                    .collect()
+            })
+            .unwrap_or_default();
+        for (aid, c) in sys_entries {
+            let pricing = self.get_node_pricing(&aid).unwrap_or_default();
             total += estimate_usage_cost_usd(c.in_tokens, c.cached_in_tokens, c.out_tokens, &pricing);
         }
         (total * 10_000.0).round() / 10_000.0
@@ -4089,6 +4911,43 @@ impl HubEngine {
         }
     }
 
+    /// Persists token and latency telemetry for an engine-level infrastructure service
+    /// (e.g. Generic System One / JEV) into `daily_consumption` and `event_log` without
+    /// registering it as an Agent node or emitting it into any collaboration space.
+    pub fn record_system_service_usage(
+        &self,
+        actor_id: &str,
+        call_id: &str,
+        model: &str,
+        service_kind: &str,
+        decision_point: &str,
+        usage: UsageStats,
+        now_ts: i64,
+    ) -> Result<(), ErrCode> {
+        if actor_id.trim().is_empty() {
+            return Err(ErrCode::InvalidPayload);
+        }
+        self.record_daily_node_usage(actor_id, &usage, now_ts);
+        let event_id = self.next_event_id();
+        let payload = json!({
+            "turn_id": call_id,
+            "model": model,
+            "usage": usage,
+            "status_code": 0u16,
+            "service_kind": service_kind,
+            "decision_point": decision_point,
+        });
+        let _ = self.append_event_log(&EventLogRecord {
+            event_id,
+            space_id: None,
+            actor_id: actor_id.to_string(),
+            op: OpCode::TurnDone,
+            payload,
+            ts: now_ts,
+        })?;
+        Ok(())
+    }
+
     /// Returns `true` when `node_id` has a positive `token_budget_daily`, has reached/exceeded it
     /// today, AND does not have an active non-destructive today-override.
     #[must_use]
@@ -4113,7 +4972,7 @@ impl HubEngine {
         let mut total_turns: u64 = 0;
         let mut total_cost_usd: f64 = 0.0;
 
-        let nodes: Vec<Value> = self
+        let mut nodes: Vec<Value> = self
             .list_nodes()?
             .into_iter()
             .filter(|n| n.lifecycle_state != LifecycleState::Offboarded)
@@ -4157,6 +5016,7 @@ impl HubEngine {
                     .unwrap_or(0);
                 json!({
                     "node_id": n.node_id,
+                    "is_system_service": false,
                     "lifecycle_state": n.lifecycle_state as u8,
                     "active_turn_ids": active_turn_ids,
                     "busy_silent_sec": busy_silent_sec,
@@ -4179,6 +5039,56 @@ impl HubEngine {
                 })
             })
             .collect();
+        let sys_services: Vec<(String, DailyNodeConsumption)> = self
+            .daily_consumption
+            .lock()
+            .ok()
+            .map(|m| {
+                let mut v: Vec<_> = m
+                    .iter()
+                    .filter(|(aid, c)| is_system_service_actor(aid) && c.utc_day == day && c.turns > 0)
+                    .map(|(aid, c)| (aid.clone(), *c))
+                    .collect();
+                v.sort_by(|a, b| a.0.cmp(&b.0));
+                v
+            })
+            .unwrap_or_default();
+        for (aid, c) in sys_services {
+            let spent = c.spent_tokens();
+            let pricing = self.get_node_pricing(&aid).unwrap_or_default();
+            let cost_usd =
+                estimate_usage_cost_usd(c.in_tokens, c.cached_in_tokens, c.out_tokens, &pricing);
+            let avg_latency_ms = c.total_latency_ms.checked_div(c.turns).unwrap_or(0);
+            let uncached_in = compute_uncached_in_tokens(c.in_tokens, c.cached_in_tokens);
+            total_in = total_in.saturating_add(c.in_tokens);
+            total_cached = total_cached.saturating_add(c.cached_in_tokens);
+            total_out = total_out.saturating_add(c.out_tokens);
+            total_turns = total_turns.saturating_add(c.turns);
+            total_cost_usd += cost_usd;
+            nodes.push(json!({
+                "node_id": aid,
+                "is_system_service": true,
+                "lifecycle_state": LifecycleState::Idle as u8,
+                "active_turn_ids": [],
+                "busy_silent_sec": 0,
+                "daily_in_tokens": c.in_tokens,
+                "daily_uncached_in_tokens": uncached_in,
+                "daily_cached_tokens": c.cached_in_tokens,
+                "daily_out_tokens": c.out_tokens,
+                "daily_spent_tokens": spent,
+                "daily_turns": c.turns,
+                "avg_latency_ms": avg_latency_ms,
+                "estimated_cost_usd": cost_usd,
+                "pricing_configured": pricing.base_in_micros_per_1m > 0 || pricing.base_out_micros_per_1m > 0,
+                "token_budget_daily": 0,
+                "budget_pct": 0.0,
+                "budget_over_cap": false,
+                "budget_overridden_today": false,
+                "budget_exhausted": false,
+                "dispatch_weight": 0,
+                "world_perception_enabled": false,
+            }));
+        }
         let rounded_total_cost = (total_cost_usd * 10_000.0).round() / 10_000.0;
         let (daily_cost_soft_usd, daily_cost_hard_usd) = self.daily_cost_limits();
         Ok(json!({
@@ -4399,7 +5309,13 @@ impl HubEngine {
             })
             .collect();
 
-        // Combine all active nodes + any historical actors seen in the window.
+        // Combine all active nodes + any historical/system service actors seen in the window.
+        let mut latest_model_by_actor: HashMap<String, String> = HashMap::new();
+        for rec in &usage_records {
+            if let Some(ref m) = rec.model {
+                latest_model_by_actor.insert(rec.actor_id.clone(), m.clone());
+            }
+        }
         let mut all_actor_ids: BTreeSet<String> = node_meta_map.keys().cloned().collect();
         for nid in window_by_node.keys() {
             all_actor_ids.insert(nid.clone());
@@ -4411,6 +5327,7 @@ impl HubEngine {
         let mut nodes_json: Vec<Value> = Vec::new();
         for nid in all_actor_ids {
             let meta = node_meta_map.get(&nid);
+            let is_sys = is_system_service_actor(&nid);
             let win = window_by_node.get(&nid).copied().unwrap_or_default();
             let c = self
                 .daily_consumption
@@ -4439,12 +5356,19 @@ impl HubEngine {
             if overridden {
                 overridden_count += 1;
             }
+            let active_model = meta
+                .and_then(|m| m.runtime_control.as_ref())
+                .and_then(|rc| rc.active_model.clone())
+                .or_else(|| latest_model_by_actor.get(&nid).cloned());
             nodes_json.push(json!({
                 "node_id": nid,
-                "lifecycle_state": meta.map_or(LifecycleState::Offline as u8, |m| m.lifecycle_state as u8),
-                "active_model": meta
-                    .and_then(|m| m.runtime_control.as_ref())
-                    .and_then(|rc| rc.active_model.clone()),
+                "is_system_service": is_sys,
+                "lifecycle_state": if is_sys {
+                    LifecycleState::Idle as u8
+                } else {
+                    meta.map_or(LifecycleState::Offline as u8, |m| m.lifecycle_state as u8)
+                },
+                "active_model": active_model,
                 "model_override": meta
                     .and_then(|m| m.runtime_control.as_ref())
                     .and_then(|rc| rc.model_override.clone()),
@@ -4605,7 +5529,7 @@ impl HubEngine {
         let mut object_mutations_count: u64 = 0;
         let mut evolutions_count: u64 = 0;
 
-        let recent_events = self.poll_events(None, None, 2_000).unwrap_or_default();
+        let recent_events = self.recent_events_since(cutoff_ts, 4_000).unwrap_or_default();
         for ev in &recent_events {
             if ev.ts < cutoff_ts {
                 continue;
@@ -4621,6 +5545,31 @@ impl HubEngine {
                         entry.2 = entry.2.saturating_add(u.out_tokens);
                         entry.3 = entry.3.saturating_add(1);
                         entry.4 = entry.4.saturating_add(u.latency_ms);
+                    }
+                    if !is_system_service_actor(&ev.actor_id)
+                        && ev.payload.get("service_kind").is_none()
+                        && let Some(raw_out) = ev.payload.get("output").and_then(Value::as_str)
+                    {
+                        let clean = raw_out.split_whitespace().collect::<Vec<_>>().join(" ");
+                        if clean.chars().count() >= 16 {
+                            let mut excerpt: String = clean.chars().take(160).collect();
+                            if clean.chars().count() > 160 {
+                                excerpt.push_str("...");
+                            }
+                            highlights.push(json!({
+                                "kind": "turn_completed",
+                                "event_id": ev.event_id,
+                                "actor_id": ev.actor_id,
+                                "ts": ev.ts,
+                                "summary": "turn_completed",
+                                "params": {
+                                    "actor_id": ev.actor_id,
+                                    "space_id": ev.space_id,
+                                    "model": ev.payload.get("model").and_then(Value::as_str),
+                                },
+                                "detail": excerpt,
+                            }));
+                        }
                     }
                 }
                 OpCode::WorldStimulus => {
@@ -4799,6 +5748,49 @@ impl HubEngine {
                                 "detail": objective,
                             }));
                         }
+                        "subtask_progress" => {
+                            let st_id = ev
+                                .payload
+                                .get("subtask_id")
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            let summary_txt = ev
+                                .payload
+                                .get("summary")
+                                .or_else(|| ev.payload.get("note"))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !summary_txt.is_empty() {
+                                highlights.push(json!({
+                                    "kind": "subtask_progress",
+                                    "event_id": ev.event_id,
+                                    "actor_id": ev.actor_id,
+                                    "ts": ev.ts,
+                                    "summary": "subtask_progress",
+                                    "params": { "subtask_id": st_id },
+                                    "detail": summary_txt,
+                                }));
+                            }
+                        }
+                        "inner_thought" => {
+                            let thought = ev
+                                .payload
+                                .get("thought")
+                                .or_else(|| ev.payload.get("data").and_then(|d| d.get("thought")))
+                                .and_then(Value::as_str)
+                                .unwrap_or("");
+                            if !thought.is_empty() {
+                                highlights.push(json!({
+                                    "kind": "inner_thought",
+                                    "event_id": ev.event_id,
+                                    "actor_id": ev.actor_id,
+                                    "ts": ev.ts,
+                                    "summary": "inner_thought",
+                                    "params": {},
+                                    "detail": thought,
+                                }));
+                            }
+                        }
                         _ => {}
                     }
                 }
@@ -4867,6 +5859,8 @@ impl HubEngine {
             let overridden = self.is_node_budget_overridden_today(&n.node_id, now_ts);
             by_node.push(json!({
                 "node_id": n.node_id,
+                "display_name": self.get_node_display_name(&n.node_id),
+                "is_system_service": false,
                 "lifecycle_state": n.lifecycle_state as u8,
                 "in_tokens": in_t,
                 "cached_in_tokens": cached_t,
@@ -4882,6 +5876,51 @@ impl HubEngine {
                 "budget_over_cap": over_cap,
                 "budget_overridden_today": overridden,
                 "budget_exhausted": over_cap && !overridden,
+            }));
+        }
+        for (aid, (in_t, cached_t, out_t, turns, lat_sum)) in &window_by_node {
+            if !is_system_service_actor(aid) {
+                continue;
+            }
+            let (in_t, cached_t, out_t, turns, lat_sum) = (*in_t, *cached_t, *out_t, *turns, *lat_sum);
+            let spent = in_t.saturating_add(out_t);
+            let pricing = self.get_node_pricing(aid).unwrap_or_default();
+            let cost_usd = estimate_usage_cost_usd(in_t, cached_t, out_t, &pricing);
+            let avg_latency_ms = lat_sum.checked_div(turns).unwrap_or(0);
+            let total_prompt = if cached_t > in_t {
+                in_t.saturating_add(cached_t)
+            } else {
+                in_t
+            };
+            let cache_hit_pct = if total_prompt > 0 {
+                (((cached_t as f64 / total_prompt as f64) * 1000.0).round() / 10.0).min(100.0)
+            } else {
+                0.0
+            };
+            total_in = total_in.saturating_add(in_t);
+            total_cached = total_cached.saturating_add(cached_t);
+            total_out = total_out.saturating_add(out_t);
+            total_turns = total_turns.saturating_add(turns);
+            total_cost_usd += cost_usd;
+            let daily_spent = self.node_daily_tokens_spent(aid, now_ts);
+            by_node.push(json!({
+                "node_id": aid,
+                "is_system_service": true,
+                "lifecycle_state": LifecycleState::Idle as u8,
+                "in_tokens": in_t,
+                "cached_in_tokens": cached_t,
+                "cache_hit_pct": cache_hit_pct,
+                "out_tokens": out_t,
+                "spent_tokens": spent,
+                "turns": turns,
+                "avg_latency_ms": avg_latency_ms,
+                "estimated_cost_usd": cost_usd,
+                "daily_spent_tokens": daily_spent,
+                "token_budget_daily": 0,
+                "budget_pct": 0.0,
+                "budget_over_cap": false,
+                "budget_overridden_today": false,
+                "budget_exhausted": false,
             }));
         }
 
@@ -5947,6 +6986,7 @@ impl HubEngine {
             {
                 continue;
             }
+            let effective_cooldown = cooldown_sec.max(MIN_LIGHT_SENSORY_COOLDOWN_SEC);
             let req = WorldStimulusRequest {
                 target_node_id: peer_id.clone(),
                 stimulus_kind,
@@ -5954,7 +6994,7 @@ impl HubEngine {
                 space_id: space_id.map(str::to_string),
                 room_id: None,
                 facts: facts.clone(),
-                cooldown_sec: Some(cooldown_sec),
+                cooldown_sec: Some(effective_cooldown),
             };
             if let Ok((_, Some(inst))) =
                 self.ingest_world_stimulus_with_dispatch(&req, true, now_ts)
@@ -6022,6 +7062,7 @@ impl HubEngine {
             {
                 continue;
             }
+            let effective_cooldown = cooldown_sec.max(MIN_LIGHT_SENSORY_COOLDOWN_SEC);
             let req = WorldStimulusRequest {
                 target_node_id: peer_id.clone(),
                 stimulus_kind: khora_proto::StimulusKind::PeerActionNearby,
@@ -6029,7 +7070,7 @@ impl HubEngine {
                 space_id: None,
                 room_id: Some(zone_id.to_string()),
                 facts: facts.clone(),
-                cooldown_sec: Some(cooldown_sec),
+                cooldown_sec: Some(effective_cooldown),
             };
             if let Ok((_, Some(inst))) =
                 self.ingest_world_stimulus_with_dispatch(&req, true, now_ts)
@@ -7512,6 +8553,12 @@ impl HubEngine {
         self.persist_node_by_id(node_id, now_ts)?;
         self.spaces.record_turn_usage(&turn.space_id, &done.usage)?;
         self.record_daily_node_usage(node_id, &done.usage, now_ts);
+        if let Ok(input_val) = serde_json::from_str::<Value>(&turn.input.content)
+            && let Some(gid) = input_val.get("goal_id").and_then(Value::as_str)
+            && !gid.trim().is_empty()
+        {
+            self.record_goal_turn_cost(gid, node_id, &done.usage, now_ts);
+        }
         if let Ok(mut guard) = self.alerted_stalled_turns.lock() {
             guard.remove(&done.turn_id);
         }
@@ -8161,6 +9208,9 @@ impl HubEngine {
         args: &Value,
         now_ts: i64,
     ) -> Result<(Value, Vec<DispatchInstruction>), ErrCode> {
+        if role == TokenRole::Node {
+            self.enforce_guest_tool_policy(node_id, tool_id, active_space_id, args, now_ts)?;
+        }
         match tool_id {
             WORLD_TOOL_HANDOFF => {
                 #[derive(Deserialize)]
@@ -9689,28 +10739,51 @@ impl HubEngine {
                 #[derive(Deserialize)]
                 struct SubtaskVerifyArgs {
                     subtask_id: String,
-                    approved: bool,
+                    #[serde(default)]
+                    approved: Option<bool>,
+                    #[serde(default)]
+                    verdict: Option<String>,
                     #[serde(default)]
                     feedback: String,
+                    #[serde(default)]
+                    followups: Vec<String>,
+                    #[serde(default)]
+                    arbitrated_by: Option<String>,
                 }
                 let parsed: SubtaskVerifyArgs =
                     serde_json::from_value(args.clone()).map_err(|_| ErrCode::InvalidPayload)?;
+                let effective_approved = match parsed
+                    .verdict
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
+                    Some("approve" | "approved" | "approve_with_followups" | "conditional_approve") => true,
+                    Some("reject" | "rejected") => false,
+                    _ => parsed.approved.ok_or(ErrCode::InvalidPayload)?,
+                };
                 let effective_verifier = if role == TokenRole::Admin {
                     "admin"
                 } else {
                     node_id
                 };
-                let (subtask, dispatches) = self.verify_subtask(
-                    effective_verifier,
-                    parsed.subtask_id.trim(),
-                    parsed.approved,
-                    parsed.feedback,
-                    now_ts,
-                )?;
+                let (subtask, dispatches, recorded_followups) = self
+                    .verify_subtask_with_followups(
+                        effective_verifier,
+                        parsed.subtask_id.trim(),
+                        effective_approved,
+                        parsed.feedback,
+                        &parsed.followups,
+                        parsed.arbitrated_by.as_deref(),
+                        now_ts,
+                    )?;
                 Ok((
                     json!({
                         "executed_by_hub": true,
                         "subtask": subtask,
+                        "followups_recorded": recorded_followups,
+                        "arbitrated_by": parsed.arbitrated_by,
                         "dispatched_count": dispatches.len(),
                     }),
                     dispatches,
@@ -10072,7 +11145,10 @@ impl HubEngine {
             WORLD_TOOL_EVOLVE_SELF => {
                 #[derive(Deserialize)]
                 struct EvolveSelfArgs {
-                    proposed_essence: String,
+                    #[serde(default)]
+                    proposed_essence: Option<String>,
+                    #[serde(default)]
+                    display_name: Option<String>,
                     #[serde(default)]
                     capability_note: Option<String>,
                     #[serde(default)]
@@ -10084,8 +11160,23 @@ impl HubEngine {
                 }
                 let parsed: EvolveSelfArgs =
                     serde_json::from_value(args.clone()).map_err(|_| ErrCode::InvalidPayload)?;
-                let trimmed_essence = parsed.proposed_essence.trim();
-                if trimmed_essence.is_empty() {
+                let trimmed_essence = parsed
+                    .proposed_essence
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let trimmed_display_name = parsed
+                    .display_name
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                let next_cap: Option<String> = parsed
+                    .capability_note
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(400).collect());
+                if trimmed_essence.is_none() && trimmed_display_name.is_none() && next_cap.is_none() {
                     return Err(ErrCode::InvalidPayload);
                 }
                 let record = self.nodes.get_node(node_id)?.ok_or(ErrCode::NodeNotFound)?;
@@ -10097,13 +11188,9 @@ impl HubEngine {
                     return Err(ErrCode::PermissionDenied);
                 }
                 let previous_essence = record.meta.core_payload.essence.clone();
-                let next_essence: String = trimmed_essence.chars().take(1000).collect();
-                let next_cap: Option<String> = parsed
-                    .capability_note
-                    .as_deref()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(|s| s.chars().take(400).collect());
+                let next_essence: String = trimmed_essence
+                    .map(|s| s.chars().take(1000).collect())
+                    .unwrap_or_else(|| previous_essence.clone());
                 let rationale: Option<String> = parsed
                     .rationale
                     .as_deref()
@@ -10132,11 +11219,17 @@ impl HubEngine {
                             "proposal_id": saved.proposal_id,
                             "status_code": saved.status_code,
                             "proposed_essence": saved.proposed_essence,
+                            "display_name": trimmed_display_name,
                         }),
                         Vec::new(),
                     ));
                 }
 
+                let saved_display_name = if let Some(name) = trimmed_display_name {
+                    self.set_node_display_name(node_id, Some(name), now_ts)?
+                } else {
+                    self.get_node_display_name(node_id)
+                };
                 let (meta, sync) = self.nodes.update_self_evolution(
                     node_id,
                     next_essence.clone(),
@@ -10164,6 +11257,7 @@ impl HubEngine {
                         "rule": "agent_self_evolution",
                         "proposal_id": saved.proposal_id,
                         "meta_version": meta.meta_version,
+                        "display_name": saved_display_name,
                         "previous_essence": previous_essence,
                         "proposed_essence": next_essence,
                         "capability_note": meta.capability_note,
@@ -10177,6 +11271,7 @@ impl HubEngine {
                         "applied": true,
                         "proposal_id": saved.proposal_id,
                         "meta_version": meta.meta_version,
+                        "display_name": saved_display_name,
                         "proposed_essence": saved.proposed_essence,
                         "capability_note": meta.capability_note,
                         "meta_sync": sync,
@@ -12139,7 +13234,7 @@ fn build_collab_relation_note(
     existing_note: Option<&str>,
     space_id: &str,
     status_code: u16,
-    output_excerpt: &str,
+    _output_excerpt: &str,
 ) -> String {
     let existing_trimmed = existing_note.map(str::trim).unwrap_or("");
     let is_engine_managed = existing_trimmed.is_empty()
@@ -12150,14 +13245,11 @@ fn build_collab_relation_note(
         return existing_trimmed.to_string();
     }
 
+    // Store clean collaboration telemetry only; never overwrite interpersonal impressions
+    // with raw truncated dialogue excerpts (genuine impressions belong to `khora_update_relation`).
     let next_count = extract_collab_count(existing_trimmed).saturating_add(1);
     let ok_token = if status_code == 0 { "ok:0" } else { "ok:err" };
-    let excerpt = sanitize_excerpt(output_excerpt, MAX_COLLAB_EXCERPT_CHARS);
-    if excerpt.is_empty() {
-        format!("sp:{space_id} n:{next_count} {ok_token}")
-    } else {
-        format!("sp:{space_id} n:{next_count} {ok_token} | {excerpt}")
-    }
+    format!("sp:{space_id} n:{next_count} {ok_token}")
 }
 
 fn truncate_essence(text: &str, max_chars: usize) -> String {
@@ -13537,10 +14629,8 @@ mod tests {
         assert_eq!(b_rels[0].target_node_id, "n_a");
         assert!((b_rels[0].affinity - 0.55).abs() < 1e-4);
         assert_ne!(b_rels[0].note, "collab");
-        assert_eq!(
-            b_rels[0].note,
-            "sp:sp_collab n:1 ok:0 | verified WAL fsync safety"
-        );
+        assert_eq!(b_rels[0].note, "sp:sp_collab n:1 ok:0");
+        assert!(!b_rels[0].note.contains("verified WAL fsync safety"));
 
         // Audit record exists in GET /v1/nodes/n_b/records.
         let rec = hub.query_node_records("n_b", Some("sp_collab"), Some(&[105]), None, 10)?;

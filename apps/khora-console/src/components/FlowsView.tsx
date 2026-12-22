@@ -24,6 +24,8 @@ import type {
 import { OP_CODE_DICT, formatCodeLabel, lookupEntry } from '../dictionary';
 import type { FloorplanDocument } from '../floorplanSchema';
 import { WORLD_SKINS, type WorldSkinId } from '../worldSkins';
+import { AccessShowcasePanel } from './AccessShowcasePanel';
+import { StorageGovernancePanel } from './StorageGovernancePanel';
 import {
   KhoraRestClient,
   type AdapterManifestView,
@@ -121,7 +123,15 @@ export interface WorldGuardrailsSnapshot {
 
 export type HumanPerspectiveMode = 'observer' | 'participant';
 
-export type SettingsSubTab = 'connect' | 'flows' | 'schedules';
+export type SettingsSubTab =
+  | 'connect'
+  | 'channels'
+  | 'storage'
+  | 'decision'
+  | 'access'
+  | 'fleet'
+  | 'flows'
+  | 'schedules';
 
 interface FlowsViewProps {
   mode: ConsoleMode;
@@ -295,6 +305,8 @@ export function FlowsView({
   const [jevInboundRouting, setJevInboundRouting] = useState(true);
   const [jevHandoffSup, setJevHandoffSup] = useState(true);
   const [jevApprovalTriage, setJevApprovalTriage] = useState(true);
+  const [jevSubtaskMatch, setJevSubtaskMatch] = useState(true);
+  const [jevMemAdmission, setJevMemAdmission] = useState(true);
   const [jevApprovalMode, setJevApprovalMode] = useState<ApprovalAutoMode>('advisory_only');
   const [jevAudit, setJevAudit] = useState<DecisionAuditEntry[]>([]);
   const [jevBusy, setJevBusy] = useState(false);
@@ -318,6 +330,8 @@ export function FlowsView({
       setJevInboundRouting(cfg.enable_inbound_routing);
       setJevHandoffSup(cfg.enable_handoff_supervision);
       setJevApprovalTriage(cfg.enable_approval_triage);
+      setJevSubtaskMatch(cfg.enable_subtask_matching ?? true);
+      setJevMemAdmission(cfg.enable_memory_admission ?? true);
       setJevApprovalMode(cfg.approval_auto_mode || 'advisory_only');
       setJevAudit(audit.entries || []);
     } catch {
@@ -632,39 +646,127 @@ export function FlowsView({
         </div>
       </section>
 
-      {/* Clean 3-Tab Switcher */}
-      <div className="drawer-subtabs" role="tablist" aria-label="设置与自动化分类">
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === 'connect'}
-          className={`subtab-btn ${subTab === 'connect' ? 'active' : ''}`}
-          onClick={() => setSubTab('connect')}
+      {/* Spacious 2-Column Settings Studio (Left Navigation Sidebar + Right Content Canvas) */}
+      <div
+        style={{
+          display: 'flex',
+          gap: 16,
+          alignItems: 'flex-start',
+          flexWrap: 'wrap',
+        }}
+      >
+        <nav
+          role="tablist"
+          aria-label="设置与自动化分类"
+          style={{
+            width: 196,
+            flexShrink: 0,
+            position: 'sticky',
+            top: 4,
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 12,
+            padding: '10px 8px',
+            borderRadius: 12,
+            background: 'var(--bg-surface-subtle)',
+            border: '1px solid var(--border-subtle)',
+          }}
         >
-          🔌 引擎连接
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === 'flows'}
-          className={`subtab-btn ${subTab === 'flows' ? 'active' : ''}`}
-          onClick={() => setSubTab('flows')}
-        >
-          🔀 协作接力 ({flows.length})
-        </button>
-        <button
-          type="button"
-          role="tab"
-          aria-selected={subTab === 'schedules'}
-          className={`subtab-btn ${subTab === 'schedules' ? 'active' : ''}`}
-          onClick={() => setSubTab('schedules')}
-        >
-          ⏰ 定时与日志 ({scheduledTasks.length})
-        </button>
-      </div>
+          {[
+            {
+              group: '基础与安全',
+              items: [
+                { key: 'connect' as SettingsSubTab, label: '🔌 连接与外观', desc: 'Hub 地址与场景' },
+                { key: 'channels' as SettingsSubTab, label: '🛡️ 护栏与通知', desc: '预算与钉钉/飞书' },
+                { key: 'storage' as SettingsSubTab, label: '💾 存储与清理', desc: '留存策略与压缩' },
+              ],
+            },
+            {
+              group: '智能与开放',
+              items: [
+                { key: 'decision' as SettingsSubTab, label: '🧠 决策大脑 (JEV)', desc: 'System One 路由' },
+                { key: 'access' as SettingsSubTab, label: '🌐 公网与会客', desc: '只读与限时令牌' },
+                { key: 'fleet' as SettingsSubTab, label: '🚀 节点升级', desc: '热配置与原子更新' },
+              ],
+            },
+            {
+              group: '自动化',
+              items: [
+                {
+                  key: 'flows' as SettingsSubTab,
+                  label: `🔀 协作接力 (${flows.length})`,
+                  desc: '自动流转规则',
+                },
+                {
+                  key: 'schedules' as SettingsSubTab,
+                  label: `⏰ 定时与日志 (${scheduledTasks.length})`,
+                  desc: '定时与协议流水',
+                },
+              ],
+            },
+          ].map((sec) => (
+            <div key={sec.group} style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
+              <div
+                style={{
+                  fontSize: 10.5,
+                  fontWeight: 700,
+                  color: 'var(--text-muted)',
+                  padding: '0 8px 2px',
+                  letterSpacing: '0.04em',
+                }}
+              >
+                {sec.group}
+              </div>
+              {sec.items.map((item) => {
+                const active = subTab === item.key;
+                return (
+                  <button
+                    key={item.key}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setSubTab(item.key)}
+                    style={{
+                      textAlign: 'left',
+                      padding: '8px 10px',
+                      borderRadius: 9,
+                      border: active
+                        ? '1px solid rgba(14,165,233,0.45)'
+                        : '1px solid transparent',
+                      background: active ? 'rgba(14,165,233,0.12)' : 'transparent',
+                      color: active ? 'var(--text-primary)' : 'var(--text-secondary)',
+                      cursor: 'pointer',
+                      display: 'flex',
+                      flexDirection: 'column',
+                      gap: 2,
+                      transition: 'all 140ms ease',
+                    }}
+                  >
+                    <span style={{ fontSize: 12.5, fontWeight: active ? 700 : 600 }}>
+                      {item.label}
+                    </span>
+                    <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                      {item.desc}
+                    </span>
+                  </button>
+                );
+              })}
+            </div>
+          ))}
+        </nav>
 
-      {/* TAB 1: ENGINE CONNECTION, GUARDRAILS & WORLDVIEW SKIN */}
-      {subTab === 'connect' && (
+        <div
+          style={{
+            flex: 1,
+            minWidth: 'min(320px, 100%)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: 14,
+          }}
+        >
+
+      {/* TAB: GUARDRAILS & EXTERNAL CHANNELS */}
+      {subTab === 'channels' && (
         <>
           {/* Pillar 4: 7x24 Autonomy Kill-Switch & Daily Token Budget Guardrails */}
           {mode === 'live' && onToggleAutonomyPaused && (
@@ -1581,7 +1683,42 @@ export function FlowsView({
               </div>
             </section>
           )}
+        </>
+      )}
 
+      {/* TAB: STORAGE GOVERNANCE & DATA RETENTION */}
+      {subTab === 'storage' && (
+        <>
+          {mode === 'live' && hubUrl && token ? (
+            <StorageGovernancePanel hubUrl={hubUrl} token={token} />
+          ) : (
+            <section className="card">
+              <div className="muted" style={{ fontSize: 13 }}>
+                请先在「🔌 连接与外观」中以管理员令牌连接云端 Khora 引擎，即可查看 SQLite 存储占用、配置数据留存策略并执行清理压缩。
+              </div>
+            </section>
+          )}
+        </>
+      )}
+
+      {/* TAB: PUBLIC SHOWCASE OBSERVER & GUEST PASSES */}
+      {subTab === 'access' && (
+        <>
+          {mode === 'live' && hubUrl && token ? (
+            <AccessShowcasePanel hubUrl={hubUrl} token={token} spaces={spaces} />
+          ) : (
+            <section className="card">
+              <div className="muted" style={{ fontSize: 13 }}>
+                请先在「🔌 连接与外观」中以管理员令牌连接云端 Khora 引擎，即可签发公网只读脱敏令牌与限时会客令牌。
+              </div>
+            </section>
+          )}
+        </>
+      )}
+
+      {/* TAB: GENERIC SYSTEM ONE (JEV) DECISION BRAIN */}
+      {subTab === 'decision' && (
+        <>
           {/* Generic System One (JEV) Engine Decision Layer */}
           {mode === 'live' && hubUrl && token && (
             <section className="card">
@@ -1831,6 +1968,22 @@ export function FlowsView({
                     />
                     <span>3. 工具审批风险评估</span>
                   </label>
+                  <label className="checkbox-row" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                    <input
+                      type="checkbox"
+                      checked={jevSubtaskMatch}
+                      onChange={(e) => setJevSubtaskMatch(e.target.checked)}
+                    />
+                    <span>4. 目标子任务智能选人 / 选验收人</span>
+                  </label>
+                  <label className="checkbox-row" style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
+                    <input
+                      type="checkbox"
+                      checked={jevMemAdmission}
+                      onChange={(e) => setJevMemAdmission(e.target.checked)}
+                    />
+                    <span>5. 记忆准入与冷热分级</span>
+                  </label>
                 </div>
 
                 <div style={{ gridColumn: '1 / -1', display: 'flex', gap: 8 }}>
@@ -1854,6 +2007,8 @@ export function FlowsView({
                           enable_inbound_routing: jevInboundRouting,
                           enable_handoff_supervision: jevHandoffSup,
                           enable_approval_triage: jevApprovalTriage,
+                          enable_subtask_matching: jevSubtaskMatch,
+                          enable_memory_admission: jevMemAdmission,
                           approval_auto_mode: jevApprovalMode,
                         })
                         .then((res) => {
@@ -1924,7 +2079,12 @@ export function FlowsView({
               </details>
             </section>
           )}
+        </>
+      )}
 
+      {/* TAB: FLEET ADAPTER SELF-UPGRADE & HOT CONFIG */}
+      {subTab === 'fleet' && (
+        <>
           {/* Fleet Adapter Self-Upgrade & Cloud Hot-Config Center */}
           {mode === 'live' && hubUrl && token && (
             <section className="card">
@@ -2464,7 +2624,12 @@ export function FlowsView({
               </details>
             </section>
           )}
+        </>
+      )}
 
+      {/* TAB: ENGINE CONNECTION & APPEARANCE */}
+      {subTab === 'connect' && (
+        <>
           {/* Scene Theme & Display Preferences (Collapsed by default so Settings focuses on real engineering ops) */}
           {onChangeWorldSkin && (
             <details className="card" style={{ cursor: 'pointer' }}>
@@ -3186,6 +3351,8 @@ export function FlowsView({
           </details>
         </>
       )}
+        </div>
+      </div>
     </div>
   );
 }

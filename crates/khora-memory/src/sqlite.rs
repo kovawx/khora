@@ -1,8 +1,9 @@
 //! Persistent SQLite WAL-mode cognitive memory store (`event_log`, `memory_cards`,
 //! `memory_card_entities`, 0-Token decay sweep, and 1-hop associative recall).
 
-use std::collections::HashMap;
-use std::path::Path;
+use std::collections::{HashMap, HashSet};
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
@@ -10,11 +11,12 @@ use khora_proto::{
     ErrCode, EventLogRecord, EvolutionProposal, ExtDocument, FlowEdge, GoalRecord, GoalStatus,
     MemScope, MemTier, MemoryCard, NodeMeta, NodePricing, NodeRecordItem, NodeRecordsResponse,
     OffboardMemPolicy, OpCode, ProposalStatus, ReasoningEffort, RelationImpression, ScheduledTask,
-    SecurityPolicy, Space, SubtaskRecord, SubtaskStatus, UsageStats,
+    SecurityPolicy, Space, SubtaskRecord, SubtaskStatus, UsageStats, compute_stable_hash_hex,
 };
 use rusqlite::{
     Connection, OptionalExtension, Row, params, params_from_iter, types::Value as SqlVal,
 };
+use serde::{Deserialize, Serialize};
 
 use crate::embeddings::{
     EmbeddingProvider, decode_f32_le, encode_f32_le, format_card_embedding_text,
@@ -222,6 +224,10 @@ CREATE INDEX IF NOT EXISTS idx_goal_subtasks_goal
     ON goal_subtasks (goal_id, created_at ASC);
 ";
 
+/// Payload size threshold (64 KiB) above which `ext_documents` JSON values are transparently
+/// offloaded into content-addressed files under `blob_dir` so the transactional SQLite WAL stays lean.
+const EXT_BLOB_OFFLOAD_THRESHOLD_BYTES: usize = 65_536;
+
 /// Persistent Rust-native SQLite WAL store for 0-Token event logs and multi-scope memory cards.
 #[derive(Debug)]
 pub struct SqliteMemoryStore {
@@ -229,6 +235,7 @@ pub struct SqliteMemoryStore {
     card_seq: AtomicU64,
     proposal_seq: AtomicU64,
     embedder: Option<Arc<dyn EmbeddingProvider>>,
+    blob_dir: Option<PathBuf>,
 }
 
 /// Structured per-turn usage record hydrated from persisted `TurnDone (204)` events in `event_log`.
@@ -244,20 +251,159 @@ pub struct TurnUsageRecord {
     pub usage: UsageStats,
 }
 
+/// Configurable 0-Token engine storage retention & pruning policy.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageRetentionPolicy {
+    /// Maximum age in days for `event_log` rows (`0` disables age pruning).
+    #[serde(default = "default_event_log_retention_days")]
+    pub event_log_retention_days: u32,
+    /// Hard ceiling on `event_log` row count (`0` disables row cap; never drops below 2,000 rows).
+    #[serde(default = "default_event_log_max_rows")]
+    pub event_log_max_rows: u64,
+    /// Maximum age in days for `world.artifacts` and `world.subtask_progress` ext docs (`0` disables).
+    #[serde(default = "default_artifact_retention_days")]
+    pub artifact_retention_days: u32,
+    /// Maximum age in days for resolved `evolution_proposals` (`0` disables).
+    #[serde(default = "default_resolved_proposal_retention_days")]
+    pub resolved_proposal_retention_days: u32,
+    /// Maximum age in days for unpinned ColdArchive `memory_cards` (`0` disables; pinned cards are NEVER pruned).
+    #[serde(default)]
+    pub cold_memory_retention_days: u32,
+    /// Maximum age in days for revoked/expired access passes & resolved renewals (`0` disables auto-purge).
+    #[serde(default = "default_inactive_pass_retention_days")]
+    pub inactive_pass_retention_days: u32,
+    /// Age in days after which bulky `op=204` (`TurnDone`) `output` payloads are compacted to 512-char summaries while keeping all usage/billing metadata intact (`0` disables).
+    #[serde(default = "default_event_payload_compact_days")]
+    pub event_payload_compact_days: u32,
+    /// Automatically offload oversized (`>= 64 KiB`) `ext_documents` payloads to content-addressed disk blobs and GC orphaned blob files.
+    #[serde(default = "default_offload_large_ext_docs")]
+    pub offload_large_ext_docs: bool,
+    /// Run `PRAGMA wal_checkpoint(TRUNCATE)` and `PRAGMA optimize` after pruning.
+    #[serde(default = "default_compact_wal")]
+    pub compact_wal: bool,
+}
+
+fn default_event_log_retention_days() -> u32 {
+    30
+}
+fn default_event_log_max_rows() -> u64 {
+    50_000
+}
+fn default_artifact_retention_days() -> u32 {
+    30
+}
+fn default_resolved_proposal_retention_days() -> u32 {
+    30
+}
+fn default_inactive_pass_retention_days() -> u32 {
+    7
+}
+fn default_event_payload_compact_days() -> u32 {
+    7
+}
+fn default_offload_large_ext_docs() -> bool {
+    true
+}
+fn default_compact_wal() -> bool {
+    true
+}
+
+impl Default for StorageRetentionPolicy {
+    fn default() -> Self {
+        Self {
+            event_log_retention_days: default_event_log_retention_days(),
+            event_log_max_rows: default_event_log_max_rows(),
+            artifact_retention_days: default_artifact_retention_days(),
+            resolved_proposal_retention_days: default_resolved_proposal_retention_days(),
+            cold_memory_retention_days: 0,
+            inactive_pass_retention_days: default_inactive_pass_retention_days(),
+            event_payload_compact_days: default_event_payload_compact_days(),
+            offload_large_ext_docs: default_offload_large_ext_docs(),
+            compact_wal: default_compact_wal(),
+        }
+    }
+}
+
+/// Per-namespace byte usage breakdown for `ext_documents`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamespaceStorageStat {
+    pub namespace: String,
+    pub doc_count: u64,
+    pub total_bytes: u64,
+}
+
+/// Live SQLite storage telemetry returned by `GET /v1/world/storage`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StorageStats {
+    pub page_size: u64,
+    pub page_count: u64,
+    pub freelist_count: u64,
+    pub db_bytes: u64,
+    pub reclaimable_bytes: u64,
+    pub event_log_rows: u64,
+    pub event_log_bytes: u64,
+    pub memory_cards_rows: u64,
+    pub memory_synapses_rows: u64,
+    pub goals_rows: u64,
+    pub goal_subtasks_rows: u64,
+    pub ext_documents_rows: u64,
+    pub ext_documents_bytes: u64,
+    pub nodes_state_rows: u64,
+    pub evolution_proposals_rows: u64,
+    pub scheduled_tasks_rows: u64,
+    #[serde(default)]
+    pub blob_files_count: u64,
+    #[serde(default)]
+    pub blob_disk_bytes: u64,
+    pub top_ext_namespaces: Vec<NamespaceStorageStat>,
+}
+
+/// Result summary of a storage retention / pruning pass.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StoragePruneReport {
+    pub ran_at: i64,
+    pub pruned_events: u64,
+    pub compacted_event_payloads: u64,
+    pub pruned_artifacts: u64,
+    pub pruned_proposals: u64,
+    pub pruned_cold_cards: u64,
+    pub pruned_orphan_synapses: u64,
+    pub pruned_orphan_sync_hashes: u64,
+    pub pruned_passes: u64,
+    pub pruned_renewals: u64,
+    pub purged_guest_nodes: u64,
+    pub offloaded_ext_docs: u64,
+    pub offloaded_ext_bytes: u64,
+    pub gc_orphan_blobs: u64,
+    pub vacuumed: bool,
+    pub db_bytes_before: u64,
+    pub db_bytes_after: u64,
+}
+
 impl SqliteMemoryStore {
     /// Opens an in-memory SQLite store (suitable for unit and integration tests).
     pub fn open_in_memory() -> Result<Self, ErrCode> {
         let conn = Connection::open_in_memory().map_err(|_| ErrCode::InternalError)?;
-        Self::init(conn)
+        Self::init(conn, None)
     }
 
-    /// Opens or creates a persistent SQLite WAL database at `path`.
+    /// Opens or creates a persistent SQLite WAL database at `path` and configures a sibling
+    /// content-addressed `blobs/` directory for oversized external documents.
     pub fn open_file(path: impl AsRef<Path>) -> Result<Self, ErrCode> {
-        let conn = Connection::open(path).map_err(|_| ErrCode::InternalError)?;
-        Self::init(conn)
+        let p = path.as_ref();
+        let conn = Connection::open(p).map_err(|_| ErrCode::InternalError)?;
+        let blob_dir = p.parent().map(|dir| dir.join("blobs"));
+        Self::init(conn, blob_dir)
     }
 
-    fn init(conn: Connection) -> Result<Self, ErrCode> {
+    /// Overrides the external blob offload directory (useful in tests or custom layouts).
+    #[must_use]
+    pub fn with_blob_dir(mut self, blob_dir: Option<PathBuf>) -> Self {
+        self.blob_dir = blob_dir;
+        self
+    }
+
+    fn init(conn: Connection, blob_dir: Option<PathBuf>) -> Result<Self, ErrCode> {
         conn.execute_batch(SCHEMA_SQL)
             .map_err(|_| ErrCode::InternalError)?;
         // Safe backwards-compatible migration for existing SQLite databases created before `previous_essence`.
@@ -311,6 +457,7 @@ impl SqliteMemoryStore {
             card_seq: AtomicU64::new(start_seq),
             proposal_seq: AtomicU64::new(start_proposal_seq),
             embedder: None,
+            blob_dir,
         })
     }
 
@@ -526,6 +673,100 @@ impl SqliteMemoryStore {
             }
         }
 
+        Ok(records)
+    }
+
+    /// Loads the latest dialogue events (`ClientInput = 201` and `TurnDone = 204`) in
+    /// chronological order (`oldest -> newest`), optionally scoped to `space_id`.
+    /// Skips system service telemetry (`space_id IS NULL` or `actor_id LIKE 'sys_%'`).
+    pub fn load_recent_dialogue_events(
+        &self,
+        space_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<EventLogRecord>, ErrCode> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit.min(100)).unwrap_or(100);
+        let op_in = OpCode::ClientInput as i64;
+        let op_done = OpCode::TurnDone as i64;
+        let mut records = Vec::new();
+        if let Some(sid) = space_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT event_id, space_id, actor_id, op, payload_json, ts
+                     FROM event_log
+                     WHERE space_id = ?1
+                       AND op IN (?2, ?3)
+                       AND actor_id NOT LIKE 'sys_%'
+                     ORDER BY seq_id DESC
+                     LIMIT ?4",
+                )
+                .map_err(|_| ErrCode::InternalError)?;
+            let rows = stmt
+                .query_map(params![sid, op_in, op_done, limit_i64], parse_event_row)
+                .map_err(|_| ErrCode::InternalError)?;
+            for item in rows {
+                let parsed = item.map_err(|_| ErrCode::InternalError)??;
+                records.push(parsed);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT event_id, space_id, actor_id, op, payload_json, ts
+                     FROM event_log
+                     WHERE op IN (?1, ?2)
+                       AND space_id IS NOT NULL
+                       AND actor_id NOT LIKE 'sys_%'
+                     ORDER BY seq_id DESC
+                     LIMIT ?3",
+                )
+                .map_err(|_| ErrCode::InternalError)?;
+            let rows = stmt
+                .query_map(params![op_in, op_done, limit_i64], parse_event_row)
+                .map_err(|_| ErrCode::InternalError)?;
+            for item in rows {
+                let parsed = item.map_err(|_| ErrCode::InternalError)??;
+                records.push(parsed);
+            }
+        }
+        records.reverse();
+        Ok(records)
+    }
+
+    /// Loads up to `limit` newest events with `ts >= since_ts`, returned in chronological order
+    /// (`oldest -> newest`), so time-windowed World Digests always aggregate recent activity even
+    /// when `event_log` has tens of thousands of historical rows.
+    pub fn load_events_since(
+        &self,
+        since_ts: i64,
+        limit: usize,
+    ) -> Result<Vec<EventLogRecord>, ErrCode> {
+        if limit == 0 {
+            return Ok(Vec::new());
+        }
+        let limit_i64 = i64::try_from(limit.min(10_000)).unwrap_or(10_000);
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT event_id, space_id, actor_id, op, payload_json, ts
+                 FROM event_log
+                 WHERE ts >= ?1
+                 ORDER BY seq_id DESC
+                 LIMIT ?2",
+            )
+            .map_err(|_| ErrCode::InternalError)?;
+        let rows = stmt
+            .query_map(params![since_ts, limit_i64], parse_event_row)
+            .map_err(|_| ErrCode::InternalError)?;
+        let mut records = Vec::new();
+        for item in rows {
+            let parsed = item.map_err(|_| ErrCode::InternalError)??;
+            records.push(parsed);
+        }
+        records.reverse();
         Ok(records)
     }
 
@@ -2143,8 +2384,60 @@ impl SqliteMemoryStore {
         Ok(out)
     }
 
+    fn write_blob_pointer(&self, raw_json: &str) -> Result<Option<String>, ErrCode> {
+        let Some(ref dir) = self.blob_dir else {
+            return Ok(None);
+        };
+        if raw_json.len() < EXT_BLOB_OFFLOAD_THRESHOLD_BYTES {
+            return Ok(None);
+        }
+        fs::create_dir_all(dir).map_err(|_| ErrCode::InternalError)?;
+        let hash = compute_stable_hash_hex(raw_json);
+        let target = dir.join(format!("{hash}.blob"));
+        if !target.exists() {
+            let tmp = dir.join(format!("{hash}.{}.tmp", std::process::id()));
+            fs::write(&tmp, raw_json.as_bytes()).map_err(|_| ErrCode::InternalError)?;
+            if fs::rename(&tmp, &target).is_err() {
+                let _ = fs::remove_file(&tmp);
+                if !target.exists() {
+                    fs::write(&target, raw_json.as_bytes()).map_err(|_| ErrCode::InternalError)?;
+                }
+            }
+        }
+        let ptr = serde_json::json!({
+            "__khora_blob_v1": {
+                "sha256": hash,
+                "raw_bytes": raw_json.len(),
+            }
+        });
+        Ok(Some(ptr.to_string()))
+    }
+
+    fn hydrate_ext_doc(&self, mut doc: ExtDocument) -> Result<ExtDocument, ErrCode> {
+        let maybe_sha = doc
+            .data
+            .get("__khora_blob_v1")
+            .and_then(|v| v.get("sha256"))
+            .and_then(serde_json::Value::as_str)
+            .map(ToString::to_string);
+        if let Some(sha) = maybe_sha
+            && sha.chars().all(|c| c.is_ascii_hexdigit())
+            && !sha.is_empty()
+            && let Some(ref dir) = self.blob_dir
+        {
+            let path = dir.join(format!("{sha}.blob"));
+            if let Ok(raw) = fs::read_to_string(&path)
+                && let Ok(parsed) = serde_json::from_str::<serde_json::Value>(&raw)
+            {
+                doc.data = parsed;
+            }
+        }
+        Ok(doc)
+    }
+
     /// Upserts an opaque external JSON document under `(namespace, key)`, incrementing `version`
-    /// starting at `1` on insert and `prev + 1` on update.
+    /// starting at `1` on insert and `prev + 1` on update. Oversized documents (`>= 64 KiB`) are
+    /// transparently offloaded to content-addressed files under `blob_dir`.
     pub fn put_ext_doc(
         &self,
         namespace: &str,
@@ -2155,7 +2448,11 @@ impl SqliteMemoryStore {
         if namespace.trim().is_empty() || key.trim().is_empty() {
             return Err(ErrCode::InvalidPayload);
         }
-        let data_json = serde_json::to_string(data).map_err(|_| ErrCode::InvalidPayload)?;
+        let raw_json = serde_json::to_string(data).map_err(|_| ErrCode::InvalidPayload)?;
+        let stored_json = match self.write_blob_pointer(&raw_json)? {
+            Some(ptr) => ptr,
+            None => raw_json,
+        };
         let version_raw: i64 = self
             .conn
             .query_row(
@@ -2166,7 +2463,7 @@ impl SqliteMemoryStore {
                     data_json = excluded.data_json,
                     updated_at = excluded.updated_at
                  RETURNING version",
-                params![namespace, key, data_json, now_ts],
+                params![namespace, key, stored_json, now_ts],
                 |row| row.get(0),
             )
             .map_err(|_| ErrCode::InternalError)?;
@@ -2194,7 +2491,7 @@ impl SqliteMemoryStore {
             .optional()
             .map_err(|_| ErrCode::InternalError)?;
         match row_opt {
-            Some(parsed) => Ok(Some(parsed?)),
+            Some(parsed) => Ok(Some(self.hydrate_ext_doc(parsed?)?)),
             None => Ok(None),
         }
     }
@@ -2215,7 +2512,8 @@ impl SqliteMemoryStore {
             .map_err(|_| ErrCode::InternalError)?;
         let mut out = Vec::new();
         for item in rows {
-            out.push(item.map_err(|_| ErrCode::InternalError)??);
+            let doc = item.map_err(|_| ErrCode::InternalError)??;
+            out.push(self.hydrate_ext_doc(doc)?);
         }
         Ok(out)
     }
@@ -2230,6 +2528,442 @@ impl SqliteMemoryStore {
             )
             .map_err(|_| ErrCode::InternalError)?;
         Ok(affected > 0)
+    }
+
+    /// Permanently deletes a goal and all its cascaded `goal_subtasks`, returning `true` if removed.
+    pub fn delete_goal(&self, goal_id: &str) -> Result<bool, ErrCode> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM goals WHERE goal_id = ?1", params![goal_id])
+            .map_err(|_| ErrCode::InternalError)?;
+        Ok(affected > 0)
+    }
+
+    /// Permanently deletes persisted state for a purged/offboarded node (metadata, policies,
+    /// consolidation cursor, and relation edges), returning `true` if any state was removed.
+    pub fn delete_node_state(&self, node_id: &str) -> Result<bool, ErrCode> {
+        let n1 = self
+            .conn
+            .execute(
+                "DELETE FROM nodes_state WHERE node_id = ?1",
+                params![node_id],
+            )
+            .map_err(|_| ErrCode::InternalError)?;
+        let n2 = self
+            .conn
+            .execute(
+                "DELETE FROM node_policies WHERE node_id = ?1",
+                params![node_id],
+            )
+            .map_err(|_| ErrCode::InternalError)?;
+        let n3 = self
+            .conn
+            .execute(
+                "DELETE FROM consolidation_cursors WHERE node_id = ?1",
+                params![node_id],
+            )
+            .map_err(|_| ErrCode::InternalError)?;
+        let n4 = self
+            .conn
+            .execute(
+                "DELETE FROM node_relations WHERE source_node_id = ?1 OR target_node_id = ?1",
+                params![node_id],
+            )
+            .map_err(|_| ErrCode::InternalError)?;
+        Ok((n1 + n2 + n3 + n4) > 0)
+    }
+
+    /// Collects live SQLite file size, page freelist, table row counts, and top `ext_documents`
+    /// namespace usage for `GET /v1/world/storage`.
+    pub fn storage_stats(&self) -> Result<StorageStats, ErrCode> {
+        let query_u64 = |sql: &str| -> Result<u64, ErrCode> {
+            let v: i64 = self
+                .conn
+                .query_row(sql, [], |row| row.get(0))
+                .map_err(|_| ErrCode::InternalError)?;
+            Ok(u64::try_from(v.max(0)).unwrap_or(0))
+        };
+        let page_size = query_u64("PRAGMA page_size")?;
+        let page_count = query_u64("PRAGMA page_count")?;
+        let freelist_count = query_u64("PRAGMA freelist_count")?;
+        let event_log_rows = query_u64("SELECT COUNT(*) FROM event_log")?;
+        let event_log_bytes =
+            query_u64("SELECT COALESCE(SUM(LENGTH(payload_json)), 0) FROM event_log")?;
+        let memory_cards_rows = query_u64("SELECT COUNT(*) FROM memory_cards")?;
+        let memory_synapses_rows = query_u64("SELECT COUNT(*) FROM memory_synapses")?;
+        let goals_rows = query_u64("SELECT COUNT(*) FROM goals")?;
+        let goal_subtasks_rows = query_u64("SELECT COUNT(*) FROM goal_subtasks")?;
+        let ext_documents_rows = query_u64("SELECT COUNT(*) FROM ext_documents")?;
+        let ext_documents_bytes =
+            query_u64("SELECT COALESCE(SUM(LENGTH(data_json)), 0) FROM ext_documents")?;
+        let nodes_state_rows = query_u64("SELECT COUNT(*) FROM nodes_state")?;
+        let evolution_proposals_rows = query_u64("SELECT COUNT(*) FROM evolution_proposals")?;
+        let scheduled_tasks_rows = query_u64("SELECT COUNT(*) FROM scheduled_tasks")?;
+
+        let mut stmt = self
+            .conn
+            .prepare(
+                "SELECT namespace, COUNT(*), COALESCE(SUM(LENGTH(data_json)), 0)
+                 FROM ext_documents
+                 GROUP BY namespace
+                 ORDER BY 3 DESC
+                 LIMIT 12",
+            )
+            .map_err(|_| ErrCode::InternalError)?;
+        let ns_rows = stmt
+            .query_map([], |row| {
+                let ns: String = row.get(0)?;
+                let cnt: i64 = row.get(1)?;
+                let sz: i64 = row.get(2)?;
+                Ok(NamespaceStorageStat {
+                    namespace: ns,
+                    doc_count: u64::try_from(cnt.max(0)).unwrap_or(0),
+                    total_bytes: u64::try_from(sz.max(0)).unwrap_or(0),
+                })
+            })
+            .map_err(|_| ErrCode::InternalError)?;
+        let mut top_ext_namespaces = Vec::new();
+        for item in ns_rows {
+            top_ext_namespaces.push(item.map_err(|_| ErrCode::InternalError)?);
+        }
+
+        let mut blob_files_count = 0u64;
+        let mut blob_disk_bytes = 0u64;
+        if let Some(ref dir) = self.blob_dir
+            && let Ok(entries) = fs::read_dir(dir)
+        {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if p.extension().and_then(|s| s.to_str()) == Some("blob")
+                    && let Ok(meta) = entry.metadata()
+                {
+                    blob_files_count = blob_files_count.saturating_add(1);
+                    blob_disk_bytes = blob_disk_bytes.saturating_add(meta.len());
+                }
+            }
+        }
+
+        Ok(StorageStats {
+            page_size,
+            page_count,
+            freelist_count,
+            db_bytes: page_count.saturating_mul(page_size),
+            reclaimable_bytes: freelist_count.saturating_mul(page_size),
+            event_log_rows,
+            event_log_bytes,
+            memory_cards_rows,
+            memory_synapses_rows,
+            goals_rows,
+            goal_subtasks_rows,
+            ext_documents_rows,
+            ext_documents_bytes,
+            nodes_state_rows,
+            evolution_proposals_rows,
+            scheduled_tasks_rows,
+            blob_files_count,
+            blob_disk_bytes,
+            top_ext_namespaces,
+        })
+    }
+
+    /// Runs a bounded, 0-Token retention & garbage-collection sweep across append-only tables,
+    /// oversized external documents, orphaned blobs/memory metadata, and SQLite WAL / freelist pages.
+    pub fn prune_storage(
+        &mut self,
+        policy: &StorageRetentionPolicy,
+        now_ts: i64,
+        protected_artifact_keys: &HashSet<String>,
+        vacuum: bool,
+    ) -> Result<StoragePruneReport, ErrCode> {
+        let before_stats = self.storage_stats()?;
+        let mut report = StoragePruneReport {
+            ran_at: now_ts,
+            db_bytes_before: before_stats.db_bytes,
+            ..StoragePruneReport::default()
+        };
+
+        // 0. Transparently offload legacy oversized inline `ext_documents` (>= 64 KiB) to `blob_dir`.
+        if policy.offload_large_ext_docs && self.blob_dir.is_some() {
+            let oversized: Vec<(String, String, String)> = {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT namespace, doc_key, data_json
+                         FROM ext_documents
+                         WHERE LENGTH(data_json) >= ?1",
+                    )
+                    .map_err(|_| ErrCode::InternalError)?;
+                stmt.query_map(params![EXT_BLOB_OFFLOAD_THRESHOLD_BYTES as i64], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })
+                .map_err(|_| ErrCode::InternalError)?
+                .filter_map(Result::ok)
+                .collect()
+            };
+            for (ns, key, raw_json) in oversized {
+                if raw_json.contains("\"__khora_blob_v1\"") {
+                    continue;
+                }
+                let raw_len = raw_json.len() as u64;
+                if let Some(ptr) = self.write_blob_pointer(&raw_json)? {
+                    let updated = self
+                        .conn
+                        .execute(
+                            "UPDATE ext_documents SET data_json = ?1 WHERE namespace = ?2 AND doc_key = ?3",
+                            params![ptr, ns, key],
+                        )
+                        .map_err(|_| ErrCode::InternalError)?;
+                    if updated > 0 {
+                        report.offloaded_ext_docs = report.offloaded_ext_docs.saturating_add(1);
+                        report.offloaded_ext_bytes =
+                            report.offloaded_ext_bytes.saturating_add(raw_len);
+                    }
+                }
+            }
+        }
+
+        // 1. Prune `event_log` by retention age while always preserving at least the newest 2,000 rows.
+        const MIN_KEEP_EVENTS: i64 = 2_000;
+        if policy.event_log_retention_days > 0 {
+            let cutoff = now_ts.saturating_sub(i64::from(policy.event_log_retention_days) * 86_400);
+            let floor_seq: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT seq_id FROM event_log ORDER BY seq_id DESC LIMIT 1 OFFSET ?1",
+                    params![MIN_KEEP_EVENTS],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ErrCode::InternalError)?;
+            if let Some(max_deletable_seq) = floor_seq {
+                let deleted = self
+                    .conn
+                    .execute(
+                        "DELETE FROM event_log WHERE ts < ?1 AND seq_id <= ?2",
+                        params![cutoff, max_deletable_seq],
+                    )
+                    .map_err(|_| ErrCode::InternalError)?;
+                report.pruned_events = report.pruned_events.saturating_add(deleted as u64);
+            }
+        }
+        // 1b. Enforce hard row ceiling on `event_log`.
+        if policy.event_log_max_rows > 0 {
+            let keep = i64::try_from(policy.event_log_max_rows.max(MIN_KEEP_EVENTS as u64))
+                .unwrap_or(i64::MAX);
+            let floor_seq: Option<i64> = self
+                .conn
+                .query_row(
+                    "SELECT seq_id FROM event_log ORDER BY seq_id DESC LIMIT 1 OFFSET ?1",
+                    params![keep],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|_| ErrCode::InternalError)?;
+            if let Some(max_deletable_seq) = floor_seq {
+                let deleted = self
+                    .conn
+                    .execute(
+                        "DELETE FROM event_log WHERE seq_id <= ?1",
+                        params![max_deletable_seq],
+                    )
+                    .map_err(|_| ErrCode::InternalError)?;
+                report.pruned_events = report.pruned_events.saturating_add(deleted as u64);
+            }
+        }
+
+        // 1c. Compact bulky aged `op=204` (`TurnDone`) output payloads while preserving 100% of
+        // usage/billing/model/status metadata for annual digests and ledgers.
+        if policy.event_payload_compact_days > 0 {
+            let cutoff =
+                now_ts.saturating_sub(i64::from(policy.event_payload_compact_days) * 86_400);
+            let candidates: Vec<(i64, String)> = {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT seq_id, payload_json
+                         FROM event_log
+                         WHERE op = 204 AND ts < ?1 AND LENGTH(payload_json) > 1024
+                         LIMIT 500",
+                    )
+                    .map_err(|_| ErrCode::InternalError)?;
+                stmt.query_map(params![cutoff], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|_| ErrCode::InternalError)?
+                .filter_map(Result::ok)
+                .collect()
+            };
+            for (seq_id, raw) in candidates {
+                let Ok(mut val) = serde_json::from_str::<serde_json::Value>(&raw) else {
+                    continue;
+                };
+                let mut changed = false;
+                if let Some(obj) = val.as_object_mut() {
+                    if let Some(out_str) = obj.get("output").and_then(serde_json::Value::as_str)
+                        && out_str.chars().count() > 512
+                    {
+                        let snippet: String = out_str.chars().take(512).collect();
+                        obj.insert(
+                            "output".to_string(),
+                            serde_json::Value::String(format!("{snippet}... [compacted]")),
+                        );
+                        changed = true;
+                    }
+                    if obj
+                        .get("phases")
+                        .and_then(serde_json::Value::as_array)
+                        .is_some_and(|a| !a.is_empty())
+                    {
+                        obj.insert("phases".to_string(), serde_json::Value::Array(Vec::new()));
+                        changed = true;
+                    }
+                }
+                if changed && let Ok(compacted) = serde_json::to_string(&val) {
+                    let _ = self.conn.execute(
+                        "UPDATE event_log SET payload_json = ?1 WHERE seq_id = ?2",
+                        params![compacted, seq_id],
+                    );
+                    report.compacted_event_payloads =
+                        report.compacted_event_payloads.saturating_add(1);
+                }
+            }
+        }
+
+        // 2. Prune aged `world.artifacts` and `world.subtask_progress` docs (skipping active goal keys).
+        if policy.artifact_retention_days > 0 {
+            let cutoff = now_ts.saturating_sub(i64::from(policy.artifact_retention_days) * 86_400);
+            for ns in ["world.artifacts", "world.subtask_progress"] {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT doc_key FROM ext_documents WHERE namespace = ?1 AND updated_at < ?2",
+                    )
+                    .map_err(|_| ErrCode::InternalError)?;
+                let keys: Vec<String> = stmt
+                    .query_map(params![ns, cutoff], |row| row.get::<_, String>(0))
+                    .map_err(|_| ErrCode::InternalError)?
+                    .filter_map(Result::ok)
+                    .filter(|k| !protected_artifact_keys.contains(k))
+                    .collect();
+                for k in keys {
+                    let deleted = self
+                        .conn
+                        .execute(
+                            "DELETE FROM ext_documents WHERE namespace = ?1 AND doc_key = ?2",
+                            params![ns, k],
+                        )
+                        .map_err(|_| ErrCode::InternalError)?;
+                    report.pruned_artifacts =
+                        report.pruned_artifacts.saturating_add(deleted as u64);
+                }
+            }
+        }
+
+        // 3. Prune aged resolved `evolution_proposals` (`status_code != 0`).
+        if policy.resolved_proposal_retention_days > 0 {
+            let cutoff = now_ts
+                .saturating_sub(i64::from(policy.resolved_proposal_retention_days) * 86_400);
+            let deleted = self
+                .conn
+                .execute(
+                    "DELETE FROM evolution_proposals WHERE status_code != 0 AND created_at < ?1",
+                    params![cutoff],
+                )
+                .map_err(|_| ErrCode::InternalError)?;
+            report.pruned_proposals = deleted as u64;
+        }
+
+        // 4. Optional ColdArchive unpinned memory card expiration (`pinned = 0` strictly enforced).
+        if policy.cold_memory_retention_days > 0 {
+            let cutoff =
+                now_ts.saturating_sub(i64::from(policy.cold_memory_retention_days) * 86_400);
+            let deleted = self
+                .conn
+                .execute(
+                    "DELETE FROM memory_cards
+                     WHERE mem_tier = 2 AND pinned = 0 AND last_recalled_at < ?1",
+                    params![cutoff],
+                )
+                .map_err(|_| ErrCode::InternalError)?;
+            report.pruned_cold_cards = deleted as u64;
+        }
+
+        // 5. Garbage-collect orphaned `memory_synapses` and `private_sync_hashes`.
+        let orphan_syn = self
+            .conn
+            .execute(
+                "DELETE FROM memory_synapses
+                 WHERE src_card_id NOT IN (SELECT card_id FROM memory_cards)
+                    OR dst_card_id NOT IN (SELECT card_id FROM memory_cards)",
+                [],
+            )
+            .map_err(|_| ErrCode::InternalError)?;
+        report.pruned_orphan_synapses = orphan_syn as u64;
+
+        let orphan_sync = self
+            .conn
+            .execute(
+                "DELETE FROM private_sync_hashes
+                 WHERE card_id NOT IN (SELECT card_id FROM memory_cards)",
+                [],
+            )
+            .map_err(|_| ErrCode::InternalError)?;
+        report.pruned_orphan_sync_hashes = orphan_sync as u64;
+
+        // 5b. Mark-and-sweep orphan `.blob` files no longer referenced by any `ext_documents` pointer.
+        if let Some(ref dir) = self.blob_dir
+            && dir.exists()
+        {
+            let mut referenced = HashSet::new();
+            if let Ok(mut stmt) = self.conn.prepare(
+                "SELECT data_json FROM ext_documents WHERE data_json LIKE '%__khora_blob_v1%'",
+            ) && let Ok(rows) = stmt.query_map([], |row| row.get::<_, String>(0))
+            {
+                for raw in rows.flatten() {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+                        && let Some(sha) = val
+                            .get("__khora_blob_v1")
+                            .and_then(|v| v.get("sha256"))
+                            .and_then(serde_json::Value::as_str)
+                    {
+                        referenced.insert(sha.to_string());
+                    }
+                }
+            }
+            if let Ok(entries) = fs::read_dir(dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.extension().and_then(|s| s.to_str()) == Some("blob")
+                        && let Some(stem) = p.file_stem().and_then(|s| s.to_str())
+                        && !referenced.contains(stem)
+                        && fs::remove_file(&p).is_ok()
+                    {
+                        report.gc_orphan_blobs = report.gc_orphan_blobs.saturating_add(1);
+                    }
+                }
+            }
+        }
+
+        // 6. Optional WAL checkpoint / optimize / full VACUUM.
+        if policy.compact_wal {
+            let _ = self
+                .conn
+                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE); PRAGMA optimize;");
+        }
+        if vacuum {
+            self.conn
+                .execute_batch("VACUUM;")
+                .map_err(|_| ErrCode::InternalError)?;
+            report.vacuumed = true;
+        }
+
+        let after_stats = self.storage_stats()?;
+        report.db_bytes_after = after_stats.db_bytes;
+        Ok(report)
     }
 }
 
@@ -3439,7 +4173,7 @@ mod tests {
         )
         .map_err(|_| ErrCode::InternalError)?;
 
-        let mut store = SqliteMemoryStore::init(conn)?;
+        let mut store = SqliteMemoryStore::init(conn, None)?;
         let legacy = store
             .get_proposal("ep_legacy_1")?
             .ok_or(ErrCode::InvalidPayload)?;

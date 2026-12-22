@@ -109,7 +109,7 @@ impl HubState {
                 );
                 fresh
             });
-        Self {
+        let state = Self {
             engine,
             tokens,
             node_conns: RwLock::new(HashMap::new()),
@@ -124,7 +124,9 @@ impl HubState {
             outbound_capacity: outbound_capacity.max(1),
             out_seq: AtomicU64::new(1),
             conn_seq: AtomicU64::new(1),
-        }
+        };
+        crate::access::hydrate_access_passes(&state);
+        state
     }
 
     /// Persists a dynamically provisioned node Bearer token in internal SQLite storage so
@@ -888,6 +890,16 @@ impl HubState {
         })?;
         map.remove(node_id);
         Ok(())
+    }
+
+    /// Best-effort immediate disconnect of a live node WS session (e.g., on guest pass expiry/revocation).
+    pub fn disconnect_node(&self, node_id: &str) {
+        let _ = self.drop_node_conn(node_id);
+        let _ = self.engine.handle_node_disconnect(
+            node_id,
+            khora_proto::ReasonCode::GracefulDisconnect,
+            self.now_ts(),
+        );
     }
 
     /// Executes admin node offboarding, drops the node's live connection handle, and forwards handoffs.

@@ -572,16 +572,16 @@ fn collect_local_memory_files(roots: &[PathBuf]) -> Vec<PathBuf> {
         } else if root.is_dir()
             && let Ok(rd) = fs::read_dir(root)
         {
-            let mut dir_entries: Vec<PathBuf> = rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
+            let mut dir_entries: Vec<PathBuf> =
+                rd.filter_map(|e| e.ok().map(|x| x.path())).collect();
             dir_entries.sort();
             for p in dir_entries {
                 if !p.is_file() {
                     continue;
                 }
-                let ok_ext = p
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("jsonl"));
+                let ok_ext = p.extension().and_then(|s| s.to_str()).is_some_and(|e| {
+                    e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("jsonl")
+                });
                 if ok_ext
                     && fs::metadata(&p).is_ok_and(|m| m.len() <= MAX_LOCAL_MEMORY_FILE_BYTES)
                     && seen.insert(p.clone())
@@ -594,7 +594,10 @@ fn collect_local_memory_files(roots: &[PathBuf]) -> Vec<PathBuf> {
     files
 }
 
-fn prune_revoked_from_local_mirror(path: &Path, revoked_hashes: &[String]) -> Result<(), AdapterError> {
+fn prune_revoked_from_local_mirror(
+    path: &Path,
+    revoked_hashes: &[String],
+) -> Result<(), AdapterError> {
     if revoked_hashes.is_empty() || !path.exists() {
         return Ok(());
     }
@@ -840,21 +843,22 @@ mod tests {
     }
 
     #[test]
-    fn prune_revoked_removes_deleted_cloud_cards_from_local_mirror() {
+    fn prune_revoked_removes_deleted_cloud_cards_from_local_mirror()
+    -> Result<(), Box<dyn std::error::Error>> {
         let dir = std::env::temp_dir().join(format!("khora_sync_prune_{}", current_unix_ts()));
         let _ = fs::create_dir_all(&dir);
         let md = dir.join("MEMORY.md");
         fs::write(
             &md,
             "# Notes\n- keep local manual note\n\n<!-- khora:private-sync -->\n- keep cloud card\n- revoke this card\n",
-        )
-        .expect("write");
+        )?;
         let revoked = vec![compute_stable_hash_hex("revoke this card")];
-        prune_revoked_from_local_mirror(&md, &revoked).expect("prune");
-        let after = fs::read_to_string(&md).expect("read");
+        prune_revoked_from_local_mirror(&md, &revoked)?;
+        let after = fs::read_to_string(&md)?;
         assert!(after.contains("keep local manual note"));
         assert!(after.contains("keep cloud card"));
         assert!(!after.contains("revoke this card"));
-        let _ = fs::remove_dir_all(&dir);
+        fs::remove_dir_all(&dir)?;
+        Ok(())
     }
 }

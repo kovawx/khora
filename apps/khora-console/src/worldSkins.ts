@@ -108,6 +108,7 @@ export interface WorldUsageBucket {
 
 export interface WorldUsageNodeSummary {
   node_id: string;
+  is_system_service?: boolean;
   lifecycle_state: number;
   active_model?: string | null;
   model_override?: string | null;
@@ -198,9 +199,15 @@ const ASCII_HIGHLIGHT_TOKENS = new Set([
   'late_bind_verifier',
   'goal_auto_plan',
   'persona_evolution',
+  'turn_completed',
+  'subtask_progress',
+  'inner_thought',
 ]);
 
 const DIGEST_HIGHLIGHT_KIND_LABELS: Record<string, string> = {
+  turn_completed: '💬 对话与工作',
+  subtask_progress: '📌 进度汇报',
+  inner_thought: '💭 内心独白',
   world_interact: '物件交互',
   artifact_put: '产物交付',
   self_organize_assign: '自组织派单',
@@ -280,6 +287,20 @@ export function formatDigestHighlightSummary(h: WorldDigestHighlight): string {
       const actor = readParamString(p, 'actor_id', h.actor_id || '?');
       const ver = readParamNumber(p, 'meta_version', 0);
       return `${actor} 完成了自主人设演化 (v${ver})`;
+    }
+    case 'turn_completed': {
+      const actor = readParamString(p, 'actor_id', h.actor_id || '?');
+      const sp = readParamString(p, 'space_id');
+      return sp ? `${actor} 在 ${sp} 完成了一轮回复/执行` : `${actor} 完成了一轮回复/执行`;
+    }
+    case 'subtask_progress': {
+      const actor = h.actor_id || '?';
+      const stId = readParamString(p, 'subtask_id');
+      return stId ? `${actor} 上报了 ${stId} 阶段进度` : `${actor} 上报了任务进展`;
+    }
+    case 'inner_thought': {
+      const actor = h.actor_id || '?';
+      return `${actor} 记录了一条内心独白`;
     }
     default:
       return h.summary || h.kind;

@@ -1278,7 +1278,16 @@ export function NodeMetaEditor(props: NodeMetaEditorProps) {
                           style={{ width: `${pct}%` }}
                         />
                       </div>
-                      <div className="meta-relation-note">{rel.note}</div>
+                      <div className="meta-relation-note">
+                        {(() => {
+                          const raw = (rel.note || '').trim();
+                          const m = raw.match(/^sp:(\S+)\s+n:(\d+)\s+ok:(\S+)/);
+                          if (m) {
+                            return `已在 ${m[1]} 协同 ${m[2]} 次 · 待角色在自省或合作中沉淀主观印象（可点击下方触发复盘）`;
+                          }
+                          return raw || '暂无主观印象';
+                        })()}
+                      </div>
                     </div>
                   );
                 })}

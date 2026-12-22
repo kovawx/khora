@@ -145,6 +145,7 @@ export type { EmployeeLocationKind, EmployeeLocationTarget, EmployeeLocationsMap
 import { HudEventFeed } from './components/HudEventFeed';
 import { InspectorDrawer } from './components/InspectorDrawer';
 import { WorkOverviewPanel } from './components/WorkOverviewPanel';
+import { GuestVisitorModal } from './components/AccessShowcasePanel';
 import { UsageAnalyticsView } from './components/UsageAnalyticsView';
 import { HumanInboxPopover, type HumanInboxItem } from './components/HumanInboxPopover';
 import {
@@ -659,6 +660,8 @@ export default function App() {
   const [glbModels, setGlbModels] = useState<GlbModelMeta[]>([]);
   const [glbModelUrls, setGlbModelUrls] = useState<Record<string, string>>({});
   const [devSyncAvailable, setDevSyncAvailable] = useState<boolean>(false);
+  const [isReadOnlyObserver, setIsReadOnlyObserver] = useState<boolean>(false);
+  const [guestModalOpen, setGuestModalOpen] = useState<boolean>(false);
   const [spriteSyncMessage, setSpriteSyncMessage] = useState<string | null>(null);
   const [spritePackModal, setSpritePackModal] = useState<{
     open: boolean;
@@ -2037,7 +2040,33 @@ export default function App() {
     pushToast('已恢复默认多层工作楼布局', 'cyan');
   }, [persistShelterDoc, pushHudFeed, pushToast]);
 
-  // Persist optional frontend avatar bindings to localStorage + Live `/v1/ext/ui.avatars/default` or Dev Sync
+  // Auto-detect Read-Only Observer mode (`kho_*`) via `/v1/auth/me` whenever live credentials change
+  useEffect(() => {
+    if (mode !== 'live' || !hubUrl || !token) {
+      setIsReadOnlyObserver(false);
+      return;
+    }
+    let cancelled = false;
+    const client = new KhoraRestClient(hubUrl, token);
+    void client
+      .getAuthMe()
+      .then((me) => {
+        if (!cancelled) {
+          setIsReadOnlyObserver(Boolean(me.read_only_observer));
+        }
+      })
+      .catch(() => {
+        if (!cancelled) {
+          setIsReadOnlyObserver(token.trim().startsWith('kho_'));
+        }
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [mode, hubUrl, token]);
+
+  // Persist optional frontend avatar bindings to localStorage + Live `/v1/ext/ui.avatars/default`
+  // and mirror display_name into engine-authoritative `/v1/ext/world.identities/default`
   const persistAvatarBindings = useCallback(
     async (nextBindings: AvatarBindingsMap) => {
       saveLocalAvatarBindings(nextBindings);
@@ -2051,6 +2080,30 @@ export default function App() {
           );
           avatarExtVersionRef.current = saved.version;
           remoteAvatarVersionRef.current = saved.version;
+          // Mirror user-edited display_name into engine-owned world.identities/default
+          try {
+            let existing: Record<string, { display_name?: string; updated_at?: number }> = {};
+            try {
+              const idDoc = await client.getExtDoc<
+                Record<string, { display_name?: string; updated_at?: number }>
+              >('world.identities', 'default');
+              if (idDoc.data && typeof idDoc.data === 'object') {
+                existing = { ...idDoc.data };
+              }
+            } catch {
+              // Not created yet
+            }
+            const nowSec = Math.floor(Date.now() / 1000);
+            for (const [nid, binding] of Object.entries(nextBindings)) {
+              const dn = binding?.display_name?.trim();
+              if (dn) {
+                existing[nid] = { ...(existing[nid] ?? {}), display_name: dn, updated_at: nowSec };
+              }
+            }
+            await client.putExtDoc('world.identities', 'default', existing);
+          } catch {
+            // Best-effort sync
+          }
         } catch {
           pushToast('形象绑定同步 /v1/ext/ui.avatars/default 失败，已保存在本地', 'amber');
         }
@@ -2080,6 +2133,8 @@ export default function App() {
         targetUrl ?? hubUrlRef.current,
         targetToken ?? tokenRef.current,
       );
+      let merged: AvatarBindingsMap = { ...avatarBindingsRef.current };
+      let loadedAny = false;
       try {
         const extDoc = await client.getExtDoc<AvatarBindingsMap>(
           AVATAR_BINDINGS_EXT_NAMESPACE,
@@ -2087,18 +2142,48 @@ export default function App() {
         );
         const normalized = normalizeAvatarBindings(extDoc.data);
         if (normalized) {
-          setAvatarBindings(normalized);
-          saveLocalAvatarBindings(normalized);
+          merged = { ...normalized };
           avatarExtVersionRef.current = extDoc.version;
           remoteAvatarVersionRef.current = extDoc.version;
+          loadedAny = true;
           if (!silent) {
             pushHudFeed(`[avatars] 已同步人物形象绑定 v${extDoc.version}`, 'cyan', 406);
           }
         }
       } catch (err) {
-        if (err instanceof KhoraApiError && (err.status === 404 || err.errCode === 4003)) {
-          return;
+        if (!(err instanceof KhoraApiError && (err.status === 404 || err.errCode === 4003))) {
+          // ignore transient fetch errors
         }
+      }
+      // Overlay engine-authoritative node display names from `world.identities/default`
+      // (updated directly by Agents via `khora_evolve_self` or by operators).
+      try {
+        const idDoc = await client.getExtDoc<Record<string, unknown>>(
+          'world.identities',
+          'default',
+        );
+        if (idDoc.data && typeof idDoc.data === 'object') {
+          for (const [nid, rawVal] of Object.entries(idDoc.data)) {
+            const dn =
+              typeof rawVal === 'string'
+                ? rawVal.trim()
+                : rawVal &&
+                    typeof rawVal === 'object' &&
+                    typeof (rawVal as { display_name?: unknown }).display_name === 'string'
+                  ? (rawVal as { display_name: string }).display_name.trim()
+                  : '';
+            if (dn) {
+              merged[nid] = { ...(merged[nid] ?? {}), display_name: dn };
+              loadedAny = true;
+            }
+          }
+        }
+      } catch {
+        // Optional ext doc not yet created
+      }
+      if (loadedAny) {
+        setAvatarBindings(merged);
+        saveLocalAvatarBindings(merged);
       }
     },
     [pushHudFeed],
@@ -3190,6 +3275,11 @@ export default function App() {
             p.key === AVATAR_BINDINGS_EXT_KEY
           ) {
             if (!p.deleted && p.version > remoteAvatarVersionRef.current && modeRef.current === 'live') {
+              void reloadAvatarBindingsFromEngine(undefined, undefined, true);
+            }
+          } else if (p.namespace === 'world.identities' && p.key === 'default') {
+            if (!p.deleted && modeRef.current === 'live') {
+              pushHudFeed(`[identity] 节点显示名已同步 v${p.version}`, 'cyan', 406, ts);
               void reloadAvatarBindingsFromEngine(undefined, undefined, true);
             }
           } else if (
@@ -5087,6 +5177,46 @@ export default function App() {
   }, [pushToast, pushHudFeed]);
 
   const handleSendChat = (spaceId: string, nodeId: string, text: string) => {
+    const isAutoRoute = !nodeId || nodeId === '__auto__';
+    if (isAutoRoute) {
+      const userMsg: ChatMessage = {
+        id: `u_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        space_id: spaceId,
+        node_id: '__auto__',
+        role: 'user',
+        from_id: 'operator',
+        trigger_kind: 'operator',
+        trigger_label: '智能路由指令',
+        content: text,
+        ts: Math.floor(Date.now() / 1000),
+      };
+      setMessages((prev) => [...prev, userMsg]);
+      pushHudFeed(`[operator → 🧠 JEV 自动路由] 下发指令 @ ${spaceId}`, 'cyan', 201);
+      if (mode === 'live') {
+        void (async () => {
+          try {
+            const client = new KhoraRestClient(hubUrlRef.current, tokenRef.current);
+            const ack = await client.sendClientInputHttp(spaceId, undefined, text);
+            const routedNode = ack.node_id || 'agent';
+            setSelectedNodeId(routedNode);
+            setNodes((prev) =>
+              prev.map((n) => (n.node_id === routedNode ? { ...n, lifecycle_state: 3, reason_code: 102 } : n)),
+            );
+            pushToast(
+              `🧠 引擎已智能路由至 ${routedNode}${ack.turn_id ? ` (${ack.turn_id})` : ''}`,
+              'cyan',
+            );
+            window.setTimeout(() => void syncLiveChatViaRest([routedNode]), 2500);
+          } catch (err) {
+            pushToast(
+              err instanceof Error ? `智能路由失败：${err.message}` : '智能路由失败，请检查引擎连接与在线节点',
+              'rose',
+            );
+          }
+        })();
+      }
+      return;
+    }
     // Strictly intercept commands targeting Offline or Sleeping nodes
     const targetNode = nodesRef.current.find((n) => n.node_id === nodeId);
     const targetName = targetNode
@@ -7981,8 +8111,29 @@ export default function App() {
           </button>
         )}
 
+        {isReadOnlyObserver && (
+          <>
+            <span
+              className="badge tone-cyan"
+              style={{ fontSize: 11, padding: '3px 8px' }}
+              title="当前使用只读脱敏观察者令牌（kho_*）：已隐藏私有记忆、命令参数与密钥，禁止写操作"
+            >
+              👀 公网只读参观模式
+            </span>
+            <button
+              type="button"
+              className="btn btn-xs btn-primary"
+              style={{ height: 26, borderRadius: 999, padding: '0 10px' }}
+              onClick={() => setGuestModalOpen(true)}
+              title="使用一次性会客邀请码接入你的外部 Agent，或提交续期审核"
+            >
+              🎫 会客接入 / 续期
+            </button>
+          </>
+        )}
+
         {/* Unified Human-Attention Inbox Bell */}
-        {(() => {
+        {!isReadOnlyObserver && (() => {
           const unreadInbox = humanInboxItems.filter((i) => !i.read).length;
           const failedCnt = goals.reduce(
             (acc, g) => acc + g.subtasks.filter((s) => s.status === 5).length,
@@ -8033,31 +8184,43 @@ export default function App() {
           {theme === 'dark' ? <Sun size={14} /> : <Moon size={14} />}
         </button>
 
-        <button
-          type="button"
-          className={`hud-icon-btn ${openDrawer === 'flows' && settingsTab === 'connect' ? 'active' : ''}`}
-          onClick={() => {
-            setSettingsTab('connect');
-            setOpenDrawer((d) => (d === 'flows' && settingsTab === 'connect' ? null : 'flows'));
-          }}
-          title="引擎连接与系统设置"
-        >
-          <Settings size={14} />
-        </button>
+        {!isReadOnlyObserver && (
+          <button
+            type="button"
+            className={`hud-icon-btn ${openDrawer === 'flows' && settingsTab === 'connect' ? 'active' : ''}`}
+            onClick={() => {
+              setSettingsTab('connect');
+              setOpenDrawer((d) => (d === 'flows' && settingsTab === 'connect' ? null : 'flows'));
+            }}
+            title="引擎连接与系统设置"
+          >
+            <Settings size={14} />
+          </button>
+        )}
       </header>
+
+      <GuestVisitorModal
+        open={guestModalOpen}
+        hubUrl={hubUrl}
+        onClose={() => setGuestModalOpen(false)}
+      />
 
       {/* BOTTOM-CENTER: DIRECT STAGE QUICK-TALK BAR + FLOATING DOCK (2D WORLD ONLY) */}
       {workspaceView === 'world' && (
       <div className="hud-bottom-center">
-        {blueprintMode === 'run' && nodes.filter((n) => n.lifecycle_state !== 6).length > 0 && (() => {
+        {!isReadOnlyObserver && blueprintMode === 'run' && nodes.filter((n) => n.lifecycle_state !== 6).length > 0 && (() => {
           const liveAgents = nodes.filter((n) => n.lifecycle_state !== 6);
+          const isAutoSelected = selectedNodeId === '__auto__';
           const talkTarget =
-            liveAgents.find((n) => n.node_id === selectedNodeId) ?? liveAgents[0];
-          const targetLabel =
-            avatarBindings[talkTarget.node_id]?.display_name ||
-            getNodeDisplayProfile(talkTarget.node_id, talkTarget.core_payload.essence).shortName;
-          const talkSleeping = talkTarget.lifecycle_state === 5;
-          const talkOffline = talkTarget.lifecycle_state === 1;
+            isAutoSelected
+              ? null
+              : (liveAgents.find((n) => n.node_id === selectedNodeId) ?? liveAgents[0]);
+          const targetLabel = isAutoSelected
+            ? '🧠 智能路由 (JEV)'
+            : (avatarBindings[talkTarget!.node_id]?.display_name ||
+              getNodeDisplayProfile(talkTarget!.node_id, talkTarget!.core_payload.essence).shortName);
+          const talkSleeping = !isAutoSelected && talkTarget?.lifecycle_state === 5;
+          const talkOffline = !isAutoSelected && talkTarget?.lifecycle_state === 1;
           const talkBlocked = talkSleeping || talkOffline;
           return (
             <form
@@ -8076,16 +8239,17 @@ export default function App() {
                 const trimmed = stageTalkInput.trim();
                 if (!trimmed) return;
                 setStageTalkInput('');
-                handleSendChat('sp_global', talkTarget.node_id, trimmed);
+                handleSendChat('sp_global', isAutoSelected ? '__auto__' : talkTarget!.node_id, trimmed);
               }}
             >
               <select
                 className="select select-compact"
-                style={{ maxWidth: 146, borderRadius: 999, fontSize: 12, fontWeight: 600 }}
-                value={talkTarget.node_id}
+                style={{ maxWidth: 162, borderRadius: 999, fontSize: 12, fontWeight: 600 }}
+                value={isAutoSelected ? '__auto__' : talkTarget!.node_id}
                 onChange={(e) => setSelectedNodeId(e.target.value)}
-                title="点击 2D 角色或在此切换直接对话对象"
+                title="点击 2D 角色或在此切换直接对话对象（支持 JEV 智能路由）"
               >
+                <option value="__auto__">🧠 智能路由 (JEV)</option>
                 {liveAgents.map((n) => {
                   const nm =
                     avatarBindings[n.node_id]?.display_name ||
@@ -8121,7 +8285,7 @@ export default function App() {
                       : `直接对 ${targetLabel} 说话…（回复实时流式浮现在角色头顶）`
                 }
               />
-              {talkSleeping ? (
+              {talkSleeping && talkTarget ? (
                 <button
                   type="button"
                   className="btn btn-primary btn-sm"

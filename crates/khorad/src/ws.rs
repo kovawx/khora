@@ -175,6 +175,15 @@ fn process_node_frame(
     }
 
     let now_ts = state.now_ts();
+    if principal.is_guest {
+        if let Some(policy) = state.engine().get_guest_policy(&principal.id) {
+            if policy.expires_at > 0 && now_ts >= policy.expires_at {
+                return Some(state.build_error_envelope(Some(env.seq), ErrCode::AuthInvalid));
+            }
+        } else {
+            return Some(state.build_error_envelope(Some(env.seq), ErrCode::AuthInvalid));
+        }
+    }
     let result = match env.op {
         OpCode::NodeRegister => {
             let req: RegisterPayload = match serde_json::from_value(env.p) {
@@ -186,6 +195,9 @@ fn process_node_frame(
                     );
                 }
             };
+            if principal.is_guest && req.node_id != principal.id {
+                return Some(state.build_error_envelope(Some(env.seq), ErrCode::PermissionDenied));
+            }
             let node_id = req.node_id.clone();
             match state.engine().handle_node_register(req, now_ts) {
                 Ok(welcome) => {
@@ -509,7 +521,15 @@ pub async fn handle_client_socket(socket: WebSocket, state: Arc<HubState>, princ
                 ev_res = event_rx.recv() => {
                     match ev_res {
                         Ok(event) => {
-                            match event.to_envelope(state.next_seq(), state.now_ts()) {
+                            let outbound_event = if principal.read_only_observer {
+                                let Some(sanitized) = crate::access::redact_ws_event_for_observer(&event) else {
+                                    continue;
+                                };
+                                sanitized
+                            } else {
+                                event
+                            };
+                            match outbound_event.to_envelope(state.next_seq(), state.now_ts()) {
                                 Ok(env) => {
                                     if let Err(err) = send_envelope(&mut ws_tx, &env).await {
                                         tracing::warn!(
@@ -555,7 +575,7 @@ pub async fn handle_client_socket(socket: WebSocket, state: Arc<HubState>, princ
                                 );
                                 state.build_error_envelope(None, ErrCode::InvalidPayload)
                             } else {
-                                process_client_frame(&state, &principal, text.as_str())
+                                process_client_frame(&state, &principal, text.as_str()).await
                             };
                             if let Err(err) = send_envelope(&mut ws_tx, &reply).await {
                                 tracing::warn!(
@@ -585,7 +605,7 @@ pub async fn handle_client_socket(socket: WebSocket, state: Arc<HubState>, princ
     .await;
 }
 
-fn process_client_frame(state: &Arc<HubState>, principal: &Principal, raw: &str) -> Envelope {
+async fn process_client_frame(state: &Arc<HubState>, principal: &Principal, raw: &str) -> Envelope {
     let env: Envelope = match serde_json::from_str(raw) {
         Ok(parsed) => parsed,
         Err(err) => {
@@ -603,16 +623,37 @@ fn process_client_frame(state: &Arc<HubState>, principal: &Principal, raw: &str)
         return state.build_error_envelope(Some(env.seq), ErrCode::ProtoVersionMismatch);
     }
 
+    if principal.read_only_observer {
+        return state.build_error_envelope(Some(env.seq), ErrCode::PermissionDenied);
+    }
+
     let now_ts = state.now_ts();
     let result = match env.op {
         OpCode::ClientInput => {
-            let input: ClientInputPayload = match serde_json::from_value(env.p) {
+            let mut input: ClientInputPayload = match serde_json::from_value(env.p) {
                 Ok(v) => v,
                 Err(err) => {
                     tracing::warn!(op = 201, error = %err, "ws_client_payload_parse_failed");
                     return state.build_error_envelope(Some(env.seq), ErrCode::InvalidPayload);
                 }
             };
+            let target_missing = input
+                .target_node_id
+                .as_deref()
+                .map(str::trim)
+                .is_none_or(str::is_empty);
+            if target_missing
+                && let Some(route) = crate::decision::decide_inbound_route(
+                    state,
+                    Some(&input.space_id),
+                    &input.content,
+                    0,
+                )
+                .await
+                && let Some(picked) = route.target_node
+            {
+                input.target_node_id = Some(picked);
+            }
             state
                 .submit_and_dispatch(&principal.id, input)
                 .and_then(|dispatch| {

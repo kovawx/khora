@@ -813,10 +813,17 @@ export function InspectorDrawer(props: InspectorDrawerProps) {
   return (
     <aside
       className={`glass-drawer ${
-        openDrawer === 'chat' && !teamFeedMode && (nodeSubTab === 'records' || nodeSubTab === 'params')
+        openDrawer === 'flows' ||
+        openDrawer === 'goals' ||
+        (openDrawer === 'chat' && !teamFeedMode && (nodeSubTab === 'records' || nodeSubTab === 'params'))
           ? 'drawer-wide'
           : ''
       }`}
+      style={
+        openDrawer === 'flows'
+          ? { width: 'min(1060px, calc(100vw - 28px))', maxWidth: 'calc(100vw - 28px)' }
+          : undefined
+      }
       role="dialog"
       aria-label={headerMeta.title}
     >
@@ -1972,6 +1979,8 @@ export function InspectorDrawer(props: InspectorDrawerProps) {
         {openDrawer === 'goals' && onRefreshGoals && onCreateGoal && onAddSubtask && onAdvanceGoal && onDistillKnowledge && (
           <GoalsView
             mode={mode}
+            hubUrl={hubUrl}
+            token={token}
             goals={goals}
             nodes={nodes}
             spaces={spaces}

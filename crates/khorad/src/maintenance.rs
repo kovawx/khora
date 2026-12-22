@@ -23,6 +23,9 @@ pub const DEFAULT_HEARTBEAT_TIMEOUT_SEC: u64 = 90;
 /// Default 0-Token memory decay sweep interval in seconds (`KHORA_DECAY_INTERVAL_SEC`).
 pub const DEFAULT_DECAY_INTERVAL_SEC: u64 = 3_600;
 
+/// Default 0-Token storage retention & inactive-token cleanup interval in seconds (6 hours).
+pub const DEFAULT_RETENTION_SWEEP_INTERVAL_SEC: u64 = 21_600;
+
 /// Default autonomous world pulse interval (`KHORA_AUTONOMOUS_PULSE_SEC`; `0` = disabled by default).
 pub const DEFAULT_AUTONOMOUS_PULSE_SEC: u64 = 0;
 
@@ -261,6 +264,72 @@ pub fn spawn_maintenance_loop(state: Arc<HubState>, cfg: MaintenanceConfig) -> J
                         }
                     });
                 }
+                Ok(HubEvent::WorldStimulus(ws)) if ws.trajectory_kind == "subtask_blocked" => {
+                    let gid = ws
+                        .data
+                        .get("goal_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown");
+                    let st_id = ws
+                        .data
+                        .get("subtask_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown");
+                    let owner = ws
+                        .data
+                        .get("owner_node_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unassigned");
+                    let fb = ws
+                        .data
+                        .get("feedback")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("retry limit exhausted");
+                    let short_fb: String = fb.chars().take(240).collect();
+                    bridge_state.emit_webhook_event(
+                        "subtask_blocked",
+                        format!("Subtask blocked (retries exhausted): {st_id} in {gid}"),
+                        format!(
+                            "goal_id={gid} | subtask_id={st_id} | owner={owner} | reason={short_fb} | action: open Goals drawer to [+1 Retry] or [Accept & Unblock]"
+                        ),
+                        ws.data.clone(),
+                    );
+                }
+                Ok(HubEvent::WorldStimulus(ws))
+                    if ws.trajectory_kind == "goal_budget_exceeded"
+                        || ws.trajectory_kind == "goal_budget_warning" =>
+                {
+                    let gid = ws
+                        .data
+                        .get("goal_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown");
+                    let spent = ws
+                        .data
+                        .get("spent_usd")
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(0.0);
+                    let cap = ws
+                        .data
+                        .get("hard_usd")
+                        .and_then(serde_json::Value::as_f64)
+                        .unwrap_or(0.0);
+                    let is_hard = ws.trajectory_kind == "goal_budget_exceeded";
+                    bridge_state.emit_webhook_event(
+                        if is_hard {
+                            "goal_budget_exceeded"
+                        } else {
+                            "goal_budget_warning"
+                        },
+                        if is_hard {
+                            format!("Goal {gid} paused: USD budget cap reached (${spent:.2} / ${cap:.2})")
+                        } else {
+                            format!("Goal {gid} budget warning (${spent:.2})")
+                        },
+                        format!("goal_id={gid} | spent_usd={spent:.4} | hard_usd={cap:.2}"),
+                        ws.data.clone(),
+                    );
+                }
                 Ok(HubEvent::WorldStimulus(ws)) if ws.trajectory_kind == "human_notice" => {
                     let from_id = ws
                         .data
@@ -347,11 +416,18 @@ pub fn spawn_maintenance_loop(state: Arc<HubState>, cfg: MaintenanceConfig) -> J
         ticker.tick().await;
 
         let decay_interval_i64 = i64::try_from(cfg.decay_interval_sec).unwrap_or(i64::MAX);
+        let retention_interval_i64 =
+            i64::try_from(DEFAULT_RETENTION_SWEEP_INTERVAL_SEC).unwrap_or(21_600);
         let mut last_decay_ts = state.now_ts();
+        let mut last_retention_ts = state.now_ts();
 
         loop {
             ticker.tick().await;
             let now_ts = state.now_ts();
+            let expired_guests = crate::access::sweep_expired_guest_passes(&state, now_ts);
+            if expired_guests > 0 {
+                tracing::info!(expired_guests, "maintenance_expired_guest_passes_swept");
+            }
             match state.sweep_heartbeat_timeouts(now_ts, cfg.heartbeat_timeout_sec) {
                 Ok(changes) if !changes.is_empty() => {
                     tracing::info!(
@@ -394,6 +470,50 @@ pub fn spawn_maintenance_loop(state: Arc<HubState>, cfg: MaintenanceConfig) -> J
                 }
                 last_decay_ts = now_ts;
             }
+            if now_ts.saturating_sub(last_retention_ts) >= retention_interval_i64 {
+                let policy = state.engine().get_retention_policy();
+                let pass_purge = if policy.inactive_pass_retention_days > 0 {
+                    crate::access::purge_inactive_access_passes(
+                        &state,
+                        Some(i64::from(policy.inactive_pass_retention_days) * 86_400),
+                        now_ts,
+                    )
+                    .ok()
+                } else {
+                    None
+                };
+                match state.engine().prune_storage(now_ts, false) {
+                    Ok(mut report) => {
+                        if let Some(pp) = pass_purge {
+                            report.pruned_passes = pp.deleted_passes;
+                            report.pruned_renewals = pp.deleted_renewals;
+                            report.purged_guest_nodes = pp.purged_guest_nodes;
+                        }
+                        if report.pruned_events > 0
+                            || report.pruned_artifacts > 0
+                            || report.pruned_proposals > 0
+                            || report.pruned_cold_cards > 0
+                            || report.pruned_passes > 0
+                            || report.pruned_orphan_synapses > 0
+                        {
+                            tracing::info!(
+                                pruned_events = report.pruned_events,
+                                pruned_artifacts = report.pruned_artifacts,
+                                pruned_passes = report.pruned_passes,
+                                pruned_orphan_synapses = report.pruned_orphan_synapses,
+                                "maintenance_storage_retention_sweep"
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(
+                            err_code = err as u16,
+                            "maintenance_storage_retention_sweep_failed"
+                        );
+                    }
+                }
+                last_retention_ts = now_ts;
+            }
             match state.sweep_approval_timeouts(now_ts) {
                 Ok(resolved) if resolved > 0 => {
                     tracing::info!(resolved, "maintenance_approval_timeout_sweep");
@@ -421,6 +541,7 @@ pub fn spawn_maintenance_loop(state: Arc<HubState>, cfg: MaintenanceConfig) -> J
                     );
                 }
             }
+            let _ = crate::decision::suggest_and_assign_goal_subtasks(&state, None).await;
             match state.sweep_goal_boards(now_ts) {
                 Ok(outcome)
                     if !outcome.dispatches.is_empty()
@@ -433,6 +554,13 @@ pub fn spawn_maintenance_loop(state: Arc<HubState>, cfg: MaintenanceConfig) -> J
                         failed = outcome.failed_goal_ids.len(),
                         "maintenance_goal_boards_sweep"
                     );
+                    for gid in outcome
+                        .completed_goal_ids
+                        .iter()
+                        .chain(outcome.failed_goal_ids.iter())
+                    {
+                        let _ = state.emit_goal_terminal_webhook(gid, now_ts);
+                    }
                 }
                 Ok(_) => {}
                 Err(err) => {

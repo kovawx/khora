@@ -137,6 +137,7 @@ fn resolve_single_node_launch(
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    khora_client::recovery::enable_daemon_state();
     let cli = NodeCli::parse();
     let reconnect = ReconnectPolicy::from_env();
     let env_mdns_discover = is_env_flag_enabled(env::var("KHORA_MDNS_DISCOVER").ok().as_deref());

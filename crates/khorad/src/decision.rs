@@ -11,7 +11,11 @@
 use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
 
-use khora_proto::{ErrCode, LifecycleState};
+use khora_core::{PatchSubtaskRequest, SYSTEM_DECISION_ENGINE_ACTOR_ID};
+use khora_proto::{
+    ErrCode, GoalStatus, LifecycleState, MemTier, OpCode, ReasoningEffort, SubtaskStatus,
+    UsageStats,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -57,6 +61,10 @@ pub struct DecisionEngineConfig {
     pub enable_handoff_supervision: bool,
     #[serde(default = "default_true")]
     pub enable_approval_triage: bool,
+    #[serde(default = "default_true")]
+    pub enable_subtask_matching: bool,
+    #[serde(default = "default_true")]
+    pub enable_memory_admission: bool,
     #[serde(default)]
     pub approval_auto_mode: ApprovalAutoMode,
 }
@@ -93,6 +101,8 @@ impl Default for DecisionEngineConfig {
             enable_inbound_routing: true,
             enable_handoff_supervision: true,
             enable_approval_triage: true,
+            enable_subtask_matching: true,
+            enable_memory_admission: true,
             approval_auto_mode: ApprovalAutoMode::AdvisoryOnly,
         }
     }
@@ -110,6 +120,8 @@ pub struct DecisionConfigView {
     pub enable_inbound_routing: bool,
     pub enable_handoff_supervision: bool,
     pub enable_approval_triage: bool,
+    pub enable_subtask_matching: bool,
+    pub enable_memory_admission: bool,
     pub approval_auto_mode: ApprovalAutoMode,
 }
 
@@ -125,6 +137,8 @@ impl From<&DecisionEngineConfig> for DecisionConfigView {
             enable_inbound_routing: cfg.enable_inbound_routing,
             enable_handoff_supervision: cfg.enable_handoff_supervision,
             enable_approval_triage: cfg.enable_approval_triage,
+            enable_subtask_matching: cfg.enable_subtask_matching,
+            enable_memory_admission: cfg.enable_memory_admission,
             approval_auto_mode: cfg.approval_auto_mode,
         }
     }
@@ -144,6 +158,8 @@ pub struct DecisionConfigPatch {
     pub enable_inbound_routing: Option<bool>,
     pub enable_handoff_supervision: Option<bool>,
     pub enable_approval_triage: Option<bool>,
+    pub enable_subtask_matching: Option<bool>,
+    pub enable_memory_admission: Option<bool>,
     pub approval_auto_mode: Option<ApprovalAutoMode>,
 }
 
@@ -176,7 +192,9 @@ pub struct SystemOneRequest {
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SystemOneAnswer {
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default, rename = "type", skip_serializing_if = "Option::is_none")]
+    pub answer_type: Option<String>,
+    #[serde(default, alias = "probability", skip_serializing_if = "Option::is_none")]
     pub noul: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<String>,
@@ -185,14 +203,15 @@ pub struct SystemOneAnswer {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub confidence: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub probabilities: Option<BTreeMap<String, f64>>,
+    pub probabilities: Option<Value>,
+    /// Accepts either a JSON array (`["a", "b"]`) or an indexed object (`{"0": "a", "1": "b"}`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub legend: Option<Vec<String>>,
+    pub legend: Option<Value>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SystemOneResponse {
-    #[serde(default)]
+    #[serde(default, alias = "request_id")]
     pub id: String,
     #[serde(default)]
     pub model: String,
@@ -363,6 +382,12 @@ pub fn put_decision_config(
     if let Some(v) = patch.enable_approval_triage {
         cfg.enable_approval_triage = v;
     }
+    if let Some(v) = patch.enable_subtask_matching {
+        cfg.enable_subtask_matching = v;
+    }
+    if let Some(v) = patch.enable_memory_admission {
+        cfg.enable_memory_admission = v;
+    }
     if let Some(mode) = patch.approval_auto_mode {
         cfg.approval_auto_mode = mode;
     }
@@ -440,6 +465,82 @@ pub async fn call_systemone(
     Ok((parsed, latency_ms))
 }
 
+/// Extracts normalized [`UsageStats`] from any Generic System One provider's `usage` object
+/// (supporting Bailian `input_tokens`, OpenAI `prompt_tokens`/`completion_tokens`, and cached fields).
+#[must_use]
+pub fn extract_systemone_usage(usage_val: Option<&Value>, latency_ms: u64) -> UsageStats {
+    let mut in_tokens = 0u64;
+    let mut cached_in_tokens = 0u64;
+    let mut out_tokens = 0u64;
+    if let Some(obj) = usage_val.and_then(Value::as_object) {
+        in_tokens = obj
+            .get("input_tokens")
+            .or_else(|| obj.get("prompt_tokens"))
+            .or_else(|| obj.get("in_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        out_tokens = obj
+            .get("output_tokens")
+            .or_else(|| obj.get("completion_tokens"))
+            .or_else(|| obj.get("out_tokens"))
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        cached_in_tokens = obj
+            .get("cached_tokens")
+            .or_else(|| obj.get("cached_input_tokens"))
+            .or_else(|| obj.get("cached_in_tokens"))
+            .and_then(Value::as_u64)
+            .or_else(|| {
+                obj.get("prompt_tokens_details")
+                    .and_then(Value::as_object)
+                    .and_then(|d| d.get("cached_tokens"))
+                    .and_then(Value::as_u64)
+            })
+            .unwrap_or(0);
+        if in_tokens == 0
+            && out_tokens == 0
+            && let Some(total) = obj.get("total_tokens").and_then(Value::as_u64)
+        {
+            in_tokens = total;
+        }
+    }
+    UsageStats {
+        in_tokens,
+        cached_in_tokens,
+        out_tokens,
+        latency_ms,
+    }
+}
+
+/// Executes a Generic System One call and records its token/latency consumption under the
+/// engine infrastructure service actor (`sys_decision_engine`), never as an Agent node.
+async fn call_systemone_tracked(
+    state: &HubState,
+    cfg: &DecisionEngineConfig,
+    req: &SystemOneRequest,
+    decision_point: &str,
+    now_ts: i64,
+) -> Result<(SystemOneResponse, u64), String> {
+    let (resp, latency_ms) = call_systemone(cfg, req).await?;
+    let usage = extract_systemone_usage(resp.usage.as_ref(), latency_ms);
+    let effective_model = if resp.model.trim().is_empty() {
+        cfg.model.as_str()
+    } else {
+        resp.model.as_str()
+    };
+    let call_id = format!("jev_{}_{}", now_ts, state.next_seq());
+    let _ = state.engine().record_system_service_usage(
+        SYSTEM_DECISION_ENGINE_ACTOR_ID,
+        &call_id,
+        effective_model,
+        "decision_engine",
+        decision_point,
+        usage,
+        now_ts,
+    );
+    Ok((resp, latency_ms))
+}
+
 /// Live connectivity & schema probe exercising all 3 System One question types (`noul`, `choice`, `score`).
 pub async fn test_decision_engine(
     state: &HubState,
@@ -513,7 +614,7 @@ pub async fn test_decision_engine(
     };
 
     let now_ts = state.now_ts();
-    match call_systemone(&cfg, &req).await {
+    match call_systemone_tracked(state, &cfg, &req, "connectivity_test", now_ts).await {
         Ok((resp, latency_ms)) => {
             append_audit_entry(
                 state,
@@ -569,10 +670,103 @@ pub async fn test_decision_engine(
     }
 }
 
+fn compact_dialogue_excerpt(raw: &str, max_chars: usize) -> String {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out: String = collapsed.chars().take(max_chars).collect();
+    if collapsed.chars().count() > max_chars {
+        out.push_str("...");
+    }
+    out
+}
+
+/// Collects compact recent dialogue turns and the most recently active agent node in `space_id`
+/// so follow-up messages (e.g. "what about the points you raised?") preserve conversational continuity.
+fn collect_recent_dialogue_context(
+    state: &HubState,
+    space_id: Option<&str>,
+    now_ts: i64,
+) -> (Vec<Value>, Option<String>, Option<i64>) {
+    const MAX_CONTEXT_TURNS: usize = 4;
+    const CONTINUITY_WINDOW_SEC: i64 = 1_800;
+    let events = state
+        .engine()
+        .recent_dialogue_events(space_id, 24)
+        .unwrap_or_default();
+    let mut turns: Vec<Value> = Vec::new();
+    let mut last_active_node: Option<String> = None;
+    let mut last_reply_age_sec: Option<i64> = None;
+
+    for ev in events {
+        let age_sec = now_ts.saturating_sub(ev.ts).max(0);
+        match ev.op {
+            OpCode::ClientInput => {
+                let text = ev
+                    .payload
+                    .get("content")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if text.is_empty()
+                    || text.starts_with("[sensory")
+                    || text.starts_with("[world_stimulus")
+                    || text.contains("\"world_rule\":\"sensory_stimulus\"")
+                {
+                    continue;
+                }
+                let target = ev
+                    .payload
+                    .get("target_node_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                turns.push(json!({
+                    "role": "user",
+                    "actor_id": ev.actor_id,
+                    "target_node": target,
+                    "age_sec": age_sec,
+                    "text": compact_dialogue_excerpt(text, 220),
+                }));
+            }
+            OpCode::TurnDone => {
+                if ev.payload.get("service_kind").is_some() {
+                    continue;
+                }
+                let text = ev
+                    .payload
+                    .get("output")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .unwrap_or("");
+                if text.is_empty() {
+                    continue;
+                }
+                if age_sec <= CONTINUITY_WINDOW_SEC {
+                    last_active_node = Some(ev.actor_id.clone());
+                    last_reply_age_sec = Some(age_sec);
+                }
+                turns.push(json!({
+                    "role": "agent",
+                    "actor_id": ev.actor_id,
+                    "age_sec": age_sec,
+                    "text": compact_dialogue_excerpt(text, 260),
+                }));
+            }
+            _ => {}
+        }
+    }
+
+    if turns.len() > MAX_CONTEXT_TURNS {
+        let start = turns.len() - MAX_CONTEXT_TURNS;
+        turns = turns.split_off(start);
+    }
+    (turns, last_active_node, last_reply_age_sec)
+}
+
 /// Decision Point 1: Classifies inbound message intent, picks the best online specialist node,
 /// and estimates effort level in a single `/v1/systemone` call.
 pub async fn decide_inbound_route(
     state: &HubState,
+    space_id: Option<&str>,
     user_text: &str,
     attachment_count: usize,
 ) -> Option<InboundRouteDecision> {
@@ -580,6 +774,9 @@ pub async fn decide_inbound_route(
     if !cfg.enabled || !cfg.enable_inbound_routing {
         return None;
     }
+    let now_ts = state.now_ts();
+    let (recent_dialogue, last_active_node, last_reply_age_sec) =
+        collect_recent_dialogue_context(state, space_id, now_ts);
     let nodes = state.engine().list_nodes().ok()?;
     let mut node_criteria = BTreeMap::new();
     for n in nodes {
@@ -610,8 +807,12 @@ pub async fn decide_inbound_route(
             .as_ref()
             .and_then(|r| r.active_model.as_deref().or(r.model_override.as_deref()))
             .unwrap_or("unknown");
+        let display_name = state
+            .engine()
+            .get_node_display_name(&n.node_id)
+            .unwrap_or_else(|| n.node_id.clone());
         let desc = format!(
-            "state={state_label}; model={model}; capabilities={cap_note}; role={essence}"
+            "name={display_name}; state={state_label}; model={model}; capabilities={cap_note}; role={essence}"
         );
         node_criteria.insert(n.node_id, desc);
     }
@@ -651,7 +852,7 @@ pub async fn decide_inbound_route(
             "target_node".to_string(),
             SystemOneQuestion::Choice {
                 instructions: Some(
-                    "Choose the best online agent node based on role, capabilities, and idle availability."
+                    "Choose the best online agent node based on role, capabilities, idle availability, and conversation continuity. If user_message is a direct follow-up, continuation, or pronoun reference (e.g. 'what you mentioned', 'those points', 'continue') to last_active_node's recent reply in recent_dialogue and last_active_node is available, strongly prefer last_active_node unless the user clearly switches to another specialist's domain."
                         .to_string(),
                 ),
                 criteria: node_criteria.clone(),
@@ -677,12 +878,14 @@ pub async fn decide_inbound_route(
             "user_message": user_text,
             "attachment_count": attachment_count,
             "available_nodes": node_criteria.keys().collect::<Vec<_>>(),
+            "last_active_node": last_active_node,
+            "last_reply_age_sec": last_reply_age_sec,
+            "recent_dialogue": recent_dialogue,
         }),
         questions,
     };
 
-    let now_ts = state.now_ts();
-    match call_systemone(&cfg, &req).await {
+    match call_systemone_tracked(state, &cfg, &req, "inbound_route", now_ts).await {
         Ok((resp, latency_ms)) => {
             let intent_ans = resp.answers.get("intent");
             let intent = intent_ans
@@ -857,7 +1060,7 @@ pub async fn evaluate_handoff_loop(
     };
 
     let now_ts = state.now_ts();
-    match call_systemone(&cfg, &req).await {
+    match call_systemone_tracked(state, &cfg, &req, "handoff_supervision", now_ts).await {
         Ok((resp, latency_ms)) => {
             let loop_p = resp.answers.get("is_unproductive_loop").and_then(|a| a.noul);
             let human_p = resp
@@ -996,7 +1199,7 @@ pub async fn evaluate_approval_risk(
             questions,
         };
 
-        match call_systemone(&cfg, &req).await {
+        match call_systemone_tracked(state, &cfg, &req, "approval_triage", now_ts).await {
             Ok((resp, lat)) => {
                 used_jev = true;
                 latency_ms = lat;
@@ -1094,6 +1297,618 @@ pub async fn evaluate_approval_risk(
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct MemoryAdmissionOutcome {
+    pub used_jev: bool,
+    pub worth_probability: Option<f64>,
+    pub importance_score: Option<f64>,
+    pub suggested_importance: Option<f32>,
+    pub suggested_tier: Option<MemTier>,
+}
+
+/// Pre-creation specialist owner & complexity selector used by `POST /v1/goals/{id}/subtasks`
+/// when `owner_node_id` is omitted, ensuring JEV matches the right specialist before immediate dispatch.
+pub async fn pick_subtask_owner(
+    state: &HubState,
+    goal_id: &str,
+    subtask_content: &str,
+    required_caps: &[String],
+) -> Option<(String, Option<ReasoningEffort>)> {
+    let cfg = get_decision_config(state);
+    if !cfg.enabled || !cfg.enable_subtask_matching {
+        return None;
+    }
+    let all_nodes = state.engine().list_nodes().ok()?;
+    let mut candidates = BTreeMap::new();
+    for n in all_nodes {
+        if matches!(
+            n.lifecycle_state,
+            LifecycleState::Offline | LifecycleState::Blocked | LifecycleState::Offboarded
+        ) || !state.is_node_connected(&n.node_id)
+        {
+            continue;
+        }
+        let st_lbl = match n.lifecycle_state {
+            LifecycleState::Idle => "idle",
+            LifecycleState::Busy => "busy",
+            LifecycleState::Sleeping => "sleeping",
+            _ => "other",
+        };
+        let cap = n.capability_note.as_deref().unwrap_or("").trim();
+        let essence: String = n.core_payload.essence.chars().take(160).collect();
+        candidates.insert(
+            n.node_id,
+            format!("state={st_lbl}; capabilities={cap}; role={essence}"),
+        );
+    }
+    if candidates.len() < 2 {
+        return None;
+    }
+
+    let mut questions = BTreeMap::new();
+    questions.insert(
+        "best_node".to_string(),
+        SystemOneQuestion::Choice {
+            instructions: Some(
+                "Select the best online specialist agent to own this new goal subtask.".to_string(),
+            ),
+            criteria: candidates.clone(),
+        },
+    );
+    questions.insert(
+        "complexity".to_string(),
+        SystemOneQuestion::Score {
+            instructions: Some("Rate the engineering complexity of this subtask.".to_string()),
+            criteria: vec![
+                "Simple quick check or minor update".to_string(),
+                "Standard multi-step implementation or test".to_string(),
+                "Complex architecture, kernel change, or deep debugging".to_string(),
+            ],
+        },
+    );
+    let req = SystemOneRequest {
+        model: cfg.model.clone(),
+        state: json!({
+            "goal_id": goal_id,
+            "role": "owner",
+            "subtask_content": subtask_content,
+            "required_caps": required_caps,
+        }),
+        questions,
+    };
+
+    let now_ts = state.now_ts();
+    match call_systemone_tracked(state, &cfg, &req, "subtask_owner_pick", now_ts).await {
+        Ok((resp, latency_ms)) => {
+            let best_ans = resp.answers.get("best_node");
+            let conf = best_ans.and_then(|a| a.confidence).unwrap_or(0.0);
+            let picked = best_ans
+                .and_then(|a| a.choice.clone())
+                .filter(|nid| candidates.contains_key(nid) && conf >= cfg.min_confidence);
+            let eff = resp.answers.get("complexity").and_then(|a| a.score).map(|s| {
+                if s < 0.6 {
+                    ReasoningEffort::Low
+                } else if s < 1.4 {
+                    ReasoningEffort::Medium
+                } else {
+                    ReasoningEffort::High
+                }
+            });
+            append_audit_entry(
+                state,
+                DecisionAuditEntry {
+                    id: format!("dec_{}_{}", now_ts, state.next_seq()),
+                    ts: now_ts,
+                    decision_point: "subtask_matching".to_string(),
+                    model: cfg.model,
+                    latency_ms,
+                    used_jev: true,
+                    fallback_reason: if picked.is_none() {
+                        Some(format!("confidence_below_{:.2}", cfg.min_confidence))
+                    } else {
+                        None
+                    },
+                    summary: format!(
+                        "{goal_id} (new subtask owner) -> {}({conf:.2})",
+                        picked.as_deref().unwrap_or("fallback")
+                    ),
+                    answers: serde_json::to_value(&resp.answers).unwrap_or(Value::Null),
+                },
+                now_ts,
+            );
+            picked.map(|nid| (nid, eff))
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, goal_id = %goal_id, "jev_pick_subtask_owner_fallback");
+            None
+        }
+    }
+}
+
+/// Decision Point 4: Semantically matches unassigned Ready subtasks (owner) and InReview subtasks
+/// (independent verifier != owner) to the best online specialist node before Goal board sweeps.
+pub async fn suggest_and_assign_goal_subtasks(
+    state: &HubState,
+    target_goal_id: Option<&str>,
+) -> usize {
+    let cfg = get_decision_config(state);
+    if !cfg.enabled || !cfg.enable_subtask_matching {
+        return 0;
+    }
+    let Ok(all_goals) = state.engine().list_goals(None) else {
+        return 0;
+    };
+    let Ok(all_nodes) = state.engine().list_nodes() else {
+        return 0;
+    };
+
+    let online_nodes: Vec<(String, String)> = all_nodes
+        .into_iter()
+        .filter(|n| {
+            !matches!(
+                n.lifecycle_state,
+                LifecycleState::Offline | LifecycleState::Blocked | LifecycleState::Offboarded
+            ) && state.is_node_connected(&n.node_id)
+        })
+        .map(|n| {
+            let st_lbl = match n.lifecycle_state {
+                LifecycleState::Idle => "idle",
+                LifecycleState::Busy => "busy",
+                LifecycleState::Sleeping => "sleeping",
+                _ => "other",
+            };
+            let cap = n.capability_note.as_deref().unwrap_or("").trim();
+            let essence: String = n.core_payload.essence.chars().take(160).collect();
+            let desc = format!("state={st_lbl}; capabilities={cap}; role={essence}");
+            (n.node_id, desc)
+        })
+        .collect();
+    if online_nodes.len() < 2 {
+        return 0;
+    }
+
+    let mut assigned = 0usize;
+    let now_ts = state.now_ts();
+    for g in all_goals {
+        if g.status != GoalStatus::Active {
+            continue;
+        }
+        if let Some(tid) = target_goal_id
+            && g.goal_id != tid
+        {
+            continue;
+        }
+        let Ok(bundle) = state.engine().get_goal_with_subtasks(&g.goal_id) else {
+            continue;
+        };
+        for st in bundle.subtasks {
+            let need_owner = st.status == SubtaskStatus::Ready && st.owner_node_id.is_none();
+            let need_verifier = st.status == SubtaskStatus::InReview
+                && st.verifier_node_id.is_none()
+                && st.owner_node_id.is_some();
+            if !need_owner && !need_verifier {
+                continue;
+            }
+            let exclude_owner = if need_verifier {
+                st.owner_node_id.as_deref()
+            } else {
+                None
+            };
+            let mut candidates = BTreeMap::new();
+            for (nid, desc) in &online_nodes {
+                if exclude_owner.is_some_and(|ex| ex == nid.as_str()) {
+                    continue;
+                }
+                candidates.insert(nid.clone(), desc.clone());
+            }
+            if candidates.len() < 2 {
+                continue;
+            }
+
+            let role_label = if need_owner { "owner" } else { "independent_verifier" };
+            let mut questions = BTreeMap::new();
+            questions.insert(
+                "best_node".to_string(),
+                SystemOneQuestion::Choice {
+                    instructions: Some(format!(
+                        "Select the best online specialist agent to act as {role_label} for this subtask."
+                    )),
+                    criteria: candidates.clone(),
+                },
+            );
+            if need_owner {
+                questions.insert(
+                    "complexity".to_string(),
+                    SystemOneQuestion::Score {
+                        instructions: Some("Rate the engineering complexity of this subtask.".to_string()),
+                        criteria: vec![
+                            "Simple quick check or minor update".to_string(),
+                            "Standard multi-step implementation or test".to_string(),
+                            "Complex architecture, kernel change, or deep debugging".to_string(),
+                        ],
+                    },
+                );
+            }
+            let req = SystemOneRequest {
+                model: cfg.model.clone(),
+                state: json!({
+                    "goal_id": g.goal_id,
+                    "goal_objective": g.objective,
+                    "subtask_id": st.subtask_id,
+                    "role": role_label,
+                    "subtask_content": st.content,
+                    "required_caps": st.required_caps,
+                    "owner_node_id": st.owner_node_id,
+                }),
+                questions,
+            };
+
+            match call_systemone_tracked(state, &cfg, &req, "subtask_matching", now_ts).await {
+                Ok((resp, latency_ms)) => {
+                    let best_ans = resp.answers.get("best_node");
+                    let conf = best_ans.and_then(|a| a.confidence).unwrap_or(0.0);
+                    let picked = best_ans
+                        .and_then(|a| a.choice.clone())
+                        .filter(|nid| candidates.contains_key(nid) && conf >= cfg.min_confidence);
+                    let comp_score = resp.answers.get("complexity").and_then(|a| a.score);
+                    let eff = comp_score.map(|s| {
+                        if s < 0.6 {
+                            ReasoningEffort::Low
+                        } else if s < 1.4 {
+                            ReasoningEffort::Medium
+                        } else {
+                            ReasoningEffort::High
+                        }
+                    });
+
+                    if let Some(ref nid) = picked {
+                        let patch = PatchSubtaskRequest {
+                            owner_node_id: if need_owner { Some(nid.clone()) } else { None },
+                            verifier_node_id: if need_verifier { Some(nid.clone()) } else { None },
+                            reasoning_effort: if need_owner { eff } else { None },
+                            ..PatchSubtaskRequest::default()
+                        };
+                        if let Ok((_, sweep)) =
+                            state
+                                .engine()
+                                .patch_subtask("jev_decision", &st.subtask_id, patch, now_ts)
+                        {
+                            state.forward_handoffs(&sweep.dispatches);
+                            assigned = assigned.saturating_add(1);
+                        }
+                    }
+                    append_audit_entry(
+                        state,
+                        DecisionAuditEntry {
+                            id: format!("dec_{}_{}", now_ts, state.next_seq()),
+                            ts: now_ts,
+                            decision_point: "subtask_matching".to_string(),
+                            model: cfg.model.clone(),
+                            latency_ms,
+                            used_jev: true,
+                            fallback_reason: if picked.is_none() {
+                                Some(format!("confidence_below_{:.2}", cfg.min_confidence))
+                            } else {
+                                None
+                            },
+                            summary: format!(
+                                "{} ({role_label}) -> {}({conf:.2})",
+                                st.subtask_id,
+                                picked.as_deref().unwrap_or("fallback")
+                            ),
+                            answers: serde_json::to_value(&resp.answers).unwrap_or(Value::Null),
+                        },
+                        now_ts,
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, subtask_id = %st.subtask_id, "jev_subtask_matching_fallback");
+                    append_audit_entry(
+                        state,
+                        DecisionAuditEntry {
+                            id: format!("dec_{}_{}", now_ts, state.next_seq()),
+                            ts: now_ts,
+                            decision_point: "subtask_matching".to_string(),
+                            model: cfg.model.clone(),
+                            latency_ms: 0,
+                            used_jev: false,
+                            fallback_reason: Some(err.clone()),
+                            summary: format!("{} fallback ({err})", st.subtask_id),
+                            answers: Value::Null,
+                        },
+                        now_ts,
+                    );
+                }
+            }
+        }
+    }
+    assigned
+}
+
+/// Decision Point 5: Calibrates memory importance and tier (`Hot` / `Warm` / `ColdArchive`)
+/// on autonomous memory writes to keep active recall crisp while never silently dropping records.
+pub async fn evaluate_memory_admission(
+    state: &HubState,
+    author_id: &str,
+    summary: &str,
+    entity_ids: &[String],
+) -> MemoryAdmissionOutcome {
+    let cfg = get_decision_config(state);
+    if !cfg.enabled || !cfg.enable_memory_admission {
+        return MemoryAdmissionOutcome {
+            used_jev: false,
+            worth_probability: None,
+            importance_score: None,
+            suggested_importance: None,
+            suggested_tier: None,
+        };
+    }
+
+    let mut questions = BTreeMap::new();
+    questions.insert(
+        "worth_persisting".to_string(),
+        SystemOneQuestion::Noul {
+            instructions: Some(
+                "Is this memory a durable, reusable lesson, preference, or engineering fact worth active recall?"
+                    .to_string(),
+            ),
+        },
+    );
+    questions.insert(
+        "importance_tier".to_string(),
+        SystemOneQuestion::Score {
+            instructions: Some("Classify the long-term memory tier for this entry.".to_string()),
+            criteria: vec![
+                "Ephemeral chatter, one-off status log, or low-value noise (ColdArchive)"
+                    .to_string(),
+                "Useful contextual note or intermediate technical fact (Warm)".to_string(),
+                "Core architecture invariant, user rule, or critical lesson (Hot)".to_string(),
+            ],
+        },
+    );
+
+    let req = SystemOneRequest {
+        model: cfg.model.clone(),
+        state: json!({
+            "author_id": author_id,
+            "summary": summary,
+            "entity_ids": entity_ids,
+        }),
+        questions,
+    };
+
+    let now_ts = state.now_ts();
+    match call_systemone_tracked(state, &cfg, &req, "memory_admission", now_ts).await {
+        Ok((resp, latency_ms)) => {
+            let worth_p = resp.answers.get("worth_persisting").and_then(|a| a.noul);
+            let tier_score = resp.answers.get("importance_tier").and_then(|a| a.score);
+            let tier_conf = resp
+                .answers
+                .get("importance_tier")
+                .and_then(|a| a.confidence)
+                .unwrap_or(0.0);
+
+            let (suggested_tier, suggested_importance) = if tier_conf >= cfg.min_confidence {
+                let s = tier_score.unwrap_or(1.0);
+                let w = worth_p.unwrap_or(0.5);
+                if w < 0.30 || s < 0.55 {
+                    (Some(MemTier::ColdArchive), Some(0.25_f32))
+                } else if s < 1.35 {
+                    (Some(MemTier::Warm), Some(0.62_f32))
+                } else {
+                    (Some(MemTier::Hot), Some(0.90_f32))
+                }
+            } else {
+                (None, None)
+            };
+
+            append_audit_entry(
+                state,
+                DecisionAuditEntry {
+                    id: format!("dec_{}_{}", now_ts, state.next_seq()),
+                    ts: now_ts,
+                    decision_point: "memory_admission".to_string(),
+                    model: cfg.model,
+                    latency_ms,
+                    used_jev: true,
+                    fallback_reason: None,
+                    summary: format!(
+                        "{author_id}: worth_p={:.2} score={:.2} -> tier={:?}",
+                        worth_p.unwrap_or(0.0),
+                        tier_score.unwrap_or(0.0),
+                        suggested_tier
+                    ),
+                    answers: serde_json::to_value(&resp.answers).unwrap_or(Value::Null),
+                },
+                now_ts,
+            );
+            MemoryAdmissionOutcome {
+                used_jev: true,
+                worth_probability: worth_p,
+                importance_score: tier_score,
+                suggested_importance,
+                suggested_tier,
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "jev_memory_admission_fallback");
+            append_audit_entry(
+                state,
+                DecisionAuditEntry {
+                    id: format!("dec_{}_{}", now_ts, state.next_seq()),
+                    ts: now_ts,
+                    decision_point: "memory_admission".to_string(),
+                    model: cfg.model,
+                    latency_ms: 0,
+                    used_jev: false,
+                    fallback_reason: Some(err.clone()),
+                    summary: format!("Fallback to default memory write ({err})"),
+                    answers: Value::Null,
+                },
+                now_ts,
+            );
+            MemoryAdmissionOutcome {
+                used_jev: false,
+                worth_probability: None,
+                importance_score: None,
+                suggested_importance: None,
+                suggested_tier: None,
+            }
+        }
+    }
+}
+
+/// Outcome of System One (JEV) arbitration on a Round 2+ re-verification rejection impasse.
+#[derive(Debug, Clone)]
+pub struct VerifyImpasseOutcome {
+    pub used_jev: bool,
+    pub convert_to_conditional_approve: bool,
+    pub summary: String,
+    pub followup_note: Option<String>,
+}
+
+/// Decision Point 6: Re-Verification Impasse Arbiter.
+/// Triggered ONLY when a verifier attempts to reject a subtask on Round 2+ (`st.retries >= 1`).
+/// Distinguishes genuine unfixed P0 blockers from moving-goalpost edge-case scope creep so
+/// autonomous delivery pipelines never deadlock indefinitely.
+pub async fn evaluate_verification_impasse(
+    state: &HubState,
+    subtask: &khora_proto::SubtaskRecord,
+    verifier_id: &str,
+    reject_feedback: &str,
+) -> VerifyImpasseOutcome {
+    let cfg = get_decision_config(state);
+    if !cfg.enabled {
+        return VerifyImpasseOutcome {
+            used_jev: false,
+            convert_to_conditional_approve: false,
+            summary: "decision_engine_disabled".to_string(),
+            followup_note: None,
+        };
+    }
+
+    let now_ts = state.now_ts();
+    let verify_round = subtask.retries.saturating_add(1);
+    let mut questions = BTreeMap::new();
+    questions.insert(
+        "impasse_verdict".to_string(),
+        SystemOneQuestion::Choice {
+            instructions: Some(
+                "A verifier is rejecting a subtask on Round 2+ re-verification. Determine whether the original frozen blockers remain unfixed (must reject) OR whether the original blockers & core regressions passed and the rejection relies on newly invented edge-case probes (should conditionally approve mainline and log follow-ups)."
+                    .to_string(),
+            ),
+            criteria: BTreeMap::from([
+                (
+                    "genuine_blocker_unfixed".to_string(),
+                    "Core acceptance criteria or previous round defects remain broken, or core tests failed; MUST keep rejection".to_string(),
+                ),
+                (
+                    "scope_creep_conditional_approve".to_string(),
+                    "Previous round defects are fixed and core regressions pass, while rejection adds new edge-case probes; SHOULD conditionally approve to unblock delivery and record remaining items as non-blocking follow-ups".to_string(),
+                ),
+            ]),
+        },
+    );
+    questions.insert(
+        "should_unblock_mainline".to_string(),
+        SystemOneQuestion::Noul {
+            instructions: Some(
+                "Should the hub unblock downstream delivery now via conditional approval while tracking remaining edge cases as non-blocking follow-ups?"
+                    .to_string(),
+            ),
+        },
+    );
+
+    let req = SystemOneRequest {
+        model: cfg.model.clone(),
+        state: json!({
+            "goal_id": subtask.goal_id,
+            "subtask_id": subtask.subtask_id,
+            "verify_round": verify_round,
+            "max_retries": subtask.max_retries,
+            "owner_node_id": subtask.owner_node_id,
+            "verifier_node_id": verifier_id,
+            "previous_feedback": subtask.last_feedback.as_deref().map(|s| compact_dialogue_excerpt(s, 700)),
+            "author_result_summary": subtask.result_summary.as_deref().map(|s| compact_dialogue_excerpt(s, 700)),
+            "new_rejection_feedback": compact_dialogue_excerpt(reject_feedback, 900),
+        }),
+        questions,
+    };
+
+    match call_systemone_tracked(state, &cfg, &req, "verify_impasse_arbiter", now_ts).await {
+        Ok((resp, latency_ms)) => {
+            let choice = resp.answers.get("impasse_verdict").and_then(|a| a.choice.as_deref());
+            let conf = resp
+                .answers
+                .get("impasse_verdict")
+                .and_then(|a| a.confidence)
+                .unwrap_or(0.0);
+            let unblock_prob = resp
+                .answers
+                .get("should_unblock_mainline")
+                .and_then(|a| a.noul)
+                .unwrap_or(0.0);
+
+            let is_scope_creep = choice.is_some_and(|c| {
+                let low = c.trim().to_ascii_lowercase();
+                low == "1" || low.starts_with("scope_creep")
+            });
+            let convert = is_scope_creep && conf >= cfg.min_confidence && unblock_prob >= 0.72;
+            let summary = if convert {
+                format!(
+                    "round={verify_round} arbitrated -> conditional_approve_with_followups (conf={conf:.2}, unblock_p={unblock_prob:.2})"
+                )
+            } else {
+                format!(
+                    "round={verify_round} arbitrated -> confirm_reject (choice={choice:?}, conf={conf:.2}, unblock_p={unblock_prob:.2})"
+                )
+            };
+
+            append_audit_entry(
+                state,
+                DecisionAuditEntry {
+                    id: format!("dec_{}_{}", now_ts, state.next_seq()),
+                    ts: now_ts,
+                    decision_point: "verify_impasse_arbiter".to_string(),
+                    model: cfg.model,
+                    latency_ms,
+                    used_jev: true,
+                    fallback_reason: None,
+                    summary: format!(
+                        "{} / {} (by {verifier_id}): {summary}",
+                        subtask.goal_id, subtask.subtask_id
+                    ),
+                    answers: serde_json::to_value(&resp.answers).unwrap_or(Value::Null),
+                },
+                now_ts,
+            );
+
+            VerifyImpasseOutcome {
+                used_jev: true,
+                convert_to_conditional_approve: convert,
+                summary,
+                followup_note: if convert {
+                    Some(format!(
+                        "[Round {verify_round} verifier follow-ups by {verifier_id}] {}",
+                        compact_dialogue_excerpt(reject_feedback, 520)
+                    ))
+                } else {
+                    None
+                },
+            }
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "jev_verify_impasse_arbiter_fallback");
+            VerifyImpasseOutcome {
+                used_jev: false,
+                convert_to_conditional_approve: false,
+                summary: format!("arbiter_fallback ({err})"),
+                followup_note: None,
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1104,6 +1919,37 @@ mod tests {
         let engine = std::sync::Arc::new(HubEngine::new().expect("engine"));
         let tokens = std::sync::Arc::new(TokenStore::new());
         HubState::new(engine, tokens)
+    }
+
+    #[test]
+    fn parses_systemone_response_with_map_or_array_legend() {
+        let map_legend_json = r#"{
+            "model": "decision-model",
+            "request_id": "a57dc1ea-2f0f-9090-82ad-2b9dcd1e440b",
+            "answers": {
+                "complexity": {
+                    "type": "score",
+                    "score": 1.0156,
+                    "confidence": 0.8547,
+                    "legend": {"0": "Simple", "1": "Standard", "2": "Complex"}
+                },
+                "is_engineering_task": {
+                    "type": "noul",
+                    "noul": 0.94
+                },
+                "route_target": {
+                    "type": "choice",
+                    "choice": "coder_agent",
+                    "confidence": 0.97
+                }
+            }
+        }"#;
+        let parsed: SystemOneResponse =
+            serde_json::from_str(map_legend_json).expect("parse map legend");
+        assert_eq!(parsed.id, "a57dc1ea-2f0f-9090-82ad-2b9dcd1e440b");
+        assert_eq!(parsed.answers["route_target"].choice.as_deref(), Some("coder_agent"));
+        assert!(parsed.answers["complexity"].score.unwrap_or(0.0) > 1.0);
+        assert!(parsed.answers["is_engineering_task"].noul.unwrap_or(0.0) > 0.9);
     }
 
     #[test]
