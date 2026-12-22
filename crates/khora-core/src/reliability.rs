@@ -731,6 +731,41 @@ impl ReliabilityLedger {
         Ok(state.dispatch_keys.clone())
     }
 
+    /// Reassigns persisted ownership of `turn_id` to `new_node_id` when a safe turn is handed off
+    /// so `NodeRegistry` and `ReliabilityLedger` share a single source of truth for ownership.
+    pub fn reassign_in_flight_owner(
+        &self,
+        turn_id: &str,
+        new_node_id: &str,
+        now_ts: i64,
+    ) -> Result<
+        Option<(
+            Vec<PersistedInFlightTurn>,
+            HashMap<String, DispatchKeyRecord>,
+        )>,
+        ErrCode,
+    > {
+        let mut state = self.write_state()?;
+        let dkey_opt = {
+            let Some(turn) = state.in_flight_turns.get_mut(turn_id) else {
+                return Ok(None);
+            };
+            turn.node_id = new_node_id.to_string();
+            turn.dispatch_idempotency_key.clone()
+        };
+        if let Some(ref dkey) = dkey_opt
+            && let Some(rec) = state.dispatch_keys.get_mut(dkey.trim())
+            && rec.turn_id == turn_id
+        {
+            rec.node_id = Some(new_node_id.to_string());
+            rec.updated_at = now_ts;
+        }
+        Ok(Some((
+            state.in_flight_turns.values().cloned().collect(),
+            state.dispatch_keys.clone(),
+        )))
+    }
+
     /// Marks a reserved dispatch key as deterministically `DeliveryFailed` (never entered
     /// outbound transport) and removes its undelivered turn from `in_flight_turns` while
     /// preserving `request_digest` so retries with matching payloads re-dispatch cleanly and
@@ -1264,6 +1299,62 @@ impl ReliabilityLedger {
             g.side_effects.values().any(|r| {
                 r.turn_id.as_deref() == Some(turn_id) && r.status == SideEffectStatus::UnknownFrozen
             })
+        })
+    }
+
+    /// Checks whether ANY side-effect record associated with `turn_id` is either already
+    /// `UnknownFrozen` or `InFlight` with `RetrySafety::NonIdempotentUnknownFreeze`.
+    #[must_use]
+    pub fn has_uncertain_side_effect_for_turn(&self, turn_id: &str) -> bool {
+        self.read_state().ok().is_some_and(|g| {
+            g.side_effects.values().any(|r| {
+                r.turn_id.as_deref() == Some(turn_id)
+                    && (r.status == SideEffectStatus::UnknownFrozen
+                        || (r.status == SideEffectStatus::InFlight
+                            && r.safety == RetrySafety::NonIdempotentUnknownFreeze))
+            })
+        })
+    }
+
+    /// Checks whether `turn_id` has a keyed dispatch record currently in `UnknownFrozen`.
+    #[must_use]
+    pub fn has_frozen_dispatch_for_turn(&self, turn_id: &str) -> bool {
+        self.read_state().ok().is_some_and(|g| {
+            g.dispatch_keys.values().any(|rec| {
+                rec.turn_id == turn_id
+                    && rec.delivery_status == DispatchDeliveryStatus::UnknownFrozen
+            })
+        })
+    }
+
+    /// Checks whether `turn_id` has a keyed dispatch whose execution/delivery outcome is not yet
+    /// deterministically known (`Reserved`, `Dispatched`, or `UnknownFrozen`).
+    #[must_use]
+    pub fn has_uncertain_dispatch_for_turn(&self, turn_id: &str) -> bool {
+        self.read_state().ok().is_some_and(|g| {
+            let linked_key_uncertain = g
+                .in_flight_turns
+                .get(turn_id)
+                .and_then(|t| t.dispatch_idempotency_key.as_deref())
+                .and_then(|k| g.dispatch_keys.get(k.trim()))
+                .is_some_and(|rec| {
+                    matches!(
+                        rec.delivery_status,
+                        DispatchDeliveryStatus::Reserved
+                            | DispatchDeliveryStatus::Dispatched
+                            | DispatchDeliveryStatus::UnknownFrozen
+                    )
+                });
+            linked_key_uncertain
+                || g.dispatch_keys.values().any(|rec| {
+                    rec.turn_id == turn_id
+                        && matches!(
+                            rec.delivery_status,
+                            DispatchDeliveryStatus::Reserved
+                                | DispatchDeliveryStatus::Dispatched
+                                | DispatchDeliveryStatus::UnknownFrozen
+                        )
+                })
         })
     }
 

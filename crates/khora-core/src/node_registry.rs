@@ -910,6 +910,17 @@ impl NodeRegistry {
         Ok((cancelled, broadcast))
     }
 
+    /// Returns the `node_id` currently holding `turn_id` in live `active_turns`, if any.
+    pub fn active_turn_owner(&self, turn_id: &str) -> Result<Option<String>, ErrCode> {
+        let state = self.read_state()?;
+        for (nid, rec) in &state.nodes {
+            if rec.active_turns.iter().any(|t| t.turn_id == turn_id) {
+                return Ok(Some(nid.clone()));
+            }
+        }
+        Ok(None)
+    }
+
     /// Restores a previously persisted in-flight turn onto `node_id` (used after Hub restart
     /// reconciliation when a reconnecting node reports it is still executing `turn_id`).
     pub fn restore_in_flight_turn(

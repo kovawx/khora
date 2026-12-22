@@ -416,6 +416,10 @@ pub struct PendingTurnRecovery {
     pub command_label: Option<String>,
     pub decision_rule_code: ExecutionRuleCode,
     pub requested_at: i64,
+    #[serde(default)]
+    pub invalidated_by_progress: bool,
+    #[serde(default)]
+    pub invalidated_by_conflict: bool,
 }
 
 /// Explicit recovery confirmation reported by the execution node to Hub.
@@ -953,13 +957,22 @@ impl ExecutionTracker {
                     entry.last_command_exit_code = snap.last_command_exit_code;
                     entry.last_command_exit_code_ts = snap.last_command_exit_code_ts;
                 }
-                if snap.last_command_finished_at_ts.is_some()
-                    && entry
-                        .last_command_finished_at_ts
-                        .is_none_or(|p| snap.last_command_finished_at_ts.unwrap_or(0) >= p)
-                {
-                    entry.last_command_finished_at = snap.last_command_finished_at;
-                    entry.last_command_finished_at_ts = snap.last_command_finished_at_ts;
+                if let Some(snap_fin) = snap.last_command_finished_at {
+                    let take_ts = snap.last_command_finished_at_ts.is_some()
+                        && entry
+                            .last_command_finished_at_ts
+                            .is_none_or(|p| snap.last_command_finished_at_ts.unwrap_or(0) >= p);
+                    if entry
+                        .last_command_finished_at
+                        .is_none_or(|prev| snap_fin > prev)
+                    {
+                        entry.last_command_finished_at = Some(snap_fin);
+                        if snap.last_command_finished_at_ts.is_some() {
+                            entry.last_command_finished_at_ts = snap.last_command_finished_at_ts;
+                        }
+                    } else if take_ts {
+                        entry.last_command_finished_at_ts = snap.last_command_finished_at_ts;
+                    }
                 }
                 if snap.command_label_ts.is_some()
                     && entry
@@ -1166,6 +1179,11 @@ impl ExecutionTracker {
                 entry.reported_activity_ts = Some(now_ts);
             }
             // Fresh progress invalidates prior stall alert and any unconfirmed recovery request.
+            if let Some(ref mut pending) = entry.pending_recovery
+                && entry.progress_seq > pending.expected_progress_seq
+            {
+                pending.invalidated_by_progress = true;
+            }
             entry.alerted = false;
             entry.alerted_progress_seq = None;
             entry.alerted_command_finished_at = None;
@@ -1354,8 +1372,22 @@ impl ExecutionTracker {
                                 if sample_ts > prev_ts
                                     || (sample_ts == prev_ts && has_strictly_newer_seq) =>
                             {
-                                entry.last_command_finished_at = Some(cmd_fin);
-                                entry.last_command_finished_at_ts = Some(sample_ts);
+                                if let Some(prev_fin) = entry.last_command_finished_at
+                                    && cmd_fin < prev_fin
+                                {
+                                    // Never let a subsequent stale/older command finish timestamp
+                                    // regress newer command completion evidence; preserve the latest
+                                    // command finish and mark an unresolved telemetry conflict.
+                                    entry.same_second_conflict_ts = Some(
+                                        entry
+                                            .same_second_conflict_ts
+                                            .map_or(sample_ts, |p| p.max(sample_ts)),
+                                    );
+                                    entry.last_command_finished_at_ts = Some(sample_ts);
+                                } else {
+                                    entry.last_command_finished_at = Some(cmd_fin);
+                                    entry.last_command_finished_at_ts = Some(sample_ts);
+                                }
                             }
                             Some(prev_ts) if sample_ts == prev_ts => {
                                 if entry.last_command_finished_at != Some(cmd_fin) {
@@ -1364,6 +1396,15 @@ impl ExecutionTracker {
                                             .same_second_conflict_ts
                                             .map_or(sample_ts, |p| p.max(sample_ts)),
                                     );
+                                    // Keep the monotonic latest command completion timestamp so a
+                                    // same-second sample carrying newer command completion is never
+                                    // masked by an older sample sharing the same second.
+                                    if entry
+                                        .last_command_finished_at
+                                        .is_none_or(|prev_fin| cmd_fin > prev_fin)
+                                    {
+                                        entry.last_command_finished_at = Some(cmd_fin);
+                                    }
                                 }
                             }
                             Some(_) => {}
@@ -1429,6 +1470,26 @@ impl ExecutionTracker {
                         entry.alerted_progress_seq = None;
                         entry.alerted_command_finished_at = None;
                         advanced_progress = true;
+                    }
+                    if let Some(ref mut pending) = entry.pending_recovery {
+                        let saw_newer_cmd_fin =
+                            entry.last_command_finished_at.is_some_and(|fin| {
+                                pending
+                                    .baseline_command_finished_at
+                                    .map_or(fin >= pending.requested_at, |base| fin > base)
+                            });
+                        if advanced_progress
+                            || entry.progress_seq > pending.expected_progress_seq
+                            || saw_newer_cmd_fin
+                        {
+                            pending.invalidated_by_progress = true;
+                        }
+                        if entry
+                            .same_second_conflict_ts
+                            .is_some_and(|cts| cts >= pending.requested_at)
+                        {
+                            pending.invalidated_by_conflict = true;
+                        }
                     }
                     if advanced_progress {
                         state.alerted_turns.remove(tid_clean);
@@ -1901,6 +1962,8 @@ impl ExecutionTracker {
                 command_label: view.command_label.clone(),
                 decision_rule_code: view.decision_basis.rule_code,
                 requested_at: now_ts,
+                invalidated_by_progress: false,
+                invalidated_by_conflict: false,
             };
             let t = state.turns.entry(key.clone()).or_default();
             t.pending_recovery = Some(pending.clone());
@@ -2114,9 +2177,16 @@ impl ExecutionTracker {
             .get(&rec.meta.node_id)
             .copied()
             .is_some_and(|ts| ts >= pending.requested_at);
+        let unresolved_conflict_since_request = pending.invalidated_by_conflict
+            || state
+                .turns
+                .get(&key)
+                .and_then(|t| t.same_second_conflict_ts)
+                .is_some_and(|cts| cts >= pending.requested_at);
         let conflicting_active_evidence = reported_active_children
             || tracked_active_children
             || active_evidence_since_request
+            || unresolved_conflict_since_request
             || has_pending_approval
             || pre_view.decision_basis.pending_approval
             || matches!(
@@ -2179,6 +2249,7 @@ impl ExecutionTracker {
         });
         let hub_or_node_saw_new_progress = current_seq > pending.expected_progress_seq
             || hub_saw_new_command_finish
+            || pending.invalidated_by_progress
             || conf
                 .observed_progress_seq
                 .is_some_and(|obs| obs > pending.expected_progress_seq);

@@ -2616,7 +2616,12 @@ impl HubEngine {
                                     })
                             })
                     });
-                    if !owner_alive_on_turn {
+                    let turn_held_in_reliability = st.active_turn_id.as_deref().is_some_and(|tid| {
+                        self.reliability.get_in_flight(tid).is_some()
+                            || self.reliability.has_frozen_side_effect_for_turn(tid)
+                            || self.reliability.has_frozen_dispatch_for_turn(tid)
+                    });
+                    if !owner_alive_on_turn && !turn_held_in_reliability {
                         let prev_owner = st.owner_node_id.clone();
                         let owner_unhealthy = prev_owner.as_deref().is_some_and(|owner_id| {
                             self.nodes
@@ -2671,7 +2676,12 @@ impl HubEngine {
                                 })
                             })
                         });
-                    if !verifier_alive_on_turn {
+                    let turn_held_in_reliability = st.active_turn_id.as_deref().is_some_and(|tid| {
+                        self.reliability.get_in_flight(tid).is_some()
+                            || self.reliability.has_frozen_side_effect_for_turn(tid)
+                            || self.reliability.has_frozen_dispatch_for_turn(tid)
+                    });
+                    if !verifier_alive_on_turn && !turn_held_in_reliability {
                         st.active_turn_id = None;
                         st.updated_at = now_ts;
                         let mut store = self.lock_memory()?;
@@ -7954,12 +7964,16 @@ impl HubEngine {
             }
         }
 
-        // Hub-restart recovery path: if turn_id is absent from volatile active_turns but exists in
-        // persisted in_flight_turns for the same node_id, hydrate it back into NodeRegistry before
-        // completing cleanly.
+        // Hub-restart / disconnect recovery path: if turn_id is absent from volatile active_turns
+        // but exists in persisted in_flight_turns for the same node_id (and no other node actively
+        // owns it), hydrate it back into NodeRegistry before completing cleanly.
         if self.nodes.get_active_turn(node_id, &done.turn_id).is_err()
             && let Some(persisted) = self.reliability.get_in_flight(&done.turn_id)
             && persisted.node_id == node_id
+            && self
+                .nodes
+                .active_turn_owner(&done.turn_id)?
+                .is_none_or(|owner| owner == node_id)
         {
             let _ = self.nodes.restore_in_flight_turn(
                 node_id,
@@ -12846,6 +12860,57 @@ impl HubEngine {
             if item.turn.input.from_id == "world_pulse" {
                 continue;
             }
+            // P0-2 unknown-outcome protection: before auto-handing off a disconnected turn to
+            // another node, freeze any InFlight NonIdempotentUnknownFreeze side effects linked to
+            // this turn and block blind failover whenever the turn has a frozen/non-idempotent
+            // side effect or an unconfirmed keyed dispatch.
+            let prev_effects = self.reliability.snapshot_side_effects();
+            let (newly_frozen_effects, effects_snapshot) = self
+                .reliability
+                .freeze_orphan_inflight_side_effects_for_turn(
+                    &item.turn.turn_id,
+                    "node_disconnect_unknown_outcome",
+                    now_ts,
+                )?;
+            if !newly_frozen_effects.is_empty() {
+                if let Err(err) = self.persist_side_effects(&effects_snapshot, now_ts) {
+                    self.reliability.restore_side_effects(prev_effects);
+                    return Err(err);
+                }
+                for rec in &newly_frozen_effects {
+                    let _ = self.append_event_log(&EventLogRecord {
+                        event_id: self.next_event_id(),
+                        space_id: rec.space_id.clone(),
+                        actor_id: WORLD_RULE_ACTOR_ID.to_string(),
+                        op: OpCode::WorldStimulus,
+                        payload: json!({
+                            "trajectory_kind": "side_effect_unknown_freeze",
+                            "idempotency_key": rec.idempotency_key,
+                            "operation": rec.operation,
+                            "first_node_id": rec.first_node_id,
+                            "last_attempt_node_id": rec.last_attempt_node_id,
+                            "turn_id": rec.turn_id,
+                            "reason": rec.freeze_reason,
+                        }),
+                        ts: now_ts,
+                    });
+                }
+            }
+            let persisted_linked_se_frozen = self
+                .reliability
+                .get_in_flight(&item.turn.turn_id)
+                .and_then(|inf| inf.linked_side_effect_key)
+                .is_some_and(|k| self.reliability.is_side_effect_frozen(&k));
+            let has_uncertain_side_effect = persisted_linked_se_frozen
+                || self
+                    .reliability
+                    .has_uncertain_side_effect_for_turn(&item.turn.turn_id);
+            let has_uncertain_dispatch = self
+                .reliability
+                .has_uncertain_dispatch_for_turn(&item.turn.turn_id);
+            if has_uncertain_side_effect || has_uncertain_dispatch {
+                continue;
+            }
             let Some(space) = self.spaces.get_space(&item.turn.space_id)? else {
                 continue;
             };
@@ -12971,6 +13036,22 @@ impl HubEngine {
                 .assign_turn(&target_meta.node_id, reassigned)
                 .is_ok()
             {
+                let (prev_r, prev_inf, prev_k) = self.reliability.snapshot_turns_and_receipts();
+                if let Some((updated_inf, updated_keys)) = self
+                    .reliability
+                    .reassign_in_flight_owner(&item.turn.turn_id, &target_meta.node_id, now_ts)?
+                    && let Err(err) =
+                        self.persist_in_flight_turns(&updated_inf, &updated_keys, now_ts)
+                {
+                    self.reliability
+                        .restore_turns_and_receipts(prev_r, prev_inf, prev_k);
+                    let _ = self.nodes.force_cancel_single_turn(
+                        &target_meta.node_id,
+                        &item.turn.turn_id,
+                        now_ts,
+                    );
+                    return Err(err);
+                }
                 self.nodes
                     .mark_turn_handed_off(&item.turn.turn_id, &target_meta.node_id)?;
                 let effective_security = self.get_node_security_policy(&target_meta.node_id)?;
@@ -14119,7 +14200,14 @@ impl HubEngine {
             if let Some(sc) = broadcast {
                 self.events.publish_node_state(sc);
             }
-            if let Ok(subtasks) = self.lock_memory().and_then(|s| s.list_all_subtasks()) {
+            let has_frozen_after_stop = !frozen_key_names.is_empty()
+                || !newly_frozen_effects.is_empty()
+                || self
+                    .reliability
+                    .has_frozen_side_effect_for_turn(&conf.target_turn_id);
+            if !has_frozen_after_stop
+                && let Ok(subtasks) = self.lock_memory().and_then(|s| s.list_all_subtasks())
+            {
                 for mut st in subtasks {
                     if st.active_turn_id.as_deref() == Some(conf.target_turn_id.as_str()) {
                         st.active_turn_id = None;
@@ -14684,6 +14772,14 @@ impl HubEngine {
 
         for persisted in hub_persisted {
             if reported_in_flight.contains(&persisted.turn_id) {
+                if self
+                    .nodes
+                    .active_turn_owner(&persisted.turn_id)?
+                    .is_some_and(|owner| owner != node_id)
+                {
+                    report.stale_turn_ids.push(persisted.turn_id);
+                    continue;
+                }
                 let _ = self.nodes.restore_in_flight_turn(
                     node_id,
                     PendingTurn {
@@ -14820,16 +14916,21 @@ impl HubEngine {
                         });
                     }
                     report.reconciled_frozen_unknown.push(persisted.turn_id);
-                } else if !authoritative_in_flight_snapshot
-                    && self
+                } else if !authoritative_in_flight_snapshot {
+                    // Omitted `in_flight_turn_ids` on WS register (legacy nodes or adapters whose
+                    // active list is empty because a completed turn is queued in `ledger.pending`
+                    // for post-Welcome `op=204`) CANNOT prove the turn did not execute. Keep the
+                    // persisted in-flight record intact so pending `op=204` reconciles cleanly and
+                    // Goal sweeps do not blindly re-dispatch an unconfirmed turn.
+                    if self
                         .nodes
                         .get_active_turn(node_id, &persisted.turn_id)
                         .is_ok()
-                {
-                    // Legacy node omitted `in_flight_turn_ids` on a transient WS reconnect while
-                    // this unkeyed turn is still live in Hub memory: preserve occupancy rather
-                    // than force-cancelling an in-progress legacy turn.
-                    report.reconciled_running.push(persisted.turn_id);
+                    {
+                        report.reconciled_running.push(persisted.turn_id);
+                    } else {
+                        report.reconciled_frozen_unknown.push(persisted.turn_id);
+                    }
                 } else {
                     let _ =
                         self.nodes
@@ -14894,6 +14995,20 @@ impl HubEngine {
             self.reliability.restore_side_effects(prev);
             return Err(err);
         }
+        if let Some(ref tid) = record.turn_id {
+            let has_live_active = self.nodes.active_turn_owner(tid)?.is_some();
+            let still_frozen = self.reliability.has_frozen_side_effect_for_turn(tid)
+                || self.reliability.has_frozen_dispatch_for_turn(tid);
+            if !has_live_active && !still_frozen && self.reliability.get_in_flight(tid).is_some() {
+                let (prev_r, prev_inf, prev_k) = self.reliability.snapshot_turns_and_receipts();
+                let rem = self.reliability.remove_in_flight(tid)?;
+                if let Err(err) = self.persist_in_flight_turns(&rem, &prev_k, now_ts) {
+                    self.reliability
+                        .restore_turns_and_receipts(prev_r, prev_inf, prev_k);
+                    return Err(err);
+                }
+            }
+        }
         Ok(record)
     }
 
@@ -14957,6 +15072,20 @@ impl HubEngine {
         if let Err(err) = self.persist_side_effects(&snapshot, now_ts) {
             self.reliability.restore_side_effects(prev);
             return Err(err);
+        }
+        if let Some(ref tid) = record.turn_id {
+            let has_live_active = self.nodes.active_turn_owner(tid)?.is_some();
+            let still_frozen = self.reliability.has_frozen_side_effect_for_turn(tid)
+                || self.reliability.has_frozen_dispatch_for_turn(tid);
+            if !has_live_active && !still_frozen && self.reliability.get_in_flight(tid).is_some() {
+                let (prev_r, prev_inf, prev_k) = self.reliability.snapshot_turns_and_receipts();
+                let rem = self.reliability.remove_in_flight(tid)?;
+                if let Err(err) = self.persist_in_flight_turns(&rem, &prev_k, now_ts) {
+                    self.reliability
+                        .restore_turns_and_receipts(prev_r, prev_inf, prev_k);
+                    return Err(err);
+                }
+            }
         }
         Ok(record)
     }
