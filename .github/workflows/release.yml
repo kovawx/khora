@@ -140,64 +140,73 @@ jobs:
           path: release-out/*
 
   build-macos:
-    name: Build (aarch64-apple-darwin)
+    name: Build (macOS arm64 + x86_64)
     needs: resolve-meta
     runs-on: macos-latest
     continue-on-error: true
-    timeout-minutes: 25
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
 
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: aarch64-apple-darwin
+          targets: aarch64-apple-darwin, x86_64-apple-darwin
 
       - uses: Swatinem/rust-cache@v2
         with:
-          key: release-aarch64-apple-darwin
+          key: release-macos-dual
 
-      - name: Build Release Binaries
+      - name: Build & Package macOS Binaries (arm64 + x86_64)
         shell: bash
         env:
           KHORA_ADAPTER_VERSION_OVERRIDE: ${{ needs.resolve-meta.outputs.version }}
         run: |
-          cargo build --release --locked --target aarch64-apple-darwin \
-            --bin khora-adapter --bin khorad --bin khora-cli --bin khora-node
-
-      - name: Self-Check khora-adapter
-        shell: bash
-        run: |
-          BIN="target/aarch64-apple-darwin/release/khora-adapter"
-          OUT="$("${BIN}" --self-check)"
-          echo "self-check: ${OUT}"
-          echo "${OUT}" | grep -q '"ok":true'
-          echo "${OUT}" | grep -q '"version":"${{ needs.resolve-meta.outputs.version }}"'
-
-      - name: Package Artifacts & SHA-256
-        shell: bash
-        run: |
           mkdir -p release-out
-          TARGET="aarch64-apple-darwin"
           VER="${{ needs.resolve-meta.outputs.version }}"
-          REL="target/${TARGET}/release"
+          export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
 
-          ADAPTER_ASSET="khora-adapter-${TARGET}"
-          cp "${REL}/khora-adapter" "release-out/${ADAPTER_ASSET}"
+          for TARGET in aarch64-apple-darwin x86_64-apple-darwin; do
+            echo "=== Building ${TARGET} ==="
+            if [ "${TARGET}" = "x86_64-apple-darwin" ]; then
+              export MACOSX_DEPLOYMENT_TARGET="11.0"
+            else
+              export MACOSX_DEPLOYMENT_TARGET="11.0"
+            fi
+            cargo build --release --locked --target "${TARGET}" \
+              --bin khora-adapter --bin khorad --bin khora-cli --bin khora-node
 
-          STAGE="stage-${TARGET}"
-          mkdir -p "${STAGE}"
-          cp "${REL}/khora-adapter" "${REL}/khorad" "${REL}/khora-cli" "${REL}/khora-node" LICENSE README.md "${STAGE}/"
-          ARCHIVE="khora-${VER}-${TARGET}.tar.gz"
-          tar -czf "release-out/${ARCHIVE}" -C "${STAGE}" .
+            REL="target/${TARGET}/release"
+            BIN="${REL}/khora-adapter"
+            if [ "${TARGET}" = "aarch64-apple-darwin" ]; then
+              OUT="$("${BIN}" --self-check)"
+              echo "self-check (${TARGET}): ${OUT}"
+              echo "${OUT}" | grep -q '"ok":true'
+              echo "${OUT}" | grep -q "\"version\":\"${VER}\""
+            else
+              INFO="$(file "${BIN}")"
+              echo "cross-check (${TARGET}): ${INFO}"
+              echo "${INFO}" | grep -qi 'x86_64'
+              strings "${BIN}" | grep -q "${VER}"
+            fi
 
-          ADAPTER_SHA="$(shasum -a 256 "release-out/${ADAPTER_ASSET}" | awk '{print $1}')"
-          ARCHIVE_SHA="$(shasum -a 256 "release-out/${ARCHIVE}" | awk '{print $1}')"
-          printf "%s  %s\n%s  %s\n" "${ADAPTER_SHA}" "${ADAPTER_ASSET}" "${ARCHIVE_SHA}" "${ARCHIVE}" > "release-out/SHA256-${TARGET}.txt"
-          printf '{"target_triple":"%s","filename":"%s","sha256":"%s"}\n' "${TARGET}" "${ADAPTER_ASSET}" "${ADAPTER_SHA}" > "release-out/meta-${TARGET}.json"
+            ADAPTER_ASSET="khora-adapter-${TARGET}"
+            cp "${BIN}" "release-out/${ADAPTER_ASSET}"
+
+            STAGE="stage-${TARGET}"
+            mkdir -p "${STAGE}"
+            cp "${REL}/khora-adapter" "${REL}/khorad" "${REL}/khora-cli" "${REL}/khora-node" LICENSE README.md "${STAGE}/"
+            ARCHIVE="khora-${VER}-${TARGET}.tar.gz"
+            tar -czf "release-out/${ARCHIVE}" -C "${STAGE}" .
+
+            ADAPTER_SHA="$(shasum -a 256 "release-out/${ADAPTER_ASSET}" | awk '{print $1}')"
+            ARCHIVE_SHA="$(shasum -a 256 "release-out/${ARCHIVE}" | awk '{print $1}')"
+            printf "%s  %s\n%s  %s\n" "${ADAPTER_SHA}" "${ADAPTER_ASSET}" "${ARCHIVE_SHA}" "${ARCHIVE}" > "release-out/SHA256-${TARGET}.txt"
+            printf '{"target_triple":"%s","filename":"%s","sha256":"%s"}\n' "${TARGET}" "${ADAPTER_ASSET}" "${ADAPTER_SHA}" > "release-out/meta-${TARGET}.json"
+          done
 
       - uses: actions/upload-artifact@v4
         with:
-          name: release-aarch64-apple-darwin
+          name: release-macos-dual
           path: release-out/*
 
   publish-docker:

@@ -11,6 +11,7 @@ use std::env;
 use std::fmt;
 use std::future::Future;
 use std::io::ErrorKind;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -1093,10 +1094,14 @@ pub fn parse_available_models_output(raw: &str) -> Vec<String> {
             .or_else(|| val.get("data").and_then(Value::as_array));
         if let Some(arr) = items {
             for item in arr {
+                if item.get("visibility").and_then(Value::as_str) == Some("hide") {
+                    continue;
+                }
                 if let Some(s) = item.as_str() {
                     push_unique_model(&mut out, s);
                 } else if let Some(s) = item
-                    .get("id")
+                    .get("slug")
+                    .or_else(|| item.get("id"))
                     .or_else(|| item.get("model"))
                     .or_else(|| item.get("name"))
                     .and_then(Value::as_str)
@@ -1175,6 +1180,46 @@ async fn detect_available_models(initial_active: Option<&str>) -> Vec<String> {
                             models.push(m);
                         }
                     }
+                }
+            }
+        }
+    }
+    if models.is_empty() {
+        let mut cache_candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(explicit_cache) = env::var("KHORA_MODELS_CACHE_FILE") {
+            let trimmed = explicit_cache.trim();
+            if !trimmed.is_empty() {
+                cache_candidates.push(PathBuf::from(trimmed));
+            }
+        }
+        let preset_is_codex = env::var("KHORA_AGENT_PRESET")
+            .ok()
+            .is_some_and(|v| v.trim().eq_ignore_ascii_case("codex"));
+        let codex_home_env = env::var("CODEX_HOME")
+            .ok()
+            .map(|v| v.trim().to_string())
+            .filter(|v| !v.is_empty());
+        if preset_is_codex || codex_home_env.is_some() {
+            if let Some(ch) = codex_home_env {
+                cache_candidates.push(PathBuf::from(ch).join("models_cache.json"));
+            } else if let Some(home) = env::var("HOME")
+                .ok()
+                .or_else(|| env::var("USERPROFILE").ok())
+                .map(|v| v.trim().to_string())
+                .filter(|v| !v.is_empty())
+            {
+                cache_candidates.push(PathBuf::from(home).join(".codex").join("models_cache.json"));
+            }
+        }
+        for path in cache_candidates {
+            if let Ok(content) = std::fs::read_to_string(&path) {
+                for m in parse_available_models_output(&content) {
+                    if !models.iter().any(|x| x == &m) && models.len() < 64 {
+                        models.push(m);
+                    }
+                }
+                if !models.is_empty() {
+                    break;
                 }
             }
         }
@@ -4487,6 +4532,11 @@ mod tests {
         assert_eq!(
             parse_available_models_output(json_list),
             vec!["m-one".to_string(), "m-two".to_string()]
+        );
+        let cache_json = r#"{"models":[{"slug":"m-visible","visibility":"list"},{"slug":"m-hidden","visibility":"hide"},{"slug":"m-plain"}]}"#;
+        assert_eq!(
+            parse_available_models_output(cache_json),
+            vec!["m-visible".to_string(), "m-plain".to_string()]
         );
     }
 }
