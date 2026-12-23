@@ -186,7 +186,7 @@ jobs:
               INFO="$(file "${BIN}")"
               echo "cross-check (${TARGET}): ${INFO}"
               echo "${INFO}" | grep -qi 'x86_64'
-              strings "${BIN}" | grep -q "${VER}"
+              python3 -c 'import sys; data=open(sys.argv[1],"rb").read(); assert sys.argv[2].encode() in data, "version missing"' "${BIN}" "${VER}"
             fi
 
             ADAPTER_ASSET="khora-adapter-${TARGET}"
