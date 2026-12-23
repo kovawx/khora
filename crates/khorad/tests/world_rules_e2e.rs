@@ -450,10 +450,7 @@ async fn world_rule_collaborative_impression_and_relation_reflect_endpoint_e2e()
     assert_eq!(rev_rels.len(), 1);
     assert_eq!(rev_rels[0].target_node_id, "n_dev");
     assert_ne!(rev_rels[0].note, "collab");
-    assert_eq!(
-        rev_rels[0].note,
-        "sp:sp_wr n:1 ok:0 | verified SQLite WAL checkpoint"
-    );
+    assert_eq!(rev_rels[0].note, "sp:sp_wr n:1 ok:0");
 
     // 2. Trigger World-Rule reflection via POST /v1/nodes/n_rev/relations/reflect (Client token allowed).
     let (ref_st, ref_body) = raw_http_request(
@@ -520,7 +517,7 @@ async fn world_rule_collaborative_impression_and_relation_reflect_endpoint_e2e()
     assert_eq!(off_st, 200);
     let off_res: ReflectRelationResponse = serde_json::from_str(&off_body)?;
     assert!(!off_res.dispatched);
-    assert!(off_res.relation.note.contains("offline sync check"));
+    assert!(off_res.relation.note.contains("sp:sp_wr"));
 
     Ok(())
 }

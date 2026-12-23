@@ -232,19 +232,16 @@
   border-radius: 18px 18px 16px 16px;
   background: linear-gradient(
     135deg,
-    rgba(245, 243, 255, 0.9) 0%,
-    rgba(237, 233, 254, 0.84) 100%
+    rgba(245, 243, 255, 0.96) 0%,
+    rgba(237, 233, 254, 0.94) 100%
   );
   border: 1.5px dashed rgba(139, 92, 246, 0.68);
   color: #4c1d95;
   font-weight: 600;
   font-style: italic;
-  backdrop-filter: blur(12px);
-  -webkit-backdrop-filter: blur(12px);
   box-shadow:
-    0 8px 22px rgba(109, 40, 217, 0.16),
-    0 0 0 1px rgba(255, 255, 255, 0.72) inset,
-    0 0 14px rgba(167, 139, 250, 0.24);
+    0 6px 16px rgba(109, 40, 217, 0.14),
+    0 0 0 1px rgba(255, 255, 255, 0.72) inset;
   animation: shelter-thought-cloud-pop 0.38s cubic-bezier(0.34, 1.48, 0.64, 1) forwards;
 }
 

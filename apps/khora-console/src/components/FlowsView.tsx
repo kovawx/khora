@@ -2,7 +2,6 @@ import { useEffect, useState } from 'react';
 import {
   Activity,
   ArrowRight,
-  Clock,
   GitBranch,
   LogOut,
   Plug,
@@ -16,6 +15,7 @@ import type {
   CreateScheduledTaskBody,
   FlowEdge,
   NodeMeta,
+  PatchScheduledTaskBody,
   ProtocolEventItem,
   ProtocolSpec,
   ScheduledTask,
@@ -25,6 +25,7 @@ import { OP_CODE_DICT, formatCodeLabel, lookupEntry } from '../dictionary';
 import type { FloorplanDocument } from '../floorplanSchema';
 import { WORLD_SKINS, type WorldSkinId } from '../worldSkins';
 import { AccessShowcasePanel } from './AccessShowcasePanel';
+import { SchedulesPanel } from './SchedulesPanel';
 import { StorageGovernancePanel } from './StorageGovernancePanel';
 import {
   KhoraRestClient,
@@ -131,7 +132,8 @@ export type SettingsSubTab =
   | 'access'
   | 'fleet'
   | 'flows'
-  | 'schedules';
+  | 'schedules'
+  | 'protocol';
 
 interface FlowsViewProps {
   mode: ConsoleMode;
@@ -152,10 +154,7 @@ interface FlowsViewProps {
   onDisconnectLive?: () => void;
   scheduledTasks?: ScheduledTask[];
   onCreateSchedule?: (body: CreateScheduledTaskBody) => Promise<void>;
-  onPatchSchedule?: (
-    taskId: string,
-    body: { enabled?: boolean; delay_sec?: number; repeat_interval_sec?: number; content?: string },
-  ) => Promise<void>;
+  onPatchSchedule?: (taskId: string, body: PatchScheduledTaskBody) => Promise<void>;
   onCancelSchedule?: (taskId: string) => Promise<void>;
   floorplan?: FloorplanDocument;
   extSyncStatus?: 'local' | 'saving' | 'synced' | 'error';
@@ -548,34 +547,6 @@ export function FlowsView({
     setEditToken(token);
   }, [token]);
 
-  // Scheduled task form (World Clock)
-  const [schedSpaceId, setSchedSpaceId] = useState(
-    spaces[1]?.space_id ?? spaces[0]?.space_id ?? 'sp_global',
-  );
-  const [schedOwner, setSchedOwner] = useState(nodes[0]?.node_id ?? '');
-  const [schedDelaySec, setSchedDelaySec] = useState(60);
-  const [schedRepeatSec, setSchedRepeatSec] = useState(0);
-  const [schedContent, setSchedContent] = useState('');
-  const [creatingSched, setCreatingSched] = useState(false);
-
-  const handleCreateSchedule = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!onCreateSchedule || !schedOwner || !schedContent.trim()) return;
-    setCreatingSched(true);
-    try {
-      await onCreateSchedule({
-        space_id: schedSpaceId,
-        owner_node_id: schedOwner,
-        content: schedContent.trim(),
-        delay_sec: Math.max(0, Number(schedDelaySec) || 0),
-        repeat_interval_sec: Math.max(0, Number(schedRepeatSec) || 0),
-      });
-      setSchedContent('');
-    } finally {
-      setCreatingSched(false);
-    }
-  };
-
   const handleAddFlow = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!fromNode || !toNode || fromNode === toNode) return;
@@ -693,14 +664,24 @@ export function FlowsView({
               group: '自动化',
               items: [
                 {
+                  key: 'schedules' as SettingsSubTab,
+                  label: `⏰ 定时任务 (${scheduledTasks.filter((t) => t.enabled).length})`,
+                  desc: '周期目标与定点唤醒',
+                },
+                {
                   key: 'flows' as SettingsSubTab,
                   label: `🔀 协作接力 (${flows.length})`,
                   desc: '自动流转规则',
                 },
+              ],
+            },
+            {
+              group: '诊断',
+              items: [
                 {
-                  key: 'schedules' as SettingsSubTab,
-                  label: `⏰ 定时与日志 (${scheduledTasks.length})`,
-                  desc: '定时与协议流水',
+                  key: 'protocol' as SettingsSubTab,
+                  label: `📡 协议脉冲流 (${events.length})`,
+                  desc: '底层 op 401~407 帧',
                 },
               ],
             },
@@ -3065,291 +3046,84 @@ export function FlowsView({
         </section>
       )}
 
-      {/* TAB 3: WORLD CLOCK SCHEDULES & PROTOCOL PULSE LOG */}
+      {/* TAB: SCHEDULED TASKS CONTROL CENTER */}
       {subTab === 'schedules' && (
-        <>
-          <section className="card">
-            <div className="card-header">
-              <div>
-                <div className="card-title">
-                  <Clock size={15} color="var(--accent-amber)" />
-                  定时唤醒任务 (/v1/schedules)
-                </div>
-                <div className="card-subtitle">
-                  按延迟或周期定时唤醒指定员工巡检、总结或汇报（重复间隔填 0 表示仅触发一次）
-                </div>
+        <SchedulesPanel
+          scheduledTasks={scheduledTasks}
+          spaces={spaces}
+          nodes={nodes}
+          onCreateSchedule={onCreateSchedule}
+          onPatchSchedule={onPatchSchedule}
+          onCancelSchedule={onCancelSchedule}
+        />
+      )}
+
+      {/* TAB: LOW-LEVEL PROTOCOL PULSE STREAM (DIAGNOSTICS) */}
+      {subTab === 'protocol' && (
+        <section className="card">
+          <div className="card-header">
+            <div>
+              <div className="card-title">
+                <Activity size={15} color="var(--accent-blue)" />
+                底层协议事件脉冲流 (op 401 ~ 407)
               </div>
-              <span className="badge tone-neutral mono">{scheduledTasks.length} tasks</span>
+              <div className="card-subtitle">
+                实时观测 Hub 广播的底层协议帧（仅用于开发调试与链路诊断，与定时任务解耦）
+              </div>
             </div>
-
-            {onCreateSchedule && (
-              <form
-                onSubmit={(e) => void handleCreateSchedule(e)}
-                style={{
-                  display: 'grid',
-                  gridTemplateColumns: 'repeat(auto-fit, minmax(115px, 1fr))',
-                  gap: 8,
-                  padding: 10,
-                  background: 'var(--bg-surface-subtle)',
-                  borderRadius: 10,
-                  border: '1px solid var(--border-subtle)',
-                  marginBottom: 12,
-                  alignItems: 'end',
-                }}
-              >
-                <div style={{ gridColumn: '1 / -1', display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', fontSize: 11 }}>
-                  <span style={{ color: 'var(--text-muted)' }}>快捷周期：</span>
-                  {[
-                    { label: '单次 (1m 后)', delay: 60, repeat: 0 },
-                    { label: '每 15 分钟', delay: 60, repeat: 900 },
-                    { label: '每 1 小时', delay: 60, repeat: 3600 },
-                    { label: '每天一次', delay: 60, repeat: 86400 },
-                  ].map((p) => (
-                    <button
-                      key={p.label}
-                      type="button"
-                      className="btn btn-xs"
-                      onClick={() => {
-                        setSchedDelaySec(p.delay);
-                        setSchedRepeatSec(p.repeat);
-                      }}
-                    >
-                      {p.label}
-                    </button>
-                  ))}
-                </div>
-                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5 }}>
-                  <span>空间</span>
-                  <select
-                    className="select mono"
-                    value={schedSpaceId}
-                    onChange={(e) => setSchedSpaceId(e.target.value)}
-                  >
-                    {spaces.map((s) => (
-                      <option key={s.space_id} value={s.space_id}>
-                        {s.space_id}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5 }}>
-                  <span>唤醒员工</span>
-                  <select
-                    className="select mono"
-                    value={schedOwner}
-                    onChange={(e) => setSchedOwner(e.target.value)}
-                  >
-                    {nodes.map((n) => (
-                      <option key={n.node_id} value={n.node_id}>
-                        {n.node_id}
-                      </option>
-                    ))}
-                  </select>
-                </label>
-                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5 }}>
-                  <span>延迟启动 (秒)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    className="input mono"
-                    value={schedDelaySec}
-                    onChange={(e) => setSchedDelaySec(Number(e.target.value))}
-                  />
-                </label>
-                <label style={{ display: 'flex', flexDirection: 'column', gap: 4, fontSize: 11.5 }}>
-                  <span>重复周期 (秒)</span>
-                  <input
-                    type="number"
-                    min={0}
-                    className="input mono"
-                    value={schedRepeatSec}
-                    onChange={(e) => setSchedRepeatSec(Number(e.target.value))}
-                  />
-                </label>
-                <label
-                  style={{
-                    display: 'flex',
-                    flexDirection: 'column',
-                    gap: 4,
-                    fontSize: 11.5,
-                    gridColumn: '1 / -1',
-                  }}
-                >
-                  <span>唤醒指令内容</span>
-                  <div style={{ display: 'flex', gap: 8 }}>
-                    <input
-                      className="input"
-                      style={{ flex: 1 }}
-                      value={schedContent}
-                      onChange={(e) => setSchedContent(e.target.value)}
-                      placeholder="例如：巡检服务器状态并简要汇报"
-                    />
-                    <button
-                      type="submit"
-                      className="btn btn-primary btn-sm"
-                      disabled={creatingSched || !schedOwner || !schedContent.trim()}
-                    >
-                      <Plus size={13} />
-                      创建
-                    </button>
-                  </div>
-                </label>
-              </form>
-            )}
-
-            {scheduledTasks.length === 0 ? (
-              <div style={{ color: 'var(--text-muted)', textAlign: 'center', padding: '14px 0', fontSize: 12.5 }}>
-                暂无定时唤醒任务。
+            <span className="badge tone-neutral mono">{events.length} frames</span>
+          </div>
+          <div style={{ display: 'flex', flexDirection: 'column', gap: 6, maxHeight: 540, overflowY: 'auto' }}>
+            {events.length === 0 ? (
+              <div style={{ color: 'var(--text-muted)', textAlign: 'center', padding: '18px 0', fontSize: 12.5 }}>
+                暂无实时协议帧。
               </div>
             ) : (
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {scheduledTasks.map((t) => (
+              events.map((ev) => {
+                const opEntry = lookupEntry(OP_CODE_DICT, ev.op, 'OP');
+                const expanded = expandedEventId === ev.id;
+                return (
                   <div
-                    key={t.task_id}
+                    key={ev.id}
                     style={{
-                      display: 'flex',
-                      alignItems: 'center',
-                      justifyContent: 'space-between',
-                      gap: 10,
-                      padding: '10px 12px',
-                      borderRadius: 10,
                       border: '1px solid var(--border-subtle)',
+                      borderRadius: 8,
                       background: 'var(--bg-surface-subtle)',
-                      flexWrap: 'wrap',
+                      padding: '8px 10px',
+                      cursor: 'pointer',
                     }}
+                    onClick={() => setExpandedEventId(expanded ? null : ev.id)}
                   >
-                    <div style={{ display: 'flex', flexDirection: 'column', gap: 4 }}>
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span className={`badge ${t.enabled ? 'tone-emerald' : t.last_run_ts && t.repeat_interval_sec === 0 ? 'tone-slate' : 'tone-amber'}`}>
-                          {t.enabled ? '待触发' : t.last_run_ts && t.repeat_interval_sec === 0 ? '已完成' : '已暂停'}
-                        </span>
-                        <span className="badge tone-blue mono">{t.space_id}</span>
-                        <span className="mono" style={{ fontWeight: 700, fontSize: 12 }}>
-                          {t.owner_node_id}
-                        </span>
-                        {t.created_by && !/^(admin|client|operator)($|_)/i.test(t.created_by) && (
-                          <span className="badge tone-cyan mono" title="由 Agent 通过 MCP 自主创建">
-                            Agent 自建 · {t.created_by}
-                          </span>
-                        )}
-                        <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                          下次 {new Date(t.start_at_ts * 1000).toLocaleTimeString()}
-                          {t.repeat_interval_sec >= 3600
-                            ? ` · 每 ${(t.repeat_interval_sec / 3600).toFixed(t.repeat_interval_sec % 3600 === 0 ? 0 : 1)}h`
-                            : t.repeat_interval_sec >= 60
-                              ? ` · 每 ${Math.round(t.repeat_interval_sec / 60)}m`
-                              : t.repeat_interval_sec > 0
-                                ? ` · 每 ${t.repeat_interval_sec}s`
-                                : ' · 单次'}
-                        </span>
-                      </div>
-                      <div style={{ fontSize: 12.5 }}>{t.content}</div>
-                    </div>
-                    <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
-                      {onPatchSchedule && (
-                        <button
-                          type="button"
-                          className="btn btn-xs"
-                          onClick={() => void onPatchSchedule(t.task_id, { enabled: !t.enabled })}
-                        >
-                          {t.enabled ? '⏸ 暂停' : '▶ 恢复'}
-                        </button>
-                      )}
-                      {onCreateSchedule && (
-                        <button
-                          type="button"
-                          className="btn btn-xs btn-primary"
-                          title="不等待定时，立即向该员工触发一次试跑"
-                          onClick={() =>
-                            void onCreateSchedule({
-                              space_id: t.space_id,
-                              owner_node_id: t.owner_node_id,
-                              content: t.content,
-                              start_at_ts: Math.floor(Date.now() / 1000) + 1,
-                              repeat_interval_sec: 0,
-                            })
-                          }
-                        >
-                          ▶ 立即试跑
-                        </button>
-                      )}
-                      {onCancelSchedule && (
-                        <button
-                          type="button"
-                          className="btn btn-xs btn-rose"
-                          onClick={() => void onCancelSchedule(t.task_id)}
-                        >
-                          <Trash2 size={11} />
-                          取消
-                        </button>
-                      )}
-                    </div>
-                  </div>
-                ))}
-              </div>
-            )}
-          </section>
-
-          <details className="chat-process-fold">
-            <summary className="chat-process-summary">
-              <span>
-                <Activity size={12} style={{ verticalAlign: -2, marginRight: 5 }} />
-                底层协议事件脉冲流 (op 401 ~ 407)
-              </span>
-              <span className="chat-process-meta mono">{events.length} frames</span>
-            </summary>
-            <div className="chat-process-body" style={{ maxHeight: 300 }}>
-              {events.length === 0 ? (
-                <div style={{ color: 'var(--text-muted)', textAlign: 'center', padding: '12px 0', fontSize: 12 }}>
-                  暂无实时协议帧。
-                </div>
-              ) : (
-                events.map((ev) => {
-                  const opEntry = lookupEntry(OP_CODE_DICT, ev.op, 'OP');
-                  const expanded = expandedEventId === ev.id;
-                  return (
                     <div
-                      key={ev.id}
                       style={{
-                        border: '1px solid var(--border-subtle)',
-                        borderRadius: 8,
-                        background: 'var(--bg-surface)',
-                        padding: '7px 10px',
-                        cursor: 'pointer',
+                        display: 'flex',
+                        alignItems: 'center',
+                        justifyContent: 'space-between',
+                        gap: 8,
+                        flexWrap: 'wrap',
                       }}
-                      onClick={() => setExpandedEventId(expanded ? null : ev.id)}
                     >
-                      <div
-                        style={{
-                          display: 'flex',
-                          alignItems: 'center',
-                          justifyContent: 'space-between',
-                          gap: 8,
-                          flexWrap: 'wrap',
-                        }}
-                      >
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                          <span className={`badge tone-${opEntry.tone}`}>
-                            {formatCodeLabel(opEntry, showRawCodes)}
-                          </span>
-                          <span style={{ fontSize: 12 }}>{ev.summary}</span>
-                        </div>
-                        <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
-                          seq={ev.seq} · {new Date(ev.ts * 1000).toLocaleTimeString()}
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
+                        <span className={`badge tone-${opEntry.tone}`}>
+                          {formatCodeLabel(opEntry, showRawCodes)}
                         </span>
+                        <span style={{ fontSize: 12 }}>{ev.summary}</span>
                       </div>
-                      {expanded && (
-                        <pre className="json-box" style={{ marginTop: 6 }}>
-                          {JSON.stringify(ev.raw, null, 2)}
-                        </pre>
-                      )}
+                      <span className="mono" style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                        seq={ev.seq} · {new Date(ev.ts * 1000).toLocaleTimeString()}
+                      </span>
                     </div>
-                  );
-                })
-              )}
-            </div>
-          </details>
-        </>
+                    {expanded && (
+                      <pre className="json-box" style={{ marginTop: 6 }}>
+                        {JSON.stringify(ev.raw, null, 2)}
+                      </pre>
+                    )}
+                  </div>
+                );
+              })
+            )}
+          </div>
+        </section>
       )}
         </div>
       </div>

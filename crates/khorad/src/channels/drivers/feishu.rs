@@ -62,6 +62,19 @@ pub fn handle_feishu_event_webhook(
 
     let event = payload.get("event").cloned().unwrap_or(Value::Null);
     let message = event.get("message").cloned().unwrap_or(Value::Null);
+    let chat_id = message
+        .get("chat_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let parent_id = message
+        .get("parent_id")
+        .or_else(|| message.get("root_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
     let message_id = message
         .get("message_id")
         .and_then(Value::as_str)
@@ -162,12 +175,27 @@ pub fn handle_feishu_event_webhook(
         let inbound_msg = InboundMessage {
             channel_id: channel_id.clone(),
             provider: "feishu".to_string(),
-            sender_id,
+            sender_id: sender_id.clone(),
             text,
             explicit_space_id: None,
             explicit_node_id: None,
             allowed_sender_ids: cfg.allowed_sender_ids.clone(),
             attachments,
+            conversation_id: chat_id.or_else(|| {
+                if sender_id.is_empty() {
+                    None
+                } else {
+                    Some(format!("dm:{sender_id}"))
+                }
+            }),
+            message_id: if message_id.is_empty() {
+                None
+            } else {
+                Some(message_id.clone())
+            },
+            reply_to_message_id: parent_id,
+            quoted_text: None,
+            quoted_sender: None,
         };
 
         if tenant_token.is_none() && has_creds {
@@ -422,50 +450,89 @@ impl ChannelReplySink for FeishuReplySink {
         &'a mut self,
         _seq: u64,
         reply: &'a InboundReply,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
         Box::pin(async move {
             if self.reply_to_message_id.is_empty() {
-                return;
+                return None;
             }
-            let Some(ref token) = self.tenant_token else {
-                return;
-            };
-            if let Some(card_id) = self.live_card_message_id.take()
-                && patch_feishu_interactive_card(
+            if self.tenant_token.is_none()
+                && !self.cfg.client_id.trim().is_empty()
+                && !self.cfg.client_secret.trim().is_empty()
+            {
+                self.tenant_token = fetch_feishu_tenant_token(
                     &self.http,
-                    token,
+                    &self.cfg.client_id,
+                    &self.cfg.client_secret,
+                )
+                .await
+                .ok();
+            }
+            let Some(mut token) = self.tenant_token.clone() else {
+                return None;
+            };
+            if let Some(card_id) = self.live_card_message_id.take() {
+                if patch_feishu_interactive_card(
+                    &self.http,
+                    &token,
                     &card_id,
                     &reply.title,
                     &reply.markdown,
                 )
                 .await
                 .is_ok()
-            {
-                return;
+                {
+                    return Some(card_id);
+                }
+                if let Ok(fresh) = fetch_feishu_tenant_token(
+                    &self.http,
+                    &self.cfg.client_id,
+                    &self.cfg.client_secret,
+                )
+                .await
+                {
+                    token = fresh.clone();
+                    self.tenant_token = Some(fresh);
+                    if patch_feishu_interactive_card(
+                        &self.http,
+                        &token,
+                        &card_id,
+                        &reply.title,
+                        &reply.markdown,
+                    )
+                    .await
+                    .is_ok()
+                    {
+                        return Some(card_id);
+                    }
+                }
             }
-            let res = reply_feishu_interactive_card(
+            match reply_feishu_interactive_card(
                 &self.http,
-                token,
+                &token,
                 &self.reply_to_message_id,
                 &reply.title,
                 &reply.markdown,
             )
             .await
-            .map(|_| ());
-            if res.is_err()
-                && let Err(err) = reply_feishu_text(
-                    &self.http,
-                    token,
-                    &self.reply_to_message_id,
-                    &reply.markdown,
-                )
-                .await
             {
-                tracing::warn!(channel_id = %self.channel_id, error = %err, "channel_feishu_reply_failed");
-                self.state.set_channel_status(&self.channel_id, |st| {
-                    st.last_error = Some(err);
-                });
+                Ok(mid) => return Some(mid),
+                Err(_) => {
+                    if let Err(err) = reply_feishu_text(
+                        &self.http,
+                        &token,
+                        &self.reply_to_message_id,
+                        &reply.markdown,
+                    )
+                    .await
+                    {
+                        tracing::warn!(channel_id = %self.channel_id, error = %err, "channel_feishu_reply_failed");
+                        self.state.set_channel_status(&self.channel_id, |st| {
+                            st.last_error = Some(err);
+                        });
+                    }
+                }
             }
+            None
         })
     }
 }

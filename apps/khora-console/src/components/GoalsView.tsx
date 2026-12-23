@@ -42,6 +42,7 @@ import {
   type WorldDigestSnapshot,
 } from '../worldSkins';
 import { KhoraRestClient } from '../khoraClient';
+import { copyTextToClipboard } from '../clipboard';
 
 interface GoalsViewProps {
   mode: ConsoleMode;
@@ -73,6 +74,10 @@ interface GoalsViewProps {
     repeat_interval_sec: number;
     owner_node_id?: string;
   }) => Promise<void>;
+  onPatchSchedule?: (
+    taskId: string,
+    body: import('../types').PatchScheduledTaskBody,
+  ) => Promise<void>;
   onCancelSchedule?: (taskId: string) => Promise<void>;
   onAddSubtask: (goalId: string, body: CreateSubtaskBody) => Promise<void>;
   onAdvanceGoal: (goalId: string) => Promise<void>;
@@ -99,6 +104,7 @@ export function GoalsView({
   onPlanGoal,
   scheduledTasks = [],
   onCreateRecurringGoal,
+  onPatchSchedule,
   onCancelSchedule,
   onAddSubtask,
   onAdvanceGoal,
@@ -111,6 +117,10 @@ export function GoalsView({
   const [expandedArtifactId, setExpandedArtifactId] = useState<string | null>(null);
   const [digestHours, setDigestHours] = useState<number>(24);
   const [digestBusy, setDigestBusy] = useState(false);
+  const [editingRecTaskId, setEditingRecTaskId] = useState<string | null>(null);
+  const [editRecObj, setEditRecObj] = useState('');
+  const [editRecCriteria, setEditRecCriteria] = useState('');
+  const [editRecBusy, setEditRecBusy] = useState(false);
 
   // Replay Timeline & Retrospective Export state
   const [replayKindFilter, setReplayKindFilter] = useState<string>('all');
@@ -334,13 +344,10 @@ export function GoalsView({
   };
 
   const handleCopyRetrospective = async () => {
-    try {
-      await navigator.clipboard?.writeText(buildRetrospectiveMarkdown());
-      setExportCopied(true);
-      window.setTimeout(() => setExportCopied(false), 1800);
-    } catch {
-      // ignore clipboard denial
-    }
+    const ok = await copyTextToClipboard(buildRetrospectiveMarkdown());
+    if (!ok) return;
+    setExportCopied(true);
+    window.setTimeout(() => setExportCopied(false), 1800);
   };
 
   // Add Subtask form
@@ -599,7 +606,7 @@ export function GoalsView({
                         <button
                           type="button"
                           className="btn btn-xs"
-                          onClick={() => void navigator.clipboard?.writeText(art.content)}
+                          onClick={() => void copyTextToClipboard(art.content)}
                           title="复制产物全文"
                         >
                           <Copy size={11} />
@@ -2164,51 +2171,143 @@ export function GoalsView({
             </button>
           </div>
 
-          {scheduledTasks.filter((t) => t.content.includes('"recurring_goal"')).length > 0 && (
+          {scheduledTasks.filter((t) => t.repeat_interval_sec > 0 && t.content.includes('"recurring_goal"')).length > 0 && (
             <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
               {scheduledTasks
-                .filter((t) => t.content.includes('"recurring_goal"'))
+                .filter((t) => t.repeat_interval_sec > 0 && t.content.includes('"recurring_goal"'))
                 .map((task) => {
                   let parsedObj = task.content;
+                  let parsedCriteria = '';
                   try {
-                    const j = JSON.parse(task.content) as { objective?: string };
+                    const j = JSON.parse(task.content) as {
+                      objective?: string;
+                      acceptance_criteria?: string;
+                    };
                     if (j.objective) parsedObj = j.objective;
+                    if (j.acceptance_criteria) parsedCriteria = j.acceptance_criteria;
                   } catch {
                     // keep raw
                   }
+                  const repeatText =
+                    task.repeat_interval_sec === 86400
+                      ? '每天 1 次'
+                      : task.repeat_interval_sec >= 3600
+                        ? `每 ${Math.round(task.repeat_interval_sec / 3600)}h`
+                        : `每 ${Math.max(1, Math.round(task.repeat_interval_sec / 60))}m`;
+                  const isEditingThis = editingRecTaskId === task.task_id;
                   return (
                     <div
                       key={task.task_id}
                       style={{
                         display: 'flex',
-                        justifyContent: 'space-between',
-                        alignItems: 'center',
+                        flexDirection: 'column',
                         gap: 8,
                         padding: '8px 10px',
                         borderRadius: 8,
                         border: '1px solid var(--border-subtle)',
                         background: 'var(--bg-surface-subtle)',
-                        flexWrap: 'wrap',
                       }}
                     >
-                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                        <span className={`badge ${task.enabled ? 'tone-emerald' : 'tone-neutral'} mono`} style={{ fontSize: 10 }}>
-                          每 {Math.round(task.repeat_interval_sec / 3600)}h
-                        </span>
-                        <strong style={{ fontSize: 12.5 }}>{parsedObj}</strong>
-                        <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                          下次执行：{new Date(task.start_at_ts * 1000).toLocaleString()}
-                        </span>
+                      <div
+                        style={{
+                          display: 'flex',
+                          justifyContent: 'space-between',
+                          alignItems: 'center',
+                          gap: 8,
+                          flexWrap: 'wrap',
+                        }}
+                      >
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                          <span className={`badge ${task.enabled ? 'tone-emerald' : 'tone-amber'} mono`} style={{ fontSize: 10 }}>
+                            {task.enabled ? repeatText : `已暂停 · ${repeatText}`}
+                          </span>
+                          <strong style={{ fontSize: 12.5 }}>{parsedObj}</strong>
+                          <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                            下次执行：{new Date(task.start_at_ts * 1000).toLocaleString()}
+                          </span>
+                        </div>
+                        <div style={{ display: 'flex', gap: 6 }}>
+                          {onPatchSchedule && (
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              onClick={() => {
+                                if (isEditingThis) {
+                                  setEditingRecTaskId(null);
+                                } else {
+                                  setEditingRecTaskId(task.task_id);
+                                  setEditRecObj(parsedObj);
+                                  setEditRecCriteria(parsedCriteria);
+                                }
+                              }}
+                            >
+                              {isEditingThis ? '取消编辑' : '✏️ 编辑提示词'}
+                            </button>
+                          )}
+                          {onCancelSchedule && (
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-rose"
+                              onClick={() => void onCancelSchedule(task.task_id)}
+                            >
+                              <Trash2 size={11} />
+                              删除
+                            </button>
+                          )}
+                        </div>
                       </div>
-                      {onCancelSchedule && (
-                        <button
-                          type="button"
-                          className="btn btn-xs btn-rose"
-                          onClick={() => void onCancelSchedule(task.task_id)}
-                        >
-                          <Trash2 size={11} />
-                          取消
-                        </button>
+                      {isEditingThis && onPatchSchedule && (
+                        <div style={{ display: 'flex', flexDirection: 'column', gap: 6, paddingTop: 4 }}>
+                          <input
+                            className="input"
+                            value={editRecObj}
+                            onChange={(e) => setEditRecObj(e.target.value)}
+                            placeholder="定时目标标题"
+                          />
+                          <textarea
+                            className="input"
+                            rows={5}
+                            style={{ resize: 'vertical', lineHeight: 1.5 }}
+                            value={editRecCriteria}
+                            onChange={(e) => setEditRecCriteria(e.target.value)}
+                            placeholder="执行提示词 / 验收标准（Markdown）"
+                          />
+                          <div style={{ display: 'flex', justifyContent: 'flex-end', gap: 6 }}>
+                            <button
+                              type="button"
+                              className="btn btn-xs"
+                              onClick={() => setEditingRecTaskId(null)}
+                            >
+                              取消
+                            </button>
+                            <button
+                              type="button"
+                              className="btn btn-xs btn-primary"
+                              disabled={editRecBusy || !editRecObj.trim()}
+                              onClick={async () => {
+                                setEditRecBusy(true);
+                                try {
+                                  const nextPayload: Record<string, unknown> = {
+                                    kind: 'recurring_goal',
+                                    objective: editRecObj.trim(),
+                                    auto_plan: true,
+                                  };
+                                  if (editRecCriteria.trim()) {
+                                    nextPayload.acceptance_criteria = editRecCriteria.trim();
+                                  }
+                                  await onPatchSchedule(task.task_id, {
+                                    content: JSON.stringify(nextPayload),
+                                  });
+                                  setEditingRecTaskId(null);
+                                } finally {
+                                  setEditRecBusy(false);
+                                }
+                              }}
+                            >
+                              {editRecBusy ? '保存中…' : '保存提示词'}
+                            </button>
+                          </div>
+                        </div>
                       )}
                     </div>
                   );

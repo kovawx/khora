@@ -186,6 +186,8 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/v1/input", post(post_client_input))
         .route("/v1/nodes/{node_id}/wake", post(wake_node))
         .route("/v1/nodes/{node_id}/recover", post(recover_node))
+        .route("/v1/nodes/{node_id}/drain", post(drain_node_handler))
+        .route("/v1/nodes/{node_id}/undrain", post(undrain_node_handler))
         .route("/v1/nodes/{node_id}/cancel-turn", post(cancel_node_turn))
         .route("/v1/nodes/{node_id}/execution", get(get_node_execution))
         .route("/v1/nodes/{node_id}/telemetry", post(post_node_telemetry))
@@ -1195,6 +1197,87 @@ async fn recover_node(
         .map_err(|code| DaemonError::new(code, "recover_node"))?;
     state.forward_handoffs(&sweep.dispatches);
     Ok(Json(recovered))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DrainNodeBody {
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    deadline_sec: Option<i64>,
+}
+
+async fn drain_node_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    let principal = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "drain_node_auth"))?;
+
+    let req: DrainNodeBody = if body.is_empty() {
+        DrainNodeBody::default()
+    } else {
+        parse_json_body(&body, "drain_node_body")?
+    };
+    let now = state.now_ts();
+    let outcome = state
+        .engine()
+        .drain_node(&node_id, &principal.id, req.reason, req.deadline_sec, now)
+        .map_err(|code| DaemonError::new(code, "drain_node"))?;
+    state.forward_handoffs(&outcome.dispatches);
+    if outcome.immediately_drained {
+        state.emit_webhook_event(
+            "node_drain_completed",
+            format!("Node {node_id} drained"),
+            format!(
+                "Node `{node_id}` has no remaining active subtasks (reassigned {} queued subtask(s), {} review(s)) and is safe to go offline.",
+                outcome.reassigned_subtask_ids.len(),
+                outcome.reassigned_verification_ids.len()
+            ),
+            json!({
+                "node_id": node_id,
+                "reason": outcome.drain_state.reason,
+                "reassigned_subtasks": outcome.reassigned_subtask_ids,
+                "reassigned_verifications": outcome.reassigned_verification_ids,
+            }),
+        );
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "drain": outcome.drain_state,
+        "reassigned_subtask_ids": outcome.reassigned_subtask_ids,
+        "reassigned_verification_ids": outcome.reassigned_verification_ids,
+        "active_subtask_ids": outcome.active_subtask_ids,
+        "handover_signal_dispatched": outcome.handover_signal_dispatched,
+        "immediately_drained": outcome.immediately_drained,
+        "dispatched_count": outcome.dispatches.len(),
+    })))
+}
+
+async fn undrain_node_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(node_id): Path<String>,
+) -> Result<Json<Value>, DaemonError> {
+    let principal = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "undrain_node_auth"))?;
+
+    let sweep = state
+        .engine()
+        .undrain_node(&node_id, &principal.id, state.now_ts())
+        .map_err(|code| DaemonError::new(code, "undrain_node"))?;
+    state.forward_handoffs(&sweep.dispatches);
+    Ok(Json(json!({
+        "ok": true,
+        "node_id": node_id,
+        "dispatched_count": sweep.dispatches.len(),
+    })))
 }
 
 async fn offboard_node(
@@ -2792,6 +2875,16 @@ struct ChannelInboundBody {
     /// When `true` (or `Accept: text/event-stream`), streams real-time SSE `accepted`/`phase`/`delta`/`done` events.
     #[serde(default)]
     stream: bool,
+    #[serde(default)]
+    conversation_id: Option<String>,
+    #[serde(default)]
+    message_id: Option<String>,
+    #[serde(default)]
+    reply_to_message_id: Option<String>,
+    #[serde(default)]
+    quoted_text: Option<String>,
+    #[serde(default)]
+    quoted_sender: Option<String>,
 }
 
 fn resolve_inbound_attachments(
@@ -2892,6 +2985,11 @@ async fn post_world_channels_inbound(
         explicit_node_id: req.target_node_id,
         allowed_sender_ids: bi.map(|b| b.allowed_sender_ids.clone()).unwrap_or_default(),
         attachments,
+        conversation_id: req.conversation_id,
+        message_id: req.message_id,
+        reply_to_message_id: req.reply_to_message_id,
+        quoted_text: req.quoted_text,
+        quoted_sender: req.quoted_sender,
     };
 
     if matched_ch.is_some() {
@@ -3070,6 +3168,11 @@ async fn post_world_channel_webhook(
                     explicit_node_id: None,
                     allowed_sender_ids: bi.allowed_sender_ids,
                     attachments,
+                    conversation_id: payload.get("conversation_id").or_else(|| payload.get("thread_id")).and_then(Value::as_str).map(str::to_string),
+                    message_id: payload.get("message_id").and_then(Value::as_str).map(str::to_string),
+                    reply_to_message_id: payload.get("reply_to_message_id").and_then(Value::as_str).map(str::to_string),
+                    quoted_text: payload.get("quoted_text").and_then(Value::as_str).map(str::to_string),
+                    quoted_sender: payload.get("quoted_sender").and_then(Value::as_str).map(str::to_string),
                 },
             )
             .await;

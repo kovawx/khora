@@ -413,3 +413,152 @@ async fn adapter_with_real_subprocess_backend_end_to_end() -> TestResult {
     timeout(Duration::from_secs(3), adapter_handle).await???;
     Ok(())
 }
+
+#[tokio::test]
+async fn hub_cancel_node_turns_aborts_running_adapter_turn_and_unblocks_next_turn() -> TestResult {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct AbortDropGuard(Arc<AtomicBool>);
+    impl Drop for AbortDropGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct HangingThenFastBackend {
+        started_tx: tokio::sync::Mutex<Option<oneshot::Sender<()>>>,
+        aborted: Arc<AtomicBool>,
+    }
+
+    impl ExternalBackend for HangingThenFastBackend {
+        fn execute_turn<'a>(
+            &'a self,
+            dispatch: TurnDispatchPayload,
+            _core_payload: Option<CorePayload>,
+            chunk_tx: mpsc::UnboundedSender<BackendChunk>,
+        ) -> BackendFuture<'a, Result<BackendOutput, AdapterError>> {
+            Box::pin(async move {
+                if dispatch.input.content == "hang_forever" {
+                    let _guard = AbortDropGuard(Arc::clone(&self.aborted));
+                    if let Some(tx) = self.started_tx.lock().await.take() {
+                        let _ = tx.send(());
+                    }
+                    std::future::pending::<()>().await;
+                }
+                let reply = format!("done:{}", dispatch.input.content);
+                let _ = chunk_tx.send(BackendChunk {
+                    phase_code: PhaseCode::OutputDelta,
+                    delta: reply.clone(),
+                });
+                Ok(BackendOutput {
+                    status_code: 0,
+                    output: reply,
+                    usage: UsageStats::default(),
+                })
+            })
+        }
+    }
+
+    let hub = spawn_adapter_hub().await?;
+    let mut client_b = connect_ws(hub.addr, "/v1/ws/client", CLIENT_TOKEN).await?;
+
+    let (started_tx, started_rx) = oneshot::channel::<()>();
+    let aborted = Arc::new(AtomicBool::new(false));
+    let backend = Arc::new(HangingThenFastBackend {
+        started_tx: tokio::sync::Mutex::new(Some(started_tx)),
+        aborted: Arc::clone(&aborted),
+    });
+
+    let cfg = AdapterConfig::new(
+        format!("ws://{}/v1/ws/node", hub.addr),
+        "node_c",
+        NODE_TOKEN,
+    );
+    let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+    let adapter_handle = tokio::spawn(async move {
+        run_adapter(cfg, backend, async move {
+            let _ = shutdown_rx.await;
+        })
+        .await
+    });
+
+    // Wait for node_c registration.
+    let reg_bcast = recv_ws_envelope(&mut client_b).await?;
+    assert_eq!(reg_bcast.op, OpCode::NodeStateBroadcast);
+
+    // 1. Dispatch a hanging turn.
+    send_ws_envelope(
+        &mut client_b,
+        OpCode::ClientInput,
+        101,
+        &ClientInputPayload {
+            space_id: "sp_07".to_string(),
+            target_node_id: Some("node_c".to_string()),
+            input_type: 0,
+            content: "hang_forever".to_string(),
+        },
+    )
+    .await?;
+    let ack1 = recv_ws_envelope(&mut client_b).await?;
+    assert_eq!(ack1.op, OpCode::Ack);
+    timeout(Duration::from_secs(3), started_rx).await??;
+    assert!(!aborted.load(Ordering::SeqCst));
+
+    // 2. Hub cancels node_c active turns -> sends op=107 cancel_turn -> adapter MUST abort future!
+    let (cancelled_ids, _) = hub.state.cancel_node_turns(
+        "node_c",
+        Some("admin_abort_test"),
+        true,
+        hub.state.now_ts(),
+    )?;
+    assert_eq!(cancelled_ids.len(), 1);
+
+    // Poll briefly for the real WS op=107 cancel frame to abort the hanging backend future.
+    let mut was_aborted = false;
+    for _ in 0..40 {
+        if aborted.load(Ordering::SeqCst) {
+            was_aborted = true;
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    assert!(
+        was_aborted,
+        "khora-adapter must immediately abort running local turn on Hub cancel_turn control frame"
+    );
+
+    // 3. Submit a follow-up turn immediately -> must NOT be blocked behind the cancelled turn!
+    send_ws_envelope(
+        &mut client_b,
+        OpCode::ClientInput,
+        102,
+        &ClientInputPayload {
+            space_id: "sp_07".to_string(),
+            target_node_id: Some("node_c".to_string()),
+            input_type: 0,
+            content: "fast_followup".to_string(),
+        },
+    )
+    .await?;
+
+    let mut got_fast_done = false;
+    for _ in 0..16 {
+        let ev = recv_ws_envelope(&mut client_b).await?;
+        if ev.op == OpCode::TurnStreamBroadcast
+            && let Ok(ts) = serde_json::from_value::<TurnStreamPayload>(ev.p)
+            && ts.event_kind == StreamEventKind::Done
+            && ts.delta == "done:fast_followup"
+        {
+            got_fast_done = true;
+            break;
+        }
+    }
+    assert!(
+        got_fast_done,
+        "follow-up turn must complete immediately after previous turn was cancelled"
+    );
+
+    let _ = shutdown_tx.send(());
+    timeout(Duration::from_secs(3), adapter_handle).await???;
+    Ok(())
+}

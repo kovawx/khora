@@ -1,5 +1,6 @@
 import { Fragment, useState, type ReactNode } from 'react';
 import { Check, Copy } from 'lucide-react';
+import { copyTextToClipboard } from '../clipboard';
 
 interface MarkdownBlockProps {
   text: string;
@@ -68,8 +69,8 @@ function CodeFence({ lang, content }: { lang: string; content: string }) {
   const [copied, setCopied] = useState(false);
 
   const handleCopy = () => {
-    if (!navigator.clipboard) return;
-    void navigator.clipboard.writeText(content).then(() => {
+    void copyTextToClipboard(content).then((ok) => {
+      if (!ok) return;
       setCopied(true);
       window.setTimeout(() => setCopied(false), 1500);
     });

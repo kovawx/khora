@@ -1542,6 +1542,67 @@ struct WorldInterfaceHint {
     usage_example: &'static str,
 }
 
+/// Cross-platform OS process-tree guard: ensures that aborting an active turn future
+/// terminates not only the direct CLI child (`codex`, `node`, `claude`) but also any spawned
+/// grandchildren (`zsh`, `powershell`, `cargo`, `rustc`, `go test`) so cancelled turns never
+/// linger in the background modifying workspaces or burning resources.
+struct ProcessTreeGuard {
+    pid: Option<u32>,
+}
+
+impl ProcessTreeGuard {
+    fn new(pid: Option<u32>) -> Self {
+        Self { pid }
+    }
+
+    fn disarm(&mut self) {
+        self.pid = None;
+    }
+}
+
+impl Drop for ProcessTreeGuard {
+    fn drop(&mut self) {
+        let Some(pid) = self.pid.take() else {
+            return;
+        };
+        terminate_process_tree(pid);
+    }
+}
+
+#[cfg(unix)]
+fn terminate_process_tree(pid: u32) {
+    // Kill the entire process group created via `process_group(0)`, plus direct pid fallback.
+    let pgid = format!("-{pid}");
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &pgid])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    let _ = std::process::Command::new("kill")
+        .args(["-9", &pid.to_string()])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(windows)]
+fn terminate_process_tree(pid: u32) {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let _ = std::process::Command::new("taskkill")
+        .args(["/F", "/T", "/PID", &pid.to_string()])
+        .creation_flags(CREATE_NO_WINDOW)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+}
+
+#[cfg(not(any(unix, windows)))]
+fn terminate_process_tree(_pid: u32) {}
+
 #[derive(Debug, Serialize)]
 struct SubprocessStdinEnvelope<'a> {
     dispatch: &'a TurnDispatchPayload,
@@ -1657,8 +1718,13 @@ impl ExternalBackend for SubprocessBackend {
             for (k, v) in &self.extra_env {
                 cmd.env(k, v);
             }
+            #[cfg(unix)]
+            {
+                cmd.process_group(0);
+            }
 
             let mut child = cmd.spawn()?;
+            let mut tree_guard = ProcessTreeGuard::new(child.id());
 
             // Drain stderr concurrently while keeping a bounded tail for non-zero exit diagnostics,
             // so verbose CLI output can never fill the 4 KB Windows pipe buffer and deadlock stdout.
@@ -1796,6 +1862,7 @@ impl ExternalBackend for SubprocessBackend {
             }
 
             let exit_status = child.wait().await?;
+            tree_guard.disarm();
             let stderr_tail: Vec<String> = match stderr_drain {
                 Some(handle) => handle.await.unwrap_or_default(),
                 None => Vec::new(),
@@ -1876,8 +1943,13 @@ impl SubprocessBackend {
         for (k, v) in &self.extra_env {
             cmd.env(k, v);
         }
+        #[cfg(unix)]
+        {
+            cmd.process_group(0);
+        }
 
         let mut child = cmd.spawn()?;
+        let mut tree_guard = ProcessTreeGuard::new(child.id());
         let stderr_drain = child.stderr.take().map(|mut stderr| {
             tokio::spawn(async move {
                 let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
@@ -2175,6 +2247,7 @@ impl SubprocessBackend {
         drop(stdin);
         let _ = child.kill().await;
         let _ = child.wait().await;
+        tree_guard.disarm();
         if let Some(handle) = stderr_drain {
             let _ = handle.await;
         }
@@ -2878,6 +2951,49 @@ where
                                             preparing = None;
                                             staged = None;
                                             *pending_upgrade = Some(plan);
+                                        }
+                                    }
+                                    "cancel_turn" | "recover_turn" => {
+                                        let target_tid = ctrl
+                                            .target_turn_id
+                                            .as_deref()
+                                            .map(str::trim)
+                                            .filter(|s| !s.is_empty());
+                                        if let Some(tid) = target_tid {
+                                            pending_dispatches.retain(|d| d.turn_id != tid);
+                                            ledger.pending.remove(tid);
+                                        }
+                                        let should_abort = active_meta.as_ref().is_some_and(|m| {
+                                            match target_tid {
+                                                Some(tid) => m.turn_id == tid,
+                                                None => ctrl.force,
+                                            }
+                                        });
+                                        if should_abort
+                                            && let Some(meta) = active_meta.take()
+                                        {
+                                            meta.handle.abort();
+                                            drop(active_chunk_rx.take());
+                                            drop(active_done_rx.take());
+                                            ledger.pending.remove(&meta.turn_id);
+                                            if current_state != LifecycleState::Idle {
+                                                let _ = send_frame(
+                                                    &mut ws_tx,
+                                                    &mut seq,
+                                                    OpCode::NodeStateChange,
+                                                    None,
+                                                    &StateChangePayload {
+                                                        node_id: config.node_id.clone(),
+                                                        space_id: Some(meta.space_id),
+                                                        prev_state: current_state,
+                                                        next_state: LifecycleState::Idle,
+                                                        reason_code: ReasonCode::Normal,
+                                                        turn_id: Some(meta.turn_id),
+                                                    },
+                                                )
+                                                .await;
+                                                current_state = LifecycleState::Idle;
+                                            }
                                         }
                                     }
                                     _ => {}

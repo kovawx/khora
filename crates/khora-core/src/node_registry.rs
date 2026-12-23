@@ -17,7 +17,168 @@ use crate::can_transition;
 const HINT_CODE_ALLOWED: u16 = 1;
 const HINT_CODE_APPROVAL_REQUIRED: u16 = 2;
 /// Maximum total UTF-8 bytes retained across all coalesced `phase_traces` for a single turn.
-const MAX_TURN_PHASE_TRACE_BYTES: usize = 65_536;
+const MAX_TURN_PHASE_TRACE_BYTES: usize = 4_096;
+/// Per-phase byte budgets so verbose local code/shell logs never bloat persisted turn records.
+const MAX_REASONING_PHASE_TRACE_BYTES: usize = 2_048;
+const MAX_TOOL_EXEC_PHASE_TRACE_BYTES: usize = 512;
+const MAX_VERIFICATION_PHASE_TRACE_BYTES: usize = 1_024;
+const MAX_SINGLE_TOOL_EXEC_LINE_BYTES: usize = 160;
+
+fn phase_byte_cap(phase_code: PhaseCode) -> usize {
+    match phase_code {
+        PhaseCode::Reasoning => MAX_REASONING_PHASE_TRACE_BYTES,
+        PhaseCode::ToolExec => MAX_TOOL_EXEC_PHASE_TRACE_BYTES,
+        PhaseCode::Verification => MAX_VERIFICATION_PHASE_TRACE_BYTES,
+        PhaseCode::OutputDelta => 0,
+    }
+}
+
+/// Compacts verbose shell/code-editing `ToolExec` deltas into a concise single-line activity label
+/// while preserving short structured tool traces verbatim.
+#[must_use]
+pub fn compact_tool_exec_delta(delta: &str) -> String {
+    let trimmed = delta.trim();
+    if trimmed.is_empty() {
+        return String::new();
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    let is_shell_wrapper = lower.starts_with("/bin/zsh -lc")
+        || lower.starts_with("/bin/bash -lc")
+        || lower.starts_with("/bin/sh -c")
+        || lower.starts_with("powershell ")
+        || lower.starts_with("pwsh ")
+        || lower.starts_with("cmd /c");
+    if !trimmed.contains('\n') && trimmed.len() <= MAX_SINGLE_TOOL_EXEC_LINE_BYTES && !is_shell_wrapper
+    {
+        return delta.to_string();
+    }
+
+    let first_line = trimmed
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty())
+        .unwrap_or(trimmed);
+    let mut cleaned = first_line;
+    for prefix in [
+        "/bin/zsh -lc ",
+        "/bin/bash -lc ",
+        "/bin/sh -c ",
+        "powershell -Command ",
+        "powershell -NoProfile -Command ",
+        "cmd /c ",
+    ] {
+        if let Some(rest) = cleaned.strip_prefix(prefix) {
+            cleaned = rest.trim().trim_matches('"').trim_matches('\'').trim();
+            break;
+        }
+    }
+    let collapsed: String = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return "tool_exec".to_string();
+    }
+    let max_bytes = 112usize;
+    if collapsed.len() <= max_bytes {
+        collapsed
+    } else {
+        let head = truncate_utf8_bytes(&collapsed, max_bytes);
+        format!("{head}...")
+    }
+}
+
+/// Enforces per-phase and total byte caps on `TurnPhaseTrace` slices before persisting `TurnDone`.
+#[must_use]
+pub fn compact_turn_phases(phases: Vec<TurnPhaseTrace>) -> Vec<TurnPhaseTrace> {
+    let mut out: Vec<TurnPhaseTrace> = Vec::new();
+    let mut total_bytes: usize = 0;
+    let mut used_reasoning: usize = 0;
+    let mut used_tool: usize = 0;
+    let mut used_verify: usize = 0;
+
+    for trace in phases {
+        if trace.phase_code == PhaseCode::OutputDelta || trace.content.trim().is_empty() {
+            continue;
+        }
+        let total_rem = MAX_TURN_PHASE_TRACE_BYTES.saturating_sub(total_bytes);
+        if total_rem == 0 {
+            break;
+        }
+        let phase_used = match trace.phase_code {
+            PhaseCode::Reasoning => &mut used_reasoning,
+            PhaseCode::ToolExec => &mut used_tool,
+            PhaseCode::Verification => &mut used_verify,
+            PhaseCode::OutputDelta => continue,
+        };
+        let phase_rem = phase_byte_cap(trace.phase_code).saturating_sub(*phase_used);
+        let budget = total_rem.min(phase_rem);
+        if budget == 0 {
+            continue;
+        }
+
+        let normalized = if trace.phase_code == PhaseCode::ToolExec {
+            compact_multiline_tool_exec(&trace.content, budget)
+        } else {
+            truncate_utf8_bytes(&trace.content, budget).to_string()
+        };
+        if normalized.is_empty() {
+            continue;
+        }
+        *phase_used = phase_used.saturating_add(normalized.len());
+        total_bytes = total_bytes.saturating_add(normalized.len());
+        if let Some(last) = out.last_mut()
+            && last.phase_code == trace.phase_code
+        {
+            if trace.phase_code == PhaseCode::ToolExec
+                && !last.content.is_empty()
+                && !last.content.ends_with('\n')
+            {
+                last.content.push('\n');
+            }
+            last.content.push_str(&normalized);
+        } else {
+            out.push(TurnPhaseTrace {
+                phase_code: trace.phase_code,
+                content: normalized,
+            });
+        }
+    }
+    out
+}
+
+fn compact_multiline_tool_exec(raw: &str, budget: usize) -> String {
+    if !raw.contains('\n') && raw.len() <= budget && raw.len() <= MAX_SINGLE_TOOL_EXEC_LINE_BYTES {
+        let single = compact_tool_exec_delta(raw);
+        return truncate_utf8_bytes(&single, budget).to_string();
+    }
+    let mut lines: Vec<String> = Vec::new();
+    let mut total_calls: usize = 0;
+    let mut last_label: Option<String> = None;
+    for raw_line in raw.lines() {
+        let compact = compact_tool_exec_delta(raw_line);
+        if compact.is_empty() {
+            continue;
+        }
+        total_calls += 1;
+        if last_label.as_deref() == Some(compact.as_str()) {
+            continue;
+        }
+        last_label = Some(compact.clone());
+        lines.push(compact);
+        if lines.len() >= 6 {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    let mut joined = lines.join("\n");
+    if total_calls > lines.len() {
+        let extra = format!("\n(+{} tool events compacted)", total_calls - lines.len());
+        if joined.len() + extra.len() <= budget {
+            joined.push_str(&extra);
+        }
+    }
+    truncate_utf8_bytes(&joined, budget).to_string()
+}
 const MAX_CLI_EXTRA_ARGS: usize = 16;
 const MAX_CLI_EXTRA_ARG_CHARS: usize = 256;
 const MAX_METRIC_RULES: usize = 32;
@@ -573,6 +734,7 @@ impl NodeRegistry {
             record.meta.lifecycle_state = LifecycleState::Offline;
             record.meta.reason_code = reason_code;
             record.schedulable = false;
+            record.last_activity_ts = now_ts;
             let drained = drain_active_turns(record, reason_code, now_ts);
             let broadcast = StateChangePayload {
                 node_id: node_id.to_string(),
@@ -1097,6 +1259,21 @@ impl NodeRegistry {
         self.select_wakeable_sleeping_candidate(&ids, exclude_node_id)
     }
 
+    /// Explicitly overrides whether `node_id` can accept newly scheduled turns (e.g. during
+    /// graceful node drain before planned offline).
+    pub fn set_node_schedulable(&self, node_id: &str, schedulable: bool) -> Result<bool, ErrCode> {
+        let mut state = self.write_state()?;
+        let record = state.nodes.get_mut(node_id).ok_or(ErrCode::NodeNotFound)?;
+        let effective = schedulable
+            && is_state_schedulable(
+                record.meta.lifecycle_state,
+                record.meta.reason_code,
+                record.quota_ratio,
+            );
+        record.schedulable = effective;
+        Ok(effective)
+    }
+
     /// Records an active dispatched turn against the assigned node.
     pub fn assign_turn(&self, node_id: &str, turn: PendingTurn) -> Result<(), ErrCode> {
         let mut state = self.write_state()?;
@@ -1143,14 +1320,49 @@ impl NodeRegistry {
             .ok_or(ErrCode::InvalidPayload)?;
 
         let used_bytes: usize = turn.phase_traces.iter().map(|p| p.content.len()).sum();
-        let remaining = MAX_TURN_PHASE_TRACE_BYTES.saturating_sub(used_bytes);
+        let total_rem = MAX_TURN_PHASE_TRACE_BYTES.saturating_sub(used_bytes);
+        let phase_used: usize = turn
+            .phase_traces
+            .iter()
+            .filter(|p| p.phase_code == phase_code)
+            .map(|p| p.content.len())
+            .sum();
+        let phase_rem = phase_byte_cap(phase_code).saturating_sub(phase_used);
+        let remaining = total_rem.min(phase_rem);
+
         if remaining > 0 {
-            let slice = truncate_utf8_bytes(delta, remaining);
+            let effective_owned;
+            let effective = if phase_code == PhaseCode::ToolExec {
+                effective_owned = compact_tool_exec_delta(delta);
+                effective_owned.as_str()
+            } else {
+                delta
+            };
+            let slice = truncate_utf8_bytes(effective, remaining);
             if !slice.is_empty() {
                 if let Some(last) = turn.phase_traces.last_mut()
                     && last.phase_code == phase_code
                 {
-                    last.content.push_str(slice);
+                    if phase_code == PhaseCode::ToolExec {
+                        let prev_last_line = last.content.lines().last().map(str::trim);
+                        if prev_last_line != Some(slice.trim()) {
+                            let sep = if !last.content.is_empty()
+                                && !last.content.ends_with('\n')
+                                && remaining > slice.len()
+                            {
+                                "\n"
+                            } else {
+                                ""
+                            };
+                            let fit = truncate_utf8_bytes(slice, remaining.saturating_sub(sep.len()));
+                            if !fit.is_empty() {
+                                last.content.push_str(sep);
+                                last.content.push_str(fit);
+                            }
+                        }
+                    } else {
+                        last.content.push_str(slice);
+                    }
                 } else {
                     turn.phase_traces.push(TurnPhaseTrace {
                         phase_code,

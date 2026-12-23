@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
+import { copyTextToClipboard } from '../clipboard';
 import {
   AlertTriangle,
   ArrowRight,
@@ -1481,9 +1482,11 @@ export function TaskKanbanView({
                             className="btn btn-xs"
                             onClick={() => {
                               const md = buildGoalMarkdownBrief(activeDeliveryBundle, goalArts);
-                              void navigator.clipboard?.writeText(md);
-                              setCopiedGoalId(goal.goal_id);
-                              window.setTimeout(() => setCopiedGoalId(null), 1800);
+                              void copyTextToClipboard(md).then((ok) => {
+                                if (!ok) return;
+                                setCopiedGoalId(goal.goal_id);
+                                window.setTimeout(() => setCopiedGoalId(null), 1800);
+                              });
                             }}
                           >
                             <Copy size={11} />
@@ -1934,9 +1937,11 @@ export function TaskKanbanView({
                                     type="button"
                                     className="btn btn-xs btn-primary"
                                     onClick={() => {
-                                      void navigator.clipboard?.writeText(selectedArt.content);
-                                      setCopiedArtId(selectedArt.artifact_id);
-                                      window.setTimeout(() => setCopiedArtId(null), 1600);
+                                      void copyTextToClipboard(selectedArt.content).then((ok) => {
+                                        if (!ok) return;
+                                        setCopiedArtId(selectedArt.artifact_id);
+                                        window.setTimeout(() => setCopiedArtId(null), 1600);
+                                      });
                                     }}
                                   >
                                     <Copy size={11} />
@@ -2123,9 +2128,11 @@ export function TaskKanbanView({
                         type="button"
                         className="btn btn-xs btn-primary"
                         onClick={() => {
-                          void navigator.clipboard?.writeText(activeArt.content);
-                          setCopiedArtId(activeArt.artifact_id);
-                          window.setTimeout(() => setCopiedArtId(null), 1600);
+                          void copyTextToClipboard(activeArt.content).then((ok) => {
+                            if (!ok) return;
+                            setCopiedArtId(activeArt.artifact_id);
+                            window.setTimeout(() => setCopiedArtId(null), 1600);
+                          });
                         }}
                       >
                         <Copy size={11} />
@@ -2696,7 +2703,7 @@ export function TaskKanbanView({
                           <button
                             type="button"
                             className="btn btn-xs"
-                            onClick={() => void navigator.clipboard?.writeText(art.content)}
+                            onClick={() => void copyTextToClipboard(art.content)}
                             title="复制正文"
                           >
                             <Copy size={11} />

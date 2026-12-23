@@ -191,8 +191,9 @@ export function MemoryView({
                 type="button"
                 className={`filter-pill ${sourceFilter === 'local_sync' ? 'active' : ''}`}
                 onClick={() => setSourceFilter('local_sync')}
+                title="仅包含从节点本机额外文件（如手写 MEMORY.md）逆向推上云端的记忆；通过 MCP 写入的记忆归在「引擎沉淀」并已双向镜像至各节点本地"
               >
-                💻 本地同步 ({localSyncCount})
+                💻 本机导入 ({localSyncCount})
               </button>
             </div>
 
@@ -200,7 +201,7 @@ export function MemoryView({
               <div
                 style={{
                   display: 'flex',
-                  flexWrap: 'wrap',
+                  flexDirection: 'column',
                   gap: 6,
                   padding: '8px 10px',
                   borderRadius: 10,
@@ -209,15 +210,27 @@ export function MemoryView({
                   fontSize: 11.5,
                 }}
               >
-                <span style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>🔄 节点周期记忆同步：</span>
-                {syncNodes.map((sn) => (
-                  <span key={sn.node_id} className="badge tone-blue mono" style={{ fontSize: 11 }}>
-                    {sn.node_id}
-                    {sn.source_host ? `@${sn.source_host}` : ''} · {sn.sync_mode} · 累计上云 {sn.total_pushed}
-                    {sn.revoked_count > 0 ? ` · 撤回 ${sn.revoked_count}` : ''} ·{' '}
-                    {new Date(sn.last_sync_ts * 1000).toLocaleTimeString()}
+                <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6, flexWrap: 'wrap' }}>
+                  <span style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>🔄 节点周期记忆双向同步</span>
+                  <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                    云端 {cards.length} 条记忆会自动下发到节点本地；「本机导入」仅统计节点本地额外手写文件上云数
                   </span>
-                ))}
+                </div>
+                <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  {syncNodes.map((sn) => (
+                    <span
+                      key={sn.node_id}
+                      className="badge tone-blue mono"
+                      style={{ fontSize: 11 }}
+                      title={`模式: ${sn.sync_mode} · 本机文件导入上云: ${sn.total_pushed} · 最近同步心跳: ${new Date(sn.last_sync_ts * 1000).toLocaleString()}`}
+                    >
+                      {sn.node_id}
+                      {sn.source_host ? `@${sn.source_host}` : ''} · {sn.sync_mode === 'bidirectional' ? '双向同步中' : sn.sync_mode} · 本机导入 {sn.total_pushed}
+                      {sn.revoked_count > 0 ? ` · 撤回 ${sn.revoked_count}` : ''} ·{' '}
+                      {new Date(sn.last_sync_ts * 1000).toLocaleTimeString()}
+                    </span>
+                  ))}
+                </div>
               </div>
             )}
 

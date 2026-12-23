@@ -797,6 +797,33 @@ export class KhoraRestClient {
     });
   }
 
+  async drainNode(
+    nodeId: string,
+    body?: { reason?: string; deadline_sec?: number },
+  ): Promise<{
+    ok: boolean;
+    drain: { node_id: string; draining: boolean; reason: string; deadline_ts: number };
+    reassigned_subtask_ids: string[];
+    reassigned_verification_ids: string[];
+    active_subtask_ids: string[];
+    handover_signal_dispatched: boolean;
+    immediately_drained: boolean;
+    dispatched_count: number;
+  }> {
+    return this.request(`/v1/nodes/${encodeURIComponent(nodeId)}/drain`, {
+      method: 'POST',
+      body: JSON.stringify(body ?? { reason: 'leaving_office' }),
+    });
+  }
+
+  async undrainNode(
+    nodeId: string,
+  ): Promise<{ ok: boolean; node_id: string; dispatched_count: number }> {
+    return this.request(`/v1/nodes/${encodeURIComponent(nodeId)}/undrain`, {
+      method: 'POST',
+    });
+  }
+
   async sendClientInputHttp(
     spaceId: string,
     targetNodeId: string | undefined,

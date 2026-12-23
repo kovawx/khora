@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react';
 import { MarkdownBlock } from './MarkdownBlock';
+import { copyTextToClipboard } from '../clipboard';
 import {
   AlertTriangle,
   Brain,
@@ -468,8 +469,8 @@ export function AgentRecordsView({
   };
 
   const handleCopyText = (id: string, text: string) => {
-    if (!navigator.clipboard) return;
-    void navigator.clipboard.writeText(text).then(() => {
+    void copyTextToClipboard(text).then((ok) => {
+      if (!ok) return;
       setCopiedId(id);
       window.setTimeout(() => {
         setCopiedId((cur) => (cur === id ? null : cur));

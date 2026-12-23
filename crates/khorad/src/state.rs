@@ -51,6 +51,8 @@ pub struct HubState {
     action_links: ActionLinkManager,
     channels_reload_notify: Arc<tokio::sync::Notify>,
     channel_statuses: RwLock<HashMap<String, ChannelRuntimeStatus>>,
+    live_channel_waiters: Mutex<HashSet<String>>,
+    zombie_cancel_sent_at: Mutex<HashMap<(String, String), i64>>,
     media_dir: PathBuf,
     releases_dir: PathBuf,
     media_seq: AtomicU64,
@@ -121,6 +123,8 @@ impl HubState {
             action_links: ActionLinkManager::from_secret(action_secret),
             channels_reload_notify: Arc::new(tokio::sync::Notify::new()),
             channel_statuses: RwLock::new(HashMap::new()),
+            live_channel_waiters: Mutex::new(HashSet::new()),
+            zombie_cancel_sent_at: Mutex::new(HashMap::new()),
             media_dir: crate::media::resolve_default_media_dir(),
             releases_dir: crate::releases::resolve_default_releases_dir(),
             media_seq: AtomicU64::new(1),
@@ -180,6 +184,26 @@ impl HubState {
     #[must_use]
     pub const fn outbound_capacity(&self) -> usize {
         self.outbound_capacity
+    }
+
+    pub fn mark_channel_waiter_active(&self, turn_id: &str) {
+        if let Ok(mut set) = self.live_channel_waiters.lock() {
+            set.insert(turn_id.to_string());
+        }
+    }
+
+    pub fn clear_channel_waiter(&self, turn_id: &str) {
+        if let Ok(mut set) = self.live_channel_waiters.lock() {
+            set.remove(turn_id);
+        }
+    }
+
+    #[must_use]
+    pub fn has_live_channel_waiter(&self, turn_id: &str) -> bool {
+        self.live_channel_waiters
+            .lock()
+            .map(|set| set.contains(turn_id))
+            .unwrap_or(false)
     }
 
     #[must_use]
@@ -1193,6 +1217,15 @@ impl HubState {
             return;
         }
         let now = self.now_ts();
+        crate::channels::inbound::record_proactive_alert_in_channel_threads(
+            self,
+            &cfg.webhooks,
+            event,
+            &title,
+            &summary,
+            &data,
+            now,
+        );
         let actions = self
             .action_links
             .build_buttons_for_event(&cfg.render, event, &data, now);
@@ -1429,8 +1462,9 @@ impl HubState {
         Ok(count)
     }
 
-    /// Admin kill-switch to cancel stuck `Busy` turns on `node_id`, restore it to `Idle (2)`,
-    /// release/reset bound subtasks, and forward any resulting board dispatches.
+    /// Admin kill-switch to cancel stuck `Busy` turns on `node_id`, send real `op=107`
+    /// (`action="cancel_turn"`) frames so `khora-adapter` immediately terminates local child
+    /// processes, restore `Idle (2)`, release/reset bound subtasks, and forward board dispatches.
     pub fn cancel_node_turns(
         &self,
         node_id: &str,
@@ -1441,9 +1475,89 @@ impl HubState {
         let (cancelled_ids, dispatches) =
             self.engine
                 .cancel_active_turns(node_id, reason, reset_subtask, now_ts)?;
+        if cancelled_ids.is_empty() {
+            let ctrl = NodeControlPayload {
+                node_id: node_id.to_string(),
+                command_id: format!("cancel:active:{now_ts}:{}", self.next_seq()),
+                action: "cancel_turn".to_string(),
+                target_version: None,
+                download_path: None,
+                sha256: None,
+                source_commit: None,
+                allow_source_build: false,
+                force: true,
+                adapter_policy: None,
+                target_turn_id: None,
+                recovery_request_id: None,
+                expected_progress_seq: None,
+            };
+            let _ = self.send_node_control(&ctrl);
+        } else {
+            for tid in &cancelled_ids {
+                let ctrl = NodeControlPayload {
+                    node_id: node_id.to_string(),
+                    command_id: format!("cancel:{tid}:{now_ts}:{}", self.next_seq()),
+                    action: "cancel_turn".to_string(),
+                    target_version: None,
+                    download_path: None,
+                    sha256: None,
+                    source_commit: None,
+                    allow_source_build: false,
+                    force: true,
+                    adapter_policy: None,
+                    target_turn_id: Some(tid.clone()),
+                    recovery_request_id: None,
+                    expected_progress_seq: None,
+                };
+                let _ = self.send_node_control(&ctrl);
+            }
+        }
         let dispatched = dispatches.len();
         self.forward_handoffs(&dispatches);
         Ok((cancelled_ids, dispatched))
+    }
+
+    /// Rate-limited safety net: when a node streams `op=203` chunks for a `turn_id` that Hub
+    /// already cancelled or no longer tracks, proactively push `op=107` (`action="cancel_turn"`)
+    /// so the local adapter terminates the zombie process instead of burning tokens.
+    pub fn maybe_send_zombie_turn_cancel(&self, node_id: &str, turn_id: &str, now_ts: i64) {
+        let key = (node_id.to_string(), turn_id.to_string());
+        let should_send = self
+            .zombie_cancel_sent_at
+            .lock()
+            .map(|mut map| {
+                if map
+                    .get(&key)
+                    .is_some_and(|&prev| now_ts.saturating_sub(prev) < 15)
+                {
+                    false
+                } else {
+                    if map.len() > 256 {
+                        map.retain(|_, ts| now_ts.saturating_sub(*ts) < 300);
+                    }
+                    map.insert(key, now_ts);
+                    true
+                }
+            })
+            .unwrap_or(false);
+        if should_send {
+            let ctrl = NodeControlPayload {
+                node_id: node_id.to_string(),
+                command_id: format!("cancel_zombie:{turn_id}:{now_ts}:{}", self.next_seq()),
+                action: "cancel_turn".to_string(),
+                target_version: None,
+                download_path: None,
+                sha256: None,
+                source_commit: None,
+                allow_source_build: false,
+                force: true,
+                adapter_policy: None,
+                target_turn_id: Some(turn_id.to_string()),
+                recovery_request_id: None,
+                expected_progress_seq: None,
+            };
+            let _ = self.send_node_control(&ctrl);
+        }
     }
 
     /// Phase 1 of P0-1 targeted single-turn recovery: validates evidence, live connection, and
@@ -1603,16 +1717,32 @@ impl HubState {
         let alerts = self.engine.sweep_execution_stalls(now_ts)?;
         let count = alerts.len();
         for alert in alerts {
+            let mins = (alert.silent_sec / 60).max(1);
+            let alert_title = format!(
+                "Execution stall alert: {} turn {} (silent {}m)",
+                alert.node_id, alert.turn_id, mins
+            );
+            let alert_msg = format!(
+                "Node `{}` turn `{}` in `{}` has been silent for {}m (activity={:?}, rule_code={}, escalated={}). Open Console to inspect execution telemetry or trigger targeted recovery.",
+                alert.node_id,
+                alert.turn_id,
+                alert.space_id,
+                mins,
+                alert.activity,
+                alert.decision_basis.rule_code as u16,
+                alert.escalated_to_human
+            );
             self.emit_webhook_event(
                 "agent_notify_human",
-                format!(
-                    "Execution alert: {} turn {} (activity={})",
-                    alert.node_id, alert.turn_id, alert.activity as u8
-                ),
-                format!("rule_code={}", alert.decision_basis.rule_code as u16),
+                alert_title.clone(),
+                alert_msg.clone(),
                 json!({
                     "kind": "execution_stall_alert",
+                    "from_node_id": alert.node_id,
                     "node_id": alert.node_id,
+                    "title": alert_title,
+                    "message": alert_msg,
+                    "urgency": if alert.escalated_to_human { "urgent" } else { "attention" },
                     "turn_id": alert.turn_id,
                     "space_id": alert.space_id,
                     "activity": alert.activity,
@@ -1680,24 +1810,8 @@ impl HubState {
             .engine
             .sweep_world_laws(&connected, force_all, now_ts)?;
         self.forward_handoffs(&dispatches);
-        let alerts_n = summary
-            .get("alerts_dispatched")
-            .and_then(serde_json::Value::as_u64)
-            .unwrap_or(0);
-        if alerts_n > 0 {
-            self.emit_webhook_event(
-                "world_law_alert",
-                format!("World law tick raised {alerts_n} alert(s)"),
-                format!(
-                    "applied_laws={}",
-                    summary
-                        .get("applied_laws")
-                        .cloned()
-                        .unwrap_or(serde_json::Value::Null)
-                ),
-                summary.clone(),
-            );
-        }
+        // Decorative world-law drifts (e.g. virtual studio objects) stay inside the 2D studio
+        // and internal agent stimuli (`forward_handoffs`) instead of spamming external human IM.
         Ok(summary)
     }
 }

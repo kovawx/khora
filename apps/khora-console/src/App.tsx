@@ -40,6 +40,7 @@ import type {
   ConsoleMode,
   CreateGoalBody,
   CreateScheduledTaskBody,
+  PatchScheduledTaskBody,
   CreateSubtaskBody,
   DistillMemoryReq,
   DrawerKind,
@@ -1709,6 +1710,72 @@ export default function App() {
     [pushToast, pushHudFeed],
   );
 
+  const [drainingNodeIds, setDrainingNodeIds] = useState<Record<string, boolean>>({});
+
+  const refreshDrainingNodes = useCallback(async () => {
+    if (modeRef.current !== 'live') return;
+    try {
+      const client = new KhoraRestClient(hubUrlRef.current, tokenRef.current);
+      const docs = await client.listExtDocs('world.node_drain');
+      const next: Record<string, boolean> = {};
+      for (const doc of docs) {
+        if (doc.data && (doc.data as Record<string, unknown>).draining === true) {
+          next[doc.key] = true;
+        }
+      }
+      setDrainingNodeIds(next);
+    } catch {
+      // Ignore if endpoint is not yet hydrated
+    }
+  }, []);
+
+  useEffect(() => {
+    if (mode === 'live') {
+      void refreshDrainingNodes();
+    }
+  }, [mode, refreshDrainingNodes, usageRefreshSeq]);
+
+  const handleDrainNode = useCallback(
+    async (nodeId: string) => {
+      if (modeRef.current !== 'live') return;
+      try {
+        const client = new KhoraRestClient(hubUrlRef.current, tokenRef.current);
+        const res = await client.drainNode(nodeId, { reason: 'leaving_office' });
+        setDrainingNodeIds((prev) => ({ ...prev, [nodeId]: true }));
+        setUsageRefreshSeq((s) => s + 1);
+        const msg = res.immediately_drained
+          ? `📦 ${nodeId} 已进入交接排空态（转出 ${res.reassigned_subtask_ids.length} 个排队任务、${res.reassigned_verification_ids.length} 个验收），当前无在跑任务，可安心合盖离线`
+          : `📦 已向 ${nodeId} 发送提前交接信号（已转出 ${res.reassigned_subtask_ids.length} 个排队任务，正在催促交接 ${res.active_subtask_ids.length} 个在跑任务）`;
+        pushToast(msg, 'amber');
+        pushHudFeed(`[${nodeId}] ${msg}`, 'amber', 401);
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : `触发 ${nodeId} 提前交接失败`, 'rose');
+      }
+    },
+    [pushToast, pushHudFeed],
+  );
+
+  const handleUndrainNode = useCallback(
+    async (nodeId: string) => {
+      if (modeRef.current !== 'live') return;
+      try {
+        const client = new KhoraRestClient(hubUrlRef.current, tokenRef.current);
+        const res = await client.undrainNode(nodeId);
+        setDrainingNodeIds((prev) => {
+          const next = { ...prev };
+          delete next[nodeId];
+          return next;
+        });
+        setUsageRefreshSeq((s) => s + 1);
+        pushToast(`▶️ ${nodeId} 已取消交接排空，恢复正常接单（派发 ${res.dispatched_count} 个就绪任务）`, 'emerald');
+        pushHudFeed(`[${nodeId}] ▶️ 已恢复正常接单`, 'emerald', 401);
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : `恢复 ${nodeId} 接单失败`, 'rose');
+      }
+    },
+    [pushToast, pushHudFeed],
+  );
+
   const handleCancelNodeTurn = useCallback(
     async (nodeId: string) => {
       if (modeRef.current !== 'live') return;
@@ -2883,129 +2950,136 @@ export default function App() {
               delete next[p.node_id];
               return next;
             }
+            if (prev[p.node_id] === p.phase_code) return prev;
             return { ...prev, [p.node_id]: p.phase_code };
           });
-          setMessages((prev) => {
-            const isMcpSpeak = p.turn_id === 'mcp';
-            // Never overwrite ancient historical bubbles when hub restarts reset turn_seq (t_1, t_2...)
-            // and never overwrite earlier khora_speak ('mcp') messages.
-            const idx = isMcpSpeak
-              ? -1
-              : prev.findIndex(
-                  (m) =>
-                    m.role === 'assistant' &&
-                    m.node_id === p.node_id &&
-                    m.turn_id === p.turn_id &&
-                    !m.id.startsWith('hist_') &&
-                    (m.streaming || Math.abs(ts - m.ts) <= 600),
-                );
-            if (idx === -1) {
-              const mentionedPeerMatch = isMcpSpeak
-                ? p.delta.match(/@(n_[a-zA-Z0-9_-]+)/)
-                : null;
-              const newMsgId = isMcpSpeak
-                ? `msg_mcp_${p.node_id}_${ts}_${Math.random().toString(36).slice(2, 6)}`
-                : `msg_live_${p.node_id}_${p.turn_id}_${ts}_${Math.random().toString(36).slice(2, 6)}`;
-              const newMsg: ChatMessage = {
-                id: newMsgId,
-                turn_id: p.turn_id,
-                space_id: p.space_id,
-                node_id: p.node_id,
-                role: 'assistant',
-                target_node_id: mentionedPeerMatch ? mentionedPeerMatch[1] : undefined,
-                trigger_kind: isMcpSpeak ? 'peer' : undefined,
-                trigger_label: isMcpSpeak ? '主动向同事发言' : undefined,
-                content: p.phase_code === 0 ? p.delta : '',
-                phases: p.delta ? [{ phase_code: p.phase_code, text: p.delta }] : [],
-                streaming: p.event_kind === 0,
-                usage: p.usage,
-                ts,
-              };
-              if (!isMcpSpeak && modeRef.current === 'live') {
-                const lookupTurnId = p.turn_id;
-                const lookupNodeId = p.node_id;
-                void (async () => {
-                  try {
-                    const client = new KhoraRestClient(hubUrlRef.current, tokenRef.current);
-                    const recRes = await client.listNodeRecords(lookupNodeId, { limit: 8 });
-                    const reqRec = recRes.records.find(
-                      (r) =>
-                        r.op === 201 &&
-                        (String(r.payload.turn_id ?? '') === lookupTurnId ||
-                          Math.abs(r.ts - ts) <= 30),
-                    );
-                    if (!reqRec) return;
-                    const fromRaw = String(reqRec.payload.from_id ?? 'operator');
-                    const contentRaw = String(reqRec.payload.content ?? '').trim();
-                    const parsed = parseIncomingOp201(fromRaw, contentRaw);
-                    setMessages((curr) =>
-                      curr.map((m) =>
-                        m.id === newMsgId
-                          ? {
-                              ...m,
-                              from_id: parsed.effectiveFromId,
-                              trigger_kind: parsed.trigger_kind,
-                              trigger_label: parsed.trigger_label,
-                              trigger_excerpt: parsed.trigger_excerpt || undefined,
-                            }
-                          : m,
-                      ),
-                    );
-                  } catch {
-                    // non-fatal best-effort cause enrichment
-                  }
-                })();
-              }
-              return [...prev, newMsg];
-            }
-            const existing = prev[idx];
-            const isFinalTurnFrame = p.event_kind === 1;
-            const nextPhases = [...(existing.phases ?? [])];
-            if (p.delta && !(isFinalTurnFrame && p.phase_code === 0)) {
-              const last = nextPhases[nextPhases.length - 1];
-              if (last && last.phase_code === p.phase_code) {
-                nextPhases[nextPhases.length - 1] = { ...last, text: last.text + p.delta };
-              } else {
-                nextPhases.push({ phase_code: p.phase_code, text: p.delta });
-              }
-            }
-            const nextContent =
-              p.phase_code === 0
-                ? isFinalTurnFrame
-                  ? p.delta || existing.content
-                  : existing.content + p.delta
-                : existing.content;
-            const updated: ChatMessage = {
-              ...existing,
-              content: nextContent,
-              phases: nextPhases,
-              streaming: p.event_kind === 0,
-              usage: p.usage ?? existing.usage,
-            };
-            const clone = [...prev];
-            clone[idx] = updated;
-            return clone;
-          });
-
-          // Track streaming phase traces for live Demo/SQLite record updates
+          // Track streaming phase traces for live Demo/SQLite record updates (O(1) ref mutation)
           const cache = turnStreamCacheRef.current[p.turn_id] ?? {
             spaceId: p.space_id,
             output: '',
             phases: [],
           };
+          const isNewCacheTurn = !turnStreamCacheRef.current[p.turn_id];
           if (p.delta) {
             if (p.phase_code === 0) {
               cache.output = p.event_kind === 1 ? p.delta || cache.output : cache.output + p.delta;
             } else {
               const lastPhase = cache.phases[cache.phases.length - 1];
               if (lastPhase && lastPhase.phase_code === p.phase_code) {
-                lastPhase.content += p.delta;
+                if (lastPhase.content.length < 4096) {
+                  lastPhase.content += p.delta;
+                }
               } else {
                 cache.phases.push({ phase_code: p.phase_code, content: p.delta });
               }
             }
           }
           turnStreamCacheRef.current[p.turn_id] = cache;
+
+          // Throttle React `setMessages` re-renders during rapid live token bursts (~6Hz) while
+          // still flushing immediately on first chunk, Done frames, and khora_speak ('mcp') frames.
+          const isMcpFrame = p.turn_id === 'mcp';
+          const isDoneFrame = p.event_kind === 1;
+          const nowMsgMs = Date.now();
+          const lastMsgFlushKey = `__msg_${p.node_id}_${p.turn_id}`;
+          const lastMsgFlush = lastStreamBubbleAtRef.current[lastMsgFlushKey] ?? 0;
+          const shouldFlushMessages =
+            isMcpFrame || isDoneFrame || isNewCacheTurn || nowMsgMs - lastMsgFlush >= 160;
+          if (shouldFlushMessages) {
+            lastStreamBubbleAtRef.current[lastMsgFlushKey] = nowMsgMs;
+            const snapshotOutput = cache.output;
+            const snapshotPhases = cache.phases.map((ph) => ({
+              phase_code: ph.phase_code,
+              text: ph.content,
+            }));
+            setMessages((prev) => {
+              const isMcpSpeak = p.turn_id === 'mcp';
+              const idx = isMcpSpeak
+                ? -1
+                : prev.findIndex(
+                    (m) =>
+                      m.role === 'assistant' &&
+                      m.node_id === p.node_id &&
+                      m.turn_id === p.turn_id &&
+                      !m.id.startsWith('hist_') &&
+                      (m.streaming || Math.abs(ts - m.ts) <= 600),
+                  );
+              if (idx === -1) {
+                const mentionedPeerMatch = isMcpSpeak
+                  ? p.delta.match(/@(n_[a-zA-Z0-9_-]+)/)
+                  : null;
+                const newMsgId = isMcpSpeak
+                  ? `msg_mcp_${p.node_id}_${ts}_${Math.random().toString(36).slice(2, 6)}`
+                  : `msg_live_${p.node_id}_${p.turn_id}_${ts}_${Math.random().toString(36).slice(2, 6)}`;
+                const newMsg: ChatMessage = {
+                  id: newMsgId,
+                  turn_id: p.turn_id,
+                  space_id: p.space_id,
+                  node_id: p.node_id,
+                  role: 'assistant',
+                  target_node_id: mentionedPeerMatch ? mentionedPeerMatch[1] : undefined,
+                  trigger_kind: isMcpSpeak ? 'peer' : undefined,
+                  trigger_label: isMcpSpeak ? '主动向同事发言' : undefined,
+                  content: isMcpSpeak ? p.delta : snapshotOutput,
+                  phases: isMcpSpeak
+                    ? p.delta
+                      ? [{ phase_code: p.phase_code, text: p.delta }]
+                      : []
+                    : snapshotPhases,
+                  streaming: p.event_kind === 0,
+                  usage: p.usage,
+                  ts,
+                };
+                if (!isMcpSpeak && modeRef.current === 'live') {
+                  const lookupTurnId = p.turn_id;
+                  const lookupNodeId = p.node_id;
+                  void (async () => {
+                    try {
+                      const client = new KhoraRestClient(hubUrlRef.current, tokenRef.current);
+                      const recRes = await client.listNodeRecords(lookupNodeId, { limit: 8 });
+                      const reqRec = recRes.records.find(
+                        (r) =>
+                          r.op === 201 &&
+                          (String(r.payload.turn_id ?? '') === lookupTurnId ||
+                            Math.abs(r.ts - ts) <= 30),
+                      );
+                      if (!reqRec) return;
+                      const fromRaw = String(reqRec.payload.from_id ?? 'operator');
+                      const contentRaw = String(reqRec.payload.content ?? '').trim();
+                      const parsed = parseIncomingOp201(fromRaw, contentRaw);
+                      setMessages((curr) =>
+                        curr.map((m) =>
+                          m.id === newMsgId
+                            ? {
+                                ...m,
+                                from_id: parsed.effectiveFromId,
+                                trigger_kind: parsed.trigger_kind,
+                                trigger_label: parsed.trigger_label,
+                                trigger_excerpt: parsed.trigger_excerpt || undefined,
+                              }
+                            : m,
+                        ),
+                      );
+                    } catch {
+                      // non-fatal best-effort cause enrichment
+                    }
+                  })();
+                }
+                return [...prev, newMsg];
+              }
+              const existing = prev[idx];
+              const updated: ChatMessage = {
+                ...existing,
+                content: snapshotOutput || existing.content,
+                phases: snapshotPhases.length > 0 ? snapshotPhases : existing.phases,
+                streaming: p.event_kind === 0,
+                usage: p.usage ?? existing.usage,
+              };
+              const clone = [...prev];
+              clone[idx] = updated;
+              return clone;
+            });
+          }
 
           // Live Visual Dialogue: stream phase_code=0 tokens directly onto the 2D character's speech bubble
           // throttled to ~11Hz so rapid token bursts never stall 60fps 2D animations!
@@ -6073,13 +6147,27 @@ export default function App() {
     pushToast(`已创建定时任务 (${localTask.owner_node_id})`, 'emerald');
   };
 
-  const handlePatchSchedule = async (taskId: string, body: { enabled?: boolean; delay_sec?: number; repeat_interval_sec?: number; content?: string }) => {
+  const handlePatchSchedule = async (taskId: string, body: PatchScheduledTaskBody) => {
     if (mode === 'live') {
       try {
         const client = new KhoraRestClient(hubUrl, token);
         const updated = await client.patchScheduledTask(taskId, body);
         setScheduledTasks((prev) => prev.map((t) => (t.task_id === taskId ? updated : t)));
-        pushToast(updated.enabled ? '定时任务已恢复' : '定时任务已暂停', 'cyan');
+        const isToggleOnly =
+          typeof body.enabled === 'boolean' &&
+          body.content === undefined &&
+          body.start_at_ts === undefined &&
+          body.delay_sec === undefined &&
+          body.repeat_interval_sec === undefined &&
+          body.owner_node_id === undefined;
+        pushToast(
+          isToggleOnly
+            ? updated.enabled
+              ? '定时任务已启用'
+              : '定时任务已暂停'
+            : '定时任务已更新',
+          'cyan',
+        );
       } catch (err) {
         pushToast(err instanceof Error ? err.message : '更新定时任务失败', 'rose');
       }
@@ -8199,6 +8287,71 @@ export default function App() {
         )}
       </header>
 
+      {/* High-visibility Action Banner whenever approvals, human notices, or blocked subtasks need attention */}
+      {!isReadOnlyObserver && (() => {
+        const unreadNotices = humanInboxItems.filter((i) => !i.read).length;
+        const blockedSubtasks = goals.reduce(
+          (acc, g) => acc + g.subtasks.filter((s) => s.status === 5).length,
+          0,
+        );
+        if (approvals.length === 0 && unreadNotices === 0 && blockedSubtasks === 0) return null;
+        return (
+          <div
+            style={{
+              position: 'fixed',
+              top: 56,
+              left: '50%',
+              transform: 'translateX(-50%)',
+              zIndex: 60,
+              display: 'flex',
+              alignItems: 'center',
+              gap: 10,
+              padding: '6px 14px',
+              borderRadius: 999,
+              background:
+                approvals.length > 0
+                  ? 'linear-gradient(90deg, rgba(225, 29, 72, 0.94), rgba(245, 158, 11, 0.94))'
+                  : 'rgba(245, 158, 11, 0.95)',
+              color: '#fff',
+              boxShadow: '0 8px 24px rgba(225, 29, 72, 0.28)',
+              fontSize: 12.5,
+              fontWeight: 650,
+            }}
+          >
+            <ShieldAlert size={15} />
+            <span>
+              {approvals.length > 0 ? `${approvals.length} 项高危操作待审批` : ''}
+              {approvals.length > 0 && (unreadNotices > 0 || blockedSubtasks > 0) ? ' · ' : ''}
+              {unreadNotices > 0 ? `${unreadNotices} 条呼叫提醒` : ''}
+              {unreadNotices > 0 && blockedSubtasks > 0 ? ' · ' : ''}
+              {blockedSubtasks > 0 ? `${blockedSubtasks} 项子任务阻塞` : ''}
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                if (approvals.length > 0) {
+                  setOpenDrawer('guardrails');
+                } else {
+                  setHumanInboxOpen(true);
+                }
+              }}
+              style={{
+                border: 'none',
+                borderRadius: 999,
+                padding: '3px 10px',
+                fontSize: 11.5,
+                fontWeight: 700,
+                background: 'rgba(255,255,255,0.94)',
+                color: '#9f1239',
+                cursor: 'pointer',
+              }}
+            >
+              {approvals.length > 0 ? '立即审批 →' : '立即查看 →'}
+            </button>
+          </div>
+        );
+      })()}
+
       <GuestVisitorModal
         open={guestModalOpen}
         hubUrl={hubUrl}
@@ -8461,18 +8614,31 @@ export default function App() {
               <Brain size={14} />
               <span>记忆</span>
             </button>
-            {approvals.length > 0 && (
-              <button
-                type="button"
-                className={`dock-btn ${openDrawer === 'guardrails' ? 'active' : ''}`}
-                onClick={() => setOpenDrawer((d) => (d === 'guardrails' ? null : 'guardrails'))}
-                title="查看等待确认的高危工具审批"
-              >
-                <ShieldAlert size={14} />
-                <span>审批</span>
+            <button
+              type="button"
+              className={`dock-btn ${openDrawer === 'guardrails' ? 'active' : ''}`}
+              onClick={() => setOpenDrawer((d) => (d === 'guardrails' ? null : 'guardrails'))}
+              title={
+                approvals.length > 0
+                  ? `有 ${approvals.length} 项高危工具调用等待你的审批`
+                  : '安全审批中心（当前 0 项待审批，可查看审批记录与放行策略）'
+              }
+              style={
+                approvals.length > 0
+                  ? {
+                      borderColor: 'rgba(244, 63, 94, 0.55)',
+                      background: 'rgba(244, 63, 94, 0.12)',
+                      color: 'var(--accent-rose)',
+                    }
+                  : undefined
+              }
+            >
+              <ShieldAlert size={14} />
+              <span>审批</span>
+              {approvals.length > 0 && (
                 <span className="dock-badge">{approvals.length}</span>
-              </button>
-            )}
+              )}
+            </button>
           </div>
 
           <div className="hud-divider" />
@@ -8770,6 +8936,9 @@ export default function App() {
         onWakeNode={handleWakeNode}
         onRecoverNode={handleRecoverNode}
         onCancelNodeTurn={handleCancelNodeTurn}
+        onDrainNode={handleDrainNode}
+        onUndrainNode={handleUndrainNode}
+        drainingNodeIds={drainingNodeIds}
         onWakeAllSleeping={handleWakeAllSleeping}
         onUpdateMetric={handleUpdateMetric}
         onResolveApproval={handleResolveApproval}
@@ -9147,6 +9316,21 @@ export default function App() {
               >
                 <MessageSquare size={13} />
                 <span>打开对话终端</span>
+              </button>
+              <button
+                type="button"
+                className="ctx-menu-item"
+                onClick={() =>
+                  runAndCloseActor(() => {
+                    if (drainingNodeIds[contextMenu.nodeId]) {
+                      void handleUndrainNode(contextMenu.nodeId);
+                    } else {
+                      void handleDrainNode(contextMenu.nodeId);
+                    }
+                  })
+                }
+              >
+                <span>{drainingNodeIds[contextMenu.nodeId] ? '▶️ 恢复接单（取消交接排空）' : '📦 提前交接 / 准备下班离线'}</span>
               </button>
               <div className="ctx-menu-sep" />
               {targetNode?.lifecycle_state === 5 ? (

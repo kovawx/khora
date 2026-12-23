@@ -43,6 +43,7 @@ import type {
   NodePricing,
   NodeRecordItem,
   OffboardMemPolicy,
+  PatchScheduledTaskBody,
   PhaseCode,
   ProtocolEventItem,
   ProtocolSpec,
@@ -194,6 +195,9 @@ interface InspectorDrawerProps {
   onWakeNode?: (nodeId: string) => Promise<void>;
   onRecoverNode?: (nodeId: string) => Promise<void>;
   onCancelNodeTurn?: (nodeId: string) => Promise<void>;
+  onDrainNode?: (nodeId: string) => Promise<void>;
+  onUndrainNode?: (nodeId: string) => Promise<void>;
+  drainingNodeIds?: Record<string, boolean>;
   onWakeAllSleeping?: () => Promise<void>;
   onUpdateMetric: (nodeId: string, metricId: string, value: number) => Promise<void>;
   onResolveApproval: (approvalId: string, decision: ApprovalDecision) => Promise<void>;
@@ -225,10 +229,7 @@ interface InspectorDrawerProps {
   onSaveNodeSecurity?: (nodeId: string, policy: SecurityPolicy) => Promise<void>;
   onSaveNodePricing?: (nodeId: string, pricing: NodePricing) => Promise<void>;
   onCreateSchedule?: (body: CreateScheduledTaskBody) => Promise<void>;
-  onPatchSchedule?: (
-    taskId: string,
-    body: { enabled?: boolean; delay_sec?: number; repeat_interval_sec?: number; content?: string },
-  ) => Promise<void>;
+  onPatchSchedule?: (taskId: string, body: PatchScheduledTaskBody) => Promise<void>;
   onCancelSchedule?: (taskId: string) => Promise<void>;
   onUpsertRelation?: (
     nodeId: string,
@@ -382,6 +383,9 @@ export function InspectorDrawer(props: InspectorDrawerProps) {
     onWakeNode,
     onRecoverNode,
     onCancelNodeTurn,
+    onDrainNode,
+    onUndrainNode,
+    drainingNodeIds,
     onWakeAllSleeping,
     onOffboardNode,
     onDemoTriggerApproval,
@@ -1297,6 +1301,30 @@ export function InspectorDrawer(props: InspectorDrawerProps) {
                         🔄 恢复入池
                       </button>
                     )}
+                    {drainingNodeIds?.[activeNode.node_id] ? (
+                      onUndrainNode && (
+                        <button
+                          type="button"
+                          className="btn btn-xs btn-primary"
+                          onClick={() => void onUndrainNode(activeNode.node_id)}
+                          title="取消提前交接排空状态，恢复向此节点派发任务"
+                        >
+                          ▶️ 恢复接单
+                        </button>
+                      )
+                    ) : (
+                      activeNode.lifecycle_state !== 6 &&
+                      onDrainNode && (
+                        <button
+                          type="button"
+                          className="btn btn-xs"
+                          onClick={() => void onDrainNode(activeNode.node_id)}
+                          title="提前通知该节点即将离线：停止新派单、立即转交排队任务与验收，并催促把手中任务交接给在线同事"
+                        >
+                          📦 下班交接
+                        </button>
+                      )
+                    )}
                     <button
                       type="button"
                       className={`btn btn-xs chat-hero-avatar-btn ${showChatAvatarPicker ? 'btn-primary' : ''}`}
@@ -1997,6 +2025,7 @@ export function InspectorDrawer(props: InspectorDrawerProps) {
             onPlanGoal={onPlanGoal}
             scheduledTasks={scheduledTasks}
             onCreateRecurringGoal={onCreateRecurringGoal}
+            onPatchSchedule={onPatchSchedule}
             onCancelSchedule={onCancelSchedule}
             onAddSubtask={onAddSubtask}
             onAdvanceGoal={onAdvanceGoal}

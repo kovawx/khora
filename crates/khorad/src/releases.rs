@@ -817,6 +817,9 @@ pub fn dispatch_node_upgrade(
         allow_source_build: allow_source,
         force,
         adapter_policy: Some(policy),
+        target_turn_id: None,
+        recovery_request_id: None,
+        expected_progress_seq: None,
     };
     state.send_node_control(&ctrl)?;
 
@@ -901,6 +904,9 @@ pub fn push_node_policy(state: &HubState, node_id: &str, policy: AdapterPolicy, 
         allow_source_build: policy.allow_source_build_fallback.unwrap_or(true),
         force: false,
         adapter_policy: Some(policy),
+        target_turn_id: None,
+        recovery_request_id: None,
+        expected_progress_seq: None,
     };
     state.send_node_control(&ctrl).is_ok()
 }
@@ -919,6 +925,9 @@ pub fn push_node_sync_now(state: &HubState, node_id: &str, now_ts: i64) -> Resul
         allow_source_build: false,
         force: false,
         adapter_policy: None,
+        target_turn_id: None,
+        recovery_request_id: None,
+        expected_progress_seq: None,
     };
     state.send_node_control(&ctrl)?;
     Ok(cmd_id)

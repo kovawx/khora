@@ -16,6 +16,7 @@ import {
   type AccessPassView,
   type RenewalRequestView,
 } from '../khoraClient';
+import { copyTextToClipboard } from '../clipboard';
 
 interface AccessShowcasePanelProps {
   hubUrl: string;
@@ -91,9 +92,11 @@ export const AccessShowcasePanel: React.FC<AccessShowcasePanelProps> = ({
   }, [refresh]);
 
   const copyText = (key: string, value: string) => {
-    void navigator.clipboard?.writeText(value);
-    setCopiedKey(key);
-    window.setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1800);
+    void copyTextToClipboard(value).then((ok) => {
+      if (!ok) return;
+      setCopiedKey(key);
+      window.setTimeout(() => setCopiedKey((cur) => (cur === key ? null : cur)), 1800);
+    });
   };
 
   const handleCreate = async () => {
@@ -823,7 +826,7 @@ SPACE_ID=${claimResult.spaceId}`}
               <button
                 type="button"
                 className="btn btn-sm btn-primary"
-                onClick={() => void navigator.clipboard?.writeText(claimResult.token)}
+                onClick={() => void copyTextToClipboard(claimResult.token)}
               >
                 <Copy size={12} /> 复制 khg_* 会客令牌
               </button>

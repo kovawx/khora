@@ -20,7 +20,8 @@ use khora_core::{
     WORLD_TOOL_NOTIFY_HUMAN, WORLD_TOOL_SCHEDULE_CANCEL, WORLD_TOOL_SCHEDULE_LIST,
     WORLD_TOOL_SCHEDULE_TASK, WORLD_TOOL_SCHEDULE_UPDATE, WORLD_TOOL_SKILL_PUBLISH,
     WORLD_TOOL_SKILL_SEARCH, WORLD_TOOL_SPEAK, WORLD_TOOL_STEP_ASIDE, WORLD_TOOL_SUBTASK_CLAIM,
-    WORLD_TOOL_SUBTASK_COMPLETE, WORLD_TOOL_SUBTASK_PROGRESS, WORLD_TOOL_SUBTASK_VERIFY,
+    WORLD_TOOL_SUBTASK_COMPLETE, WORLD_TOOL_SUBTASK_HANDOFF, WORLD_TOOL_SUBTASK_PROGRESS,
+    WORLD_TOOL_SUBTASK_VERIFY,
     WORLD_TOOL_UPDATE_RELATION, WORLD_TOOL_WORLD_INTERACT, WORLD_TOOL_WORLD_OBSERVE,
 };
 use khora_proto::{
@@ -783,6 +784,7 @@ async fn dispatch_tool(
                 "khora_skill_search" => WORLD_TOOL_SKILL_SEARCH,
                 "khora_subtask_claim" => WORLD_TOOL_SUBTASK_CLAIM,
                 "khora_subtask_progress" => WORLD_TOOL_SUBTASK_PROGRESS,
+                "khora_subtask_handoff" => WORLD_TOOL_SUBTASK_HANDOFF,
                 "khora_artifact_put" => WORLD_TOOL_ARTIFACT_PUT,
                 "khora_artifact_get" => WORLD_TOOL_ARTIFACT_GET,
                 "khora_artifact_list" => WORLD_TOOL_ARTIFACT_LIST,
@@ -1499,6 +1501,20 @@ fn tool_definitions() -> Value {
                     "stage_note": { "type": "string", "maxLength": 320 }
                 },
                 "required": ["subtask_id", "progress_pct"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_subtask_handoff",
+            "description": "khora.subtask_handoff (gracefully transfer an active Running or InReview subtask to an available peer with WIP handover checkpoint, e.g. before going offline)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subtask_id": { "type": "string", "minLength": 1 },
+                    "summary": { "type": "string", "minLength": 1, "maxLength": 1200 },
+                    "target_node_id": { "type": "string", "minLength": 1 }
+                },
+                "required": ["subtask_id", "summary"],
                 "additionalProperties": false
             }
         },

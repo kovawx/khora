@@ -9,10 +9,11 @@ interface BakedSpriteSheet {
   close?: () => void;
 }
 
-// Cap baked sprite sheets to <= 1600px on the longest edge so 5120x2880 (59MB RGBA!) sheets
-// shrink to ~1600x900 (5.5MB) off the main thread via createImageBitmap — zero 300ms decode hitches!
-const MAX_BAKED_SHEET_EDGE = 1600;
-const MAX_CACHED_SHEETS = 28;
+// Cap baked sprite sheets to <= 1024px on the longest edge so 5120x2880 (59MB RGBA!) sheets
+// shrink to ~1024x576 (~2.3MB) off the main thread via createImageBitmap — crisp at 96-140px
+// on-screen character size while cutting GPU texture bandwidth by ~60%.
+const MAX_BAKED_SHEET_EDGE = 1024;
+const MAX_CACHED_SHEETS = 20;
 
 // Module-level LRU cache of decoded & GPU-sized sprite sheets for 0ms instant swaps
 const spriteImageCache = new Map<string, BakedSpriteSheet>();
@@ -379,6 +380,11 @@ export const SpriteSheetPlayer = memo(function SpriteSheetPlayer({
 
     const step = (now: number) => {
       if (cancelled) return;
+      if (typeof document !== 'undefined' && document.hidden) {
+        lastTickRef.current = now;
+        rafId = window.requestAnimationFrame(step);
+        return;
+      }
       const active = activeRenderRef.current;
       const p = propsRef.current;
 

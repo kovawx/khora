@@ -352,12 +352,12 @@ pub struct OffboardResPayload {
 }
 
 /// Hub-to-node live control frame (`op=107`, `OpCode::NodeControl`) for hot policy sync,
-/// on-demand memory sync, and idle-safe binary/source self-upgrade commands.
+/// on-demand memory sync, idle-safe self-upgrade, and real-time turn cancellation/recovery.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeControlPayload {
     pub node_id: String,
     pub command_id: String,
-    /// `"upgrade"` | `"config_sync"` | `"sync_now"`
+    /// `"upgrade"` | `"config_sync"` | `"sync_now"` | `"cancel_turn"` | `"recover_turn"`
     pub action: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub target_version: Option<String>,
@@ -373,6 +373,12 @@ pub struct NodeControlPayload {
     pub force: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub adapter_policy: Option<AdapterPolicy>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_turn_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_request_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_progress_seq: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

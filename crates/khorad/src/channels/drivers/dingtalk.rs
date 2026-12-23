@@ -365,6 +365,14 @@ async fn handle_callback(
         st.messages_handled = st.messages_handled.saturating_add(1);
     });
 
+    let inbound_conversation_id = if conv_type == "2" && !conv_id.is_empty() {
+        Some(conv_id.clone())
+    } else if !sender_id.is_empty() {
+        Some(format!("dm:{sender_id}"))
+    } else {
+        None
+    };
+
     let inbound_msg = InboundMessage {
         channel_id: channel_id.clone(),
         provider: "dingtalk".to_string(),
@@ -374,6 +382,11 @@ async fn handle_callback(
         explicit_node_id: None,
         allowed_sender_ids: cfg.allowed_sender_ids.clone(),
         attachments,
+        conversation_id: inbound_conversation_id,
+        message_id: extracted.message_id,
+        reply_to_message_id: extracted.reply_to_message_id,
+        quoted_text: extracted.quoted_text,
+        quoted_sender: extracted.quoted_sender,
     };
 
     let sink = DingTalkReplySink {
@@ -489,14 +502,31 @@ impl ChannelReplySink for DingTalkReplySink {
         &'a mut self,
         seq: u64,
         reply: &'a InboundReply,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
         Box::pin(async move {
             if let Some(mut sess) = self.card_session.take() {
                 if finalize_ai_card(&self.http, &mut sess, seq, &reply.markdown)
                     .await
                     .is_ok()
                 {
-                    return;
+                    return Some(sess.out_track_id);
+                }
+                // Long-running turns may outlive the initial OAuth token; refresh once and retry.
+                if let Ok(fresh_tok) = fetch_dingtalk_access_token(
+                    &self.http,
+                    &self.cfg.client_id,
+                    &self.cfg.client_secret,
+                )
+                .await
+                {
+                    self.cached_token = Some(fresh_tok.clone());
+                    sess.access_token = fresh_tok;
+                    if finalize_ai_card(&self.http, &mut sess, seq.saturating_add(1), &reply.markdown)
+                        .await
+                        .is_ok()
+                    {
+                        return Some(sess.out_track_id);
+                    }
                 }
                 tracing::warn!(
                     channel_id = %self.channel_id,
@@ -504,13 +534,44 @@ impl ChannelReplySink for DingTalkReplySink {
                     "dingtalk_ai_card_finalize_failed_falling_back_to_session_webhook"
                 );
             }
-            let _ = reply_session_webhook(
+            if reply_session_webhook(
                 &self.http,
                 &self.session_webhook,
                 &reply.title,
                 &reply.markdown,
             )
-            .await;
+            .await
+            .is_ok()
+            {
+                return None;
+            }
+            // Tier-3 guaranteed delivery: if sessionWebhook expired during a long engineering turn,
+            // fall back to DingTalk Enterprise Bot OpenAPI proactive send (`oToMessages` / `groupMessages`).
+            if let (Some(ct), Some(target)) =
+                (self.chat_type.as_deref(), self.chat_target.as_deref())
+            {
+                match send_dingtalk_openapi_markdown(
+                    &self.http,
+                    &self.cfg.client_id,
+                    &self.cfg.client_secret,
+                    ct,
+                    target,
+                    &reply.title,
+                    &reply.markdown,
+                )
+                .await
+                {
+                    Ok(msg_key) => return msg_key,
+                    Err(err) => {
+                        tracing::warn!(
+                            channel_id = %self.channel_id,
+                            error = %err,
+                            "dingtalk_tier3_openapi_fallback_failed"
+                        );
+                    }
+                }
+            }
+            None
         })
     }
 }
@@ -526,6 +587,10 @@ struct DingTalkInboundMedia {
 struct DingTalkExtractedInbound {
     text: String,
     media_items: Vec<DingTalkInboundMedia>,
+    message_id: Option<String>,
+    reply_to_message_id: Option<String>,
+    quoted_text: Option<String>,
+    quoted_sender: Option<String>,
 }
 
 fn extract_dingtalk_inbound(payload: &Value) -> DingTalkExtractedInbound {
@@ -683,9 +748,139 @@ fn extract_dingtalk_inbound(payload: &Value) -> DingTalkExtractedInbound {
         _ => {}
     }
 
+    let message_id = payload
+        .get("msgId")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    // Extract native DingTalk quote/reply metadata (supports top-level, `text.*`, and `content.*` shapes).
+    let text_obj = payload.get("text");
+    let replied_obj = payload
+        .get("repliedMsg")
+        .or_else(|| text_obj.and_then(|t| t.get("repliedMsg")))
+        .or_else(|| content_obj.and_then(|c| c.get("repliedMsg")))
+        .or_else(|| content_obj.and_then(|c| c.get("quoteMessage")));
+    let is_reply_flag = payload
+        .get("isReplyMsg")
+        .or_else(|| text_obj.and_then(|t| t.get("isReplyMsg")))
+        .or_else(|| content_obj.and_then(|c| c.get("isReplyMsg")))
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let reply_to_message_id = payload
+        .get("originalMsgId")
+        .or_else(|| text_obj.and_then(|t| t.get("originalMsgId")))
+        .or_else(|| content_obj.and_then(|c| c.get("originalMsgId")))
+        .or_else(|| replied_obj.and_then(|r| r.get("msgId")))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            if is_reply_flag {
+                Some("reply_unknown".to_string())
+            } else {
+                None
+            }
+        });
+    let quoted_sender = replied_obj
+        .and_then(|r| {
+            r.get("senderNick")
+                .or_else(|| r.get("senderStaffId"))
+                .or_else(|| r.get("senderId"))
+        })
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let mut quoted_parts: Vec<String> = Vec::new();
+    if let Some(robj) = replied_obj {
+        let rcontent = robj.get("content");
+        for candidate in [
+            rcontent.and_then(|c| c.get("text")),
+            rcontent.and_then(|c| c.get("title")),
+            rcontent.and_then(|c| c.get("content")),
+            robj.get("text").and_then(|t| t.get("content")),
+            robj.get("content").filter(|v| v.is_string()),
+        ] {
+            if let Some(s) = candidate
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                quoted_parts.push(s.to_string());
+                break;
+            }
+        }
+        if let Some(rich) = rcontent
+            .and_then(|c| c.get("richText"))
+            .and_then(Value::as_array)
+        {
+            for item in rich {
+                if let Some(seg) = item
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    quoted_parts.push(seg.to_string());
+                }
+                if let Some(code) = item
+                    .get("downloadCode")
+                    .or_else(|| item.get("pictureDownloadCode"))
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    media_items.push(DingTalkInboundMedia {
+                        download_code: code.to_string(),
+                        kind: "image".to_string(),
+                        filename: None,
+                    });
+                }
+            }
+        }
+        if let Some(code) = rcontent
+            .and_then(|c| c.get("downloadCode").or_else(|| c.get("pictureDownloadCode")))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let rtype = robj
+                .get("msgType")
+                .or_else(|| robj.get("msgtype"))
+                .and_then(Value::as_str)
+                .unwrap_or("picture")
+                .to_ascii_lowercase();
+            media_items.push(DingTalkInboundMedia {
+                download_code: code.to_string(),
+                kind: if rtype == "file" {
+                    "file".to_string()
+                } else {
+                    "image".to_string()
+                },
+                filename: rcontent
+                    .and_then(|c| c.get("fileName"))
+                    .and_then(Value::as_str)
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+            });
+        }
+    }
+    let quoted_text = if quoted_parts.is_empty() {
+        None
+    } else {
+        Some(quoted_parts.join(" ").trim().to_string())
+    };
+
     DingTalkExtractedInbound {
         text: text_parts.join(" ").trim().to_string(),
         media_items,
+        message_id,
+        reply_to_message_id,
+        quoted_text,
+        quoted_sender,
     }
 }
 
@@ -1186,6 +1381,65 @@ pub async fn send_dingtalk_proactive_markdown(
     }
 }
 
+async fn send_dingtalk_openapi_markdown(
+    http: &reqwest::Client,
+    app_key: &str,
+    app_secret: &str,
+    chat_type: &str,
+    chat_target: &str,
+    title: &str,
+    markdown: &str,
+) -> Result<Option<String>, String> {
+    let token = fetch_dingtalk_access_token(http, app_key, app_secret).await?;
+    let msg_param = json!({
+        "title": title,
+        "text": markdown,
+    })
+    .to_string();
+    let (send_url, body) = if chat_type == "group" {
+        (
+            DINGTALK_GROUP_SEND_URL,
+            json!({
+                "robotCode": app_key.trim(),
+                "openConversationId": chat_target.trim(),
+                "msgKey": "sampleMarkdown",
+                "msgParam": msg_param,
+            }),
+        )
+    } else {
+        (
+            DINGTALK_OTO_SEND_URL,
+            json!({
+                "robotCode": app_key.trim(),
+                "userIds": [chat_target.trim()],
+                "msgKey": "sampleMarkdown",
+                "msgParam": msg_param,
+            }),
+        )
+    };
+    let resp = http
+        .post(send_url)
+        .header("x-acs-dingtalk-access-token", &token)
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| format!("openapi_send_error: {e}"))?;
+    let code = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    if !(200..300).contains(&code) {
+        let snippet: String = text.trim().chars().take(160).collect();
+        return Err(format!("openapi_send_http_{code}: {snippet}"));
+    }
+    let key = serde_json::from_str::<Value>(&text).ok().and_then(|v| {
+        v.get("processQueryKey")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+    });
+    Ok(key)
+}
+
 async fn reply_session_webhook(
     http: &reqwest::Client,
     session_webhook: &str,
@@ -1258,5 +1512,35 @@ mod tests {
         assert_eq!(e3.media_items.len(), 1);
         assert_eq!(e3.media_items[0].kind, "file");
         assert_eq!(e3.media_items[0].filename.as_deref(), Some("debug.log"));
+    }
+
+    #[test]
+    fn extract_dingtalk_inbound_handles_quote_reply_payload() {
+        let quoted = json!({
+            "msgId": "msg_cur_99",
+            "msgtype": "text",
+            "text": {
+                "content": "please check nginx too",
+                "isReplyMsg": true,
+                "originalMsgId": "msg_orig_42",
+                "repliedMsg": {
+                    "msgId": "msg_orig_42",
+                    "msgType": "text",
+                    "senderNick": "Bot",
+                    "content": {
+                        "text": "Service upgraded to v0.2.0 on host-a"
+                    }
+                }
+            }
+        });
+        let ex = extract_dingtalk_inbound(&quoted);
+        assert_eq!(ex.message_id.as_deref(), Some("msg_cur_99"));
+        assert_eq!(ex.reply_to_message_id.as_deref(), Some("msg_orig_42"));
+        assert_eq!(ex.quoted_sender.as_deref(), Some("Bot"));
+        assert_eq!(
+            ex.quoted_text.as_deref(),
+            Some("Service upgraded to v0.2.0 on host-a")
+        );
+        assert_eq!(ex.text, "please check nginx too");
     }
 }

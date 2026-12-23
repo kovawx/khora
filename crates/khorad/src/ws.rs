@@ -423,7 +423,12 @@ fn process_node_frame(
                         status_code: 0,
                     },
                 ),
-                Err(err) => Err(err),
+                Err(err) => {
+                    if err == ErrCode::InvalidPayload {
+                        state.maybe_send_zombie_turn_cancel(active_id, &turn_id, now_ts);
+                    }
+                    Err(err)
+                }
             }
         }
         OpCode::TurnDone => {
@@ -443,12 +448,20 @@ fn process_node_frame(
                 }
             };
             let turn_id = done.turn_id.clone();
+            let done_output = done.output.clone();
             match state
                 .engine()
                 .handle_turn_done_with_flows(active_id, done, now_ts)
             {
                 Ok(flow_dispatches) => {
                     state.forward_handoffs(&flow_dispatches);
+                    crate::channels::inbound::maybe_deliver_recovered_channel_reply(
+                        &state,
+                        active_id,
+                        &turn_id,
+                        &done_output,
+                        now_ts,
+                    );
                     let _ = state.check_daily_cost_guardrail(now_ts);
                     state.build_envelope(
                         OpCode::Ack,

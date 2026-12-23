@@ -600,6 +600,25 @@ pub fn spawn_maintenance_loop(state: Arc<HubState>, cfg: MaintenanceConfig) -> J
                     );
                 }
             }
+            let swept_im = crate::channels::inbound::sweep_orphaned_channel_replies(&state, now_ts);
+            if swept_im > 0 {
+                tracing::info!(swept_im, "maintenance_orphaned_channel_replies_swept");
+            }
+            for drained in state.engine().collect_newly_completed_drains(now_ts) {
+                state.emit_webhook_event(
+                    "node_drain_completed",
+                    format!("Node {} handover complete", drained.node_id),
+                    format!(
+                        "Node `{}` finished handing off all active subtasks (reason: `{}`) and is now safe to go offline.",
+                        drained.node_id, drained.reason
+                    ),
+                    serde_json::json!({
+                        "node_id": drained.node_id,
+                        "from_node_id": drained.node_id,
+                        "reason": drained.reason,
+                    }),
+                );
+            }
             if cfg.turn_stall_alert_sec > 0 {
                 match state.sweep_execution_stalls(now_ts) {
                     Ok(alerted) if alerted > 0 => {

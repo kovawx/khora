@@ -2283,12 +2283,20 @@ export function ShelterSanctuary({
     }
   }, [activeNodes, actorAssignments, bounds]);
 
-  // 60 FPS requestAnimationFrame loop: updates DOM transforms directly + animated Elevator Cabin
+  // 60 FPS requestAnimationFrame loop: updates DOM transforms ONLY when coordinates change
+  // and suspends automatically when the browser tab is hidden (eliminates idle GPU/CPU burn).
   useEffect(() => {
     let rafId = 0;
     let prevTs = performance.now();
+    const lastActorTransform = new Map<string, string>();
+    let lastCabinTransform = '';
 
     const step = (now: number) => {
+      if (typeof document !== 'undefined' && document.hidden) {
+        prevTs = now;
+        rafId = window.requestAnimationFrame(step);
+        return;
+      }
       const dtMs = Math.min(48, Math.max(0, now - prevTs));
       const dtSec = dtMs / 1000;
       prevTs = now;
@@ -2397,16 +2405,20 @@ export function ShelterSanctuary({
           }
         }
 
-        // Apply 60fps transform directly to actor DOM element
+        // Apply transform ONLY when actor position actually changed (zero idle style invalidation)
         const domEl = actorDomRefs.current.get(nodeId);
         if (domEl) {
           const rx = isBeingDragged ? dragRef.current!.worldX : m.x;
           const ry = isBeingDragged ? dragRef.current!.worldY : m.y;
-          domEl.style.transform = `translate3d(${rx.toFixed(1)}px, ${ry.toFixed(1)}px, 0)`;
+          const nextTf = `translate3d(${rx.toFixed(1)}px, ${ry.toFixed(1)}px, 0)`;
+          if (lastActorTransform.get(nodeId) !== nextTf) {
+            lastActorTransform.set(nodeId, nextTf);
+            domEl.style.transform = nextTf;
+          }
         }
       }
 
-      // Smoothly move illuminated Elevator Cabin
+      // Smoothly move illuminated Elevator Cabin (skip DOM writes when stationary)
       const curCabinY = elevatorCabinGroundYRef.current;
       const desiredCabinY =
         elevatorTargetGroundY !== null ? elevatorTargetGroundY : curCabinY;
@@ -2424,7 +2436,11 @@ export function ShelterSanctuary({
 
       if (elevatorCabinRef.current) {
         const cabinTop = nextCabinY - bounds.roofH - ELEVATOR_CABIN_H;
-        elevatorCabinRef.current.style.transform = `translate3d(0, ${cabinTop.toFixed(1)}px, 0)`;
+        const nextCabinTf = `translate3d(0, ${cabinTop.toFixed(1)}px, 0)`;
+        if (lastCabinTransform !== nextCabinTf) {
+          lastCabinTransform = nextCabinTf;
+          elevatorCabinRef.current.style.transform = nextCabinTf;
+        }
       }
       if (elevatorDirRef.current && elevatorDirRef.current.textContent !== dirSymbol) {
         elevatorDirRef.current.textContent = dirSymbol;

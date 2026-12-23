@@ -42,7 +42,10 @@ use crate::execution::{
     TurnRecoveryAuditRecord, TurnRecoveryConfirmation, TurnRecoveryResult,
 };
 use crate::flow_router::FlowRouter;
-use crate::node_registry::{NodeRecord, NodeRegistry, PendingTurn, SuspendedTurn};
+use crate::node_registry::{
+    NodeRecord, NodeRegistry, PendingTurn, SuspendedTurn, compact_tool_exec_delta,
+    compact_turn_phases,
+};
 use crate::reliability::{
     DISPATCH_KEYS_EXT_KEY, DispatchDeliveryStatus, DispatchKeyRecord, IN_FLIGHT_TURNS_EXT_KEY,
     IdempotentDispatchOutcome, NodeReconcileReport, NodeReconcileRequest, PersistedInFlightTurn,
@@ -65,6 +68,16 @@ use crate::{ToolGateDecision, collect_triggered_hints, evaluate_tool_gate};
 
 /// Default node heartbeat interval advertised in `op=102`.
 pub const DEFAULT_HEARTBEAT_INTERVAL_SEC: u32 = 30;
+
+/// Default disconnect grace window (seconds) during which an `Offline` node's in-flight `Running`
+/// or `InReview` subtasks are preserved for seamless reconnect reconciliation instead of being
+/// prematurely reassigned to another node (10 minutes).
+pub const DEFAULT_DISCONNECT_REASSIGN_GRACE_SEC: i64 = 600;
+
+/// Default owner-affinity wait window (seconds) before a `Ready` subtask whose pre-assigned
+/// owner is currently `Busy` on another turn is dynamically rebalanced (work-stolen) to an
+/// idle, capability-matched peer in the same space (2 minutes).
+pub const DEFAULT_BUSY_OWNER_WORK_STEAL_SEC: i64 = 120;
 
 /// Reserved actor identifier for engine-level System One (JEV) usage & cost telemetry.
 /// Never registered as an Agent node in `NodeRegistry`.
@@ -265,6 +278,7 @@ pub const WORLD_TOOL_SKILL_PUBLISH: &str = "khora.skill_publish";
 pub const WORLD_TOOL_SKILL_SEARCH: &str = "khora.skill_search";
 pub const WORLD_TOOL_SUBTASK_CLAIM: &str = "khora.subtask_claim";
 pub const WORLD_TOOL_SUBTASK_PROGRESS: &str = "khora.subtask_progress";
+pub const WORLD_TOOL_SUBTASK_HANDOFF: &str = "khora.subtask_handoff";
 pub const WORLD_TOOL_ARTIFACT_PUT: &str = "khora.artifact_put";
 pub const WORLD_TOOL_ARTIFACT_GET: &str = "khora.artifact_get";
 pub const WORLD_TOOL_ARTIFACT_LIST: &str = "khora.artifact_list";
@@ -292,6 +306,52 @@ pub const WORLD_WEBHOOKS_EXT_NS: &str = "world.webhooks";
 /// Neutral ext-store namespace storing optional mid-execution subtask progress checkpoints
 /// (`world.subtask_progress/<subtask_id>` -> `{ progress_pct, stage_note, history }`).
 pub const WORLD_SUBTASK_PROGRESS_EXT_NS: &str = "world.subtask_progress";
+/// Neutral ext-store namespace persisting planned graceful-drain state per node
+/// (`world.node_drain/<node_id>` -> [`NodeDrainState`]).
+pub const WORLD_NODE_DRAIN_EXT_NS: &str = "world.node_drain";
+/// Default handover deadline (seconds) before a draining node's remaining running subtasks are
+/// force-rebalanced to available peers even if the node has not yet called `khora_subtask_handoff`.
+pub const DEFAULT_DRAIN_DEADLINE_SEC: i64 = 600;
+/// Minimum offline duration (seconds) after which a drained node reconnecting (e.g. next morning)
+/// automatically clears its drain flag and resumes normal scheduling.
+pub const DEFAULT_DRAIN_AUTO_RESUME_OFFLINE_SEC: i64 = 600;
+/// Dispatch-weight threshold at or below which a node is treated as a lightweight/passive
+/// assistant (e.g. chat/triage/summary) and excluded from automatic Goal subtask/review
+/// assignment whenever standard/primary teammates (`weight > 50`) exist in the space.
+pub const PASSIVE_DISPATCH_WEIGHT_MAX: u16 = 50;
+/// Freshness window (seconds) during which an online owner's `khora_subtask_progress` heartbeat
+/// proves local work is still actively progressing (e.g. after a Hub restart cleared in-memory
+/// `active_turns`), suppressing false `recovered_orphaned_running_subtask` re-dispatch loops.
+pub const DEFAULT_SUBTASK_PROGRESS_LEASE_SEC: i64 = 300;
+
+/// Persistent graceful-drain metadata stored per node under `world.node_drain/<node_id>`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NodeDrainState {
+    pub node_id: String,
+    pub draining: bool,
+    #[serde(default)]
+    pub reason: String,
+    #[serde(default)]
+    pub requested_by: String,
+    pub started_at: i64,
+    pub deadline_ts: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub offline_since: Option<i64>,
+    #[serde(default)]
+    pub completed_notified: bool,
+}
+
+/// Summary returned by [`HubEngine::drain_node`].
+#[derive(Debug, Clone)]
+pub struct DrainNodeOutcome {
+    pub drain_state: NodeDrainState,
+    pub reassigned_subtask_ids: Vec<String>,
+    pub reassigned_verification_ids: Vec<String>,
+    pub active_subtask_ids: Vec<String>,
+    pub handover_signal_dispatched: bool,
+    pub immediately_drained: bool,
+    pub dispatches: Vec<DispatchInstruction>,
+}
 
 /// Operator / Kanban board patch payload for reassigning or resetting a Goal subtask.
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -3076,46 +3136,132 @@ impl HubEngine {
                 // its owner (e.g., after a hub restart, node disconnect/block, or turn ending
                 // without calling khora_subtask_complete) for >= 90s, recover it back to Ready so
                 // the DAG never deadlocks indefinitely.
-                if st.status == SubtaskStatus::Running && now_ts.saturating_sub(st.updated_at) >= 90
-                {
-                    let owner_alive_on_turn = st.owner_node_id.as_deref().is_some_and(|owner_id| {
-                        self.nodes
-                            .get_node(owner_id)
+                //
+                // CRITICAL ANTI-SPLIT-BRAIN PROTECTION:
+                // When the owner recently disconnected due to transient network/proxy instability
+                // (within `DEFAULT_DISCONNECT_REASSIGN_GRACE_SEC`, 10 min), its local process is
+                // very likely STILL executing the turn. Preserve `Running` + `owner_node_id` +
+                // `active_turn_id` so reconnect reconciliation (`reconcile_node_state`) seamlessly
+                // re-attaches the in-flight turn without stealing or duplicating work.
+                let owner_is_draining = st
+                    .owner_node_id
+                    .as_deref()
+                    .is_some_and(|oid| self.is_node_draining(oid));
+                let owner_drain_expired = st.owner_node_id.as_deref().is_some_and(|oid| {
+                    self.get_node_drain_state(oid)
+                        .is_some_and(|d| d.draining && now_ts >= d.deadline_ts)
+                });
+                let owner_in_disconnect_grace = st
+                    .owner_node_id
+                    .as_deref()
+                    .is_some_and(|oid| self.is_in_disconnect_grace_window(oid, now_ts));
+                let owner_has_fresh_progress_lease = !owner_is_draining
+                    && st.owner_node_id.as_deref().is_some_and(|oid| {
+                        let owner_online = self.nodes.get_node(oid).ok().flatten().is_some_and(|rec| {
+                            !matches!(
+                                rec.meta.lifecycle_state,
+                                LifecycleState::Offline
+                                    | LifecycleState::Blocked
+                                    | LifecycleState::Offboarded
+                            )
+                        });
+                        if !owner_online {
+                            return false;
+                        }
+                        self.get_ext_doc(WORLD_SUBTASK_PROGRESS_EXT_NS, &st.subtask_id)
                             .ok()
-                            .flatten()
-                            .is_some_and(|rec| {
-                                rec.meta.lifecycle_state == LifecycleState::Busy
-                                    && st.active_turn_id.as_deref().is_some_and(|tid| {
-                                        rec.active_turns.iter().any(|t| t.turn_id == tid)
-                                    })
+                            .is_some_and(|doc| {
+                                let actor_ok =
+                                    doc.data.get("actor_id").and_then(Value::as_str) == Some(oid);
+                                let prog_ts = doc
+                                    .data
+                                    .get("updated_at")
+                                    .and_then(Value::as_i64)
+                                    .unwrap_or(doc.updated_at);
+                                let pct = doc
+                                    .data
+                                    .get("progress_pct")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0);
+                                actor_ok
+                                    && pct < 100
+                                    && now_ts.saturating_sub(prog_ts)
+                                        <= DEFAULT_SUBTASK_PROGRESS_LEASE_SEC
                             })
                     });
-                    if !owner_alive_on_turn {
-                        let prev_owner = st.owner_node_id.clone();
-                        let owner_unhealthy = prev_owner.as_deref().is_some_and(|owner_id| {
+                let owner_online_idle_without_turn = st.owner_node_id.as_deref().is_some_and(|oid| {
+                    self.nodes.get_node(oid).ok().flatten().is_some_and(|rec| {
+                        matches!(
+                            rec.meta.lifecycle_state,
+                            LifecycleState::Idle | LifecycleState::Sleeping
+                        ) && st
+                            .active_turn_id
+                            .as_deref()
+                            .is_none_or(|tid| !rec.active_turns.iter().any(|t| t.turn_id == tid))
+                    })
+                });
+                if st.status == SubtaskStatus::Running
+                    && !owner_has_fresh_progress_lease
+                    && (owner_drain_expired
+                        || now_ts.saturating_sub(st.updated_at) >= 90
+                        || (owner_online_idle_without_turn
+                            && now_ts.saturating_sub(st.updated_at) >= 5))
+                {
+                    let owner_alive_on_turn = !owner_drain_expired
+                        && st.owner_node_id.as_deref().is_some_and(|owner_id| {
                             self.nodes
                                 .get_node(owner_id)
                                 .ok()
                                 .flatten()
-                                .is_none_or(|rec| {
-                                    !rec.schedulable
-                                        || matches!(
-                                            rec.meta.lifecycle_state,
-                                            LifecycleState::Offline
-                                                | LifecycleState::Blocked
-                                                | LifecycleState::Offboarded
-                                        )
-                                        || self.is_autonomous_budget_exhausted(owner_id, now_ts)
+                                .is_some_and(|rec| {
+                                    rec.meta.lifecycle_state == LifecycleState::Busy
+                                        && st.active_turn_id.as_deref().is_some_and(|tid| {
+                                            rec.active_turns.iter().any(|t| t.turn_id == tid)
+                                        })
                                 })
                         });
-                        if owner_unhealthy {
+                    if !owner_alive_on_turn && !owner_in_disconnect_grace {
+                        let prev_owner = st.owner_node_id.clone();
+                        let owner_unhealthy = owner_is_draining
+                            || prev_owner.as_deref().is_some_and(|owner_id| {
+                                self.nodes
+                                    .get_node(owner_id)
+                                    .ok()
+                                    .flatten()
+                                    .is_none_or(|rec| {
+                                        !rec.schedulable
+                                            || matches!(
+                                                rec.meta.lifecycle_state,
+                                                LifecycleState::Offline
+                                                    | LifecycleState::Blocked
+                                                    | LifecycleState::Offboarded
+                                            )
+                                            || self.is_autonomous_budget_exhausted(owner_id, now_ts)
+                                    })
+                            });
+                        // Sticky capability-pinned protection: if this subtask requires specific
+                        // platform/host capabilities (e.g. `["mac"]`) and no OTHER live capable
+                        // node exists, keep `owner_node_id` bound instead of mis-routing cross-OS.
+                        let can_reassign_elsewhere = if st.required_caps.is_empty() {
+                            true
+                        } else {
+                            self.has_other_capable_node(
+                                prev_owner.as_deref(),
+                                &st.required_caps,
+                                allow_wake,
+                            )
+                        };
+                        if owner_unhealthy && can_reassign_elsewhere {
                             st.owner_node_id = None;
                         }
                         st.status = SubtaskStatus::Ready;
                         st.active_turn_id = None;
                         st.last_feedback = Some(match prev_owner {
+                            Some(ref nid) if owner_unhealthy && can_reassign_elsewhere => format!(
+                                "recovered_orphaned_running_subtask: previous owner {nid} unavailable past disconnect grace window; reassigning"
+                            ),
                             Some(ref nid) if owner_unhealthy => format!(
-                                "recovered_orphaned_running_subtask: previous owner {nid} unavailable; reassigning"
+                                "recovered_orphaned_running_subtask: pinned owner {nid} offline past grace window; holding for capable node"
                             ),
                             Some(ref nid) => format!(
                                 "recovered_orphaned_running_subtask: no active turn on {nid} for >=90s; re-dispatching"
@@ -3128,10 +3274,7 @@ impl HubEngine {
                         let mut store = self.lock_memory()?;
                         store.upsert_subtask(st)?;
                     }
-                } else if st.status == SubtaskStatus::InReview
-                    && st.active_turn_id.is_some()
-                    && now_ts.saturating_sub(st.updated_at) >= 90
-                {
+                } else if st.status == SubtaskStatus::InReview && st.active_turn_id.is_some() {
                     let verifier_alive_on_turn =
                         st.verifier_node_id.as_deref().is_some_and(|vid| {
                             self.nodes.get_node(vid).ok().flatten().is_some_and(|rec| {
@@ -3145,7 +3288,26 @@ impl HubEngine {
                                 })
                             })
                         });
-                    if !verifier_alive_on_turn {
+                    let verifier_in_disconnect_grace = st
+                        .verifier_node_id
+                        .as_deref()
+                        .is_some_and(|vid| self.is_in_disconnect_grace_window(vid, now_ts));
+                    let verifier_back_idle_without_turn =
+                        st.verifier_node_id.as_deref().is_some_and(|vid| {
+                            self.nodes.get_node(vid).ok().flatten().is_some_and(|rec| {
+                                matches!(
+                                    rec.meta.lifecycle_state,
+                                    LifecycleState::Idle | LifecycleState::Sleeping
+                                ) && st.active_turn_id.as_deref().is_some_and(|tid| {
+                                    !rec.active_turns.iter().any(|t| t.turn_id == tid)
+                                })
+                            })
+                        });
+                    if !verifier_alive_on_turn
+                        && !verifier_in_disconnect_grace
+                        && (now_ts.saturating_sub(st.updated_at) >= 90
+                            || verifier_back_idle_without_turn)
+                    {
                         st.active_turn_id = None;
                         st.updated_at = now_ts;
                         let mut store = self.lock_memory()?;
@@ -3183,6 +3345,7 @@ impl HubEngine {
                 if st.status == SubtaskStatus::InReview
                     && st.active_turn_id.is_none()
                     && let Some(ref verifier) = st.verifier_node_id
+                    && !self.is_node_draining(verifier)
                     && self.nodes.is_node_free_for_goal_turn(verifier, allow_wake)
                     && let Ok(dispatch) =
                         self.dispatch_subtask_verification(goal, st, verifier, now_ts)
@@ -3259,33 +3422,113 @@ impl HubEngine {
                     // No node currently satisfies hard `required_caps`; keep Ready without misrouting.
                     continue;
                 }
-                if let Some(ref owner) = st.owner_node_id {
+                if let Some(ref owner) = st.owner_node_id.clone() {
                     if !self.nodes.is_node_free_for_goal_turn(owner, allow_wake) {
-                        // Owner is currently Busy or unavailable; wait cleanly in `Ready`
-                        // without stacking stale turns onto its serial queue.
-                        continue;
+                        // Owner is currently Busy or unavailable. If the owner is actively Busy on
+                        // another turn and this Ready subtask has waited past the owner-affinity
+                        // grace window, rebalance (work-steal) to an idle, capability-matched peer
+                        // of compatible dispatch tier so primary teammates do not sit idle.
+                        let owner_is_busy = self
+                            .nodes
+                            .get_node(owner)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|rec| rec.meta.lifecycle_state == LifecycleState::Busy);
+                        let waited_enough = now_ts.saturating_sub(st.updated_at)
+                            >= DEFAULT_BUSY_OWNER_WORK_STEAL_SEC;
+                        let mut rebalanced = false;
+                        if owner_is_busy && st.active_turn_id.is_none() && waited_enough {
+                            let owner_weight = self.node_dispatch_weight(owner);
+                            if let Some((alt_owner, _)) = self
+                                .select_best_owner_and_verifier_with_caps(
+                                    &st.space_id,
+                                    &st.content,
+                                    Some(owner),
+                                    &st.required_caps,
+                                    now_ts,
+                                )
+                            {
+                                let alt_is_idle = self
+                                    .nodes
+                                    .get_node(&alt_owner)
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|rec| {
+                                        rec.meta.lifecycle_state == LifecycleState::Idle
+                                            && rec.schedulable
+                                            && rec.active_turns.is_empty()
+                                    });
+                                let alt_weight = self.node_dispatch_weight(&alt_owner);
+                                let tier_ok =
+                                    alt_weight > 50 && (owner_weight < 130 || alt_weight >= 130);
+                                if alt_is_idle && tier_ok {
+                                    let prev_owner = owner.clone();
+                                    st.owner_node_id = Some(alt_owner.clone());
+                                    if st.verifier_node_id.as_deref() == Some(alt_owner.as_str()) {
+                                        st.verifier_node_id = Some(prev_owner.clone());
+                                    }
+                                    st.updated_at = now_ts;
+                                    let _ = self.append_event_log(&EventLogRecord {
+                                        event_id: self.next_event_id(),
+                                        space_id: Some(st.space_id.clone()),
+                                        actor_id: WORLD_RULE_ACTOR_ID.to_string(),
+                                        op: OpCode::WorldStimulus,
+                                        payload: json!({
+                                            "trajectory_kind": "self_organize_rebalance",
+                                            "goal_id": goal.goal_id,
+                                            "subtask_id": st.subtask_id,
+                                            "from_owner_node_id": prev_owner,
+                                            "owner_node_id": alt_owner,
+                                            "verifier_node_id": st.verifier_node_id,
+                                            "required_caps": st.required_caps,
+                                            "reason": "owner_busy_peer_idle",
+                                        }),
+                                        ts: now_ts,
+                                    });
+                                    rebalanced = true;
+                                }
+                            }
+                        }
+                        if !rebalanced {
+                            // Wait cleanly in `Ready` without stacking stale turns onto a serial queue.
+                            continue;
+                        }
                     }
                 } else {
-                    // Auto-route fallback: only dispatch if at least one space member is free.
+                    // Auto-route fallback: only dispatch if at least one eligible non-draining
+                    // space member is free, NEVER falling back onto lightweight/passive teammates
+                    // (`dispatch_weight <= PASSIVE_DISPATCH_WEIGHT_MAX`) when primary workers exist.
                     let any_free = self
                         .spaces
                         .get_space(&st.space_id)
                         .ok()
                         .flatten()
                         .is_some_and(|sp| {
-                            if sp.space_type == SpaceType::GlobalPublic && sp.member_ids.is_empty()
+                            let members: Vec<String> = if sp.space_type == SpaceType::GlobalPublic
+                                && sp.member_ids.is_empty()
                             {
-                                self.list_nodes().ok().is_some_and(|ns| {
-                                    ns.iter().any(|n| {
-                                        self.nodes
-                                            .is_node_free_for_goal_turn(&n.node_id, allow_wake)
-                                    })
-                                })
+                                self.list_nodes()
+                                    .ok()
+                                    .into_iter()
+                                    .flatten()
+                                    .map(|n| n.node_id)
+                                    .collect()
                             } else {
                                 sp.member_ids
-                                    .iter()
-                                    .any(|m| self.nodes.is_node_free_for_goal_turn(m, allow_wake))
-                            }
+                            };
+                            let has_primary = members.iter().any(|m| {
+                                self.node_dispatch_weight(m) > PASSIVE_DISPATCH_WEIGHT_MAX
+                                    && self.nodes.get_node(m).ok().flatten().is_some_and(|rec| {
+                                        rec.meta.lifecycle_state != LifecycleState::Offboarded
+                                    })
+                            });
+                            members.iter().any(|m| {
+                                !self.is_node_draining(m)
+                                    && (!has_primary
+                                        || self.node_dispatch_weight(m)
+                                            > PASSIVE_DISPATCH_WEIGHT_MAX)
+                                    && self.nodes.is_node_free_for_goal_turn(m, allow_wake)
+                            })
                         });
                     if !any_free {
                         continue;
@@ -3303,6 +3546,7 @@ impl HubEngine {
                     "last_feedback": st.last_feedback,
                     "complete_tool": WORLD_TOOL_SUBTASK_COMPLETE,
                     "artifact_tool": WORLD_TOOL_ARTIFACT_PUT,
+                    "delivery_policy": "Keep source code changes and diffs in Git branches/commits; use khora_artifact_put only for concise summaries, acceptance checklists, and verification evidence (avoid uploading raw source files or multi-part patch dumps).",
                 })
                 .to_string();
                 let req = ClientInputPayload {
@@ -5692,7 +5936,7 @@ impl HubEngine {
                                 "detail": format!("artifact_id={aid} · {size_b} B"),
                             }));
                         }
-                        "self_organize_assign" => {
+                        "self_organize_assign" | "self_organize_rebalance" => {
                             let owner = ev
                                 .payload
                                 .get("owner_node_id")
@@ -6173,12 +6417,33 @@ impl HubEngine {
             }
         }
 
+        // Protect lightweight/passive teammates (`dispatch_weight <= PASSIVE_DISPATCH_WEIGHT_MAX`,
+        // e.g. chat/summary helpers) from receiving heavy Goal subtasks whenever the space has at
+        // least one non-offboarded standard/primary worker (`weight > PASSIVE_DISPATCH_WEIGHT_MAX`)
+        // matching `required_caps` — even if all primary workers are currently Busy/Draining/Offline.
+        // Subtasks will wait cleanly in `Ready` until a primary worker becomes free.
+        let space_has_primary_worker = candidates_ids.iter().any(|nid| {
+            exclude_node_id != Some(nid.as_str())
+                && self.node_dispatch_weight(nid) > PASSIVE_DISPATCH_WEIGHT_MAX
+                && self.nodes.get_node(nid).ok().flatten().is_some_and(|rec| {
+                    rec.meta.lifecycle_state != LifecycleState::Offboarded
+                        && Self::node_satisfies_required_caps(&rec, required_caps)
+                })
+        });
+
         let mut scored: Vec<(String, f64, f64, i64, bool)> = Vec::new();
         for nid in candidates_ids {
             if exclude_node_id == Some(nid.as_str()) {
                 continue;
             }
+            if self.is_node_draining(&nid) {
+                continue;
+            }
             if self.is_autonomous_budget_exhausted(&nid, now_ts) {
+                continue;
+            }
+            let weight = self.node_dispatch_weight(&nid);
+            if space_has_primary_worker && weight <= PASSIVE_DISPATCH_WEIGHT_MAX {
                 continue;
             }
             let Ok(Some(rec)) = self.nodes.get_node(&nid) else {
@@ -6230,7 +6495,6 @@ impl HubEngine {
                 1.0
             };
             let energy_score = f64::from(rec.meta.metrics.get("energy").copied().unwrap_or(0.6));
-            let weight = self.node_dispatch_weight(&nid);
             let weight_bonus = if weight == 0 {
                 -50.0
             } else {
@@ -6292,27 +6556,52 @@ impl HubEngine {
                 space.member_ids
             };
 
+        let space_has_primary_verifier = candidate_ids.iter().any(|nid| {
+            nid != exclude_node_id
+                && self.node_dispatch_weight(nid) > PASSIVE_DISPATCH_WEIGHT_MAX
+                && self.nodes.get_node(nid).ok().flatten().is_some_and(|rec| {
+                    rec.meta.lifecycle_state != LifecycleState::Offboarded
+                })
+        });
+
         let mut scored: Vec<(String, f64)> = Vec::new();
         for nid in candidate_ids {
             if nid == exclude_node_id || self.is_autonomous_budget_exhausted(&nid, now_ts) {
                 continue;
             }
+            let weight = self.node_dispatch_weight(&nid);
+            if space_has_primary_verifier && weight <= PASSIVE_DISPATCH_WEIGHT_MAX {
+                continue;
+            }
             let Ok(Some(rec)) = self.nodes.get_node(&nid) else {
                 continue;
             };
+            let draining = self.is_node_draining(&nid);
             let state_score = match rec.meta.lifecycle_state {
-                LifecycleState::Idle if rec.schedulable => 3.0,
+                LifecycleState::Idle if rec.schedulable && !draining => 3.0,
                 LifecycleState::Sleeping
-                    if rec.quota_ratio > 0.0
+                    if !draining
+                        && rec.quota_ratio > 0.0
                         && rec.meta.reason_code != ReasonCode::QuotaExhausted =>
                 {
                     2.0
                 }
                 LifecycleState::Busy
-                    if rec.quota_ratio > 0.0
+                    if !draining
+                        && rec.quota_ratio > 0.0
                         && rec.meta.reason_code != ReasonCode::QuotaExhausted =>
                 {
                     1.0
+                }
+                // If the only distinct primary peer is temporarily Offline/Draining (e.g. Mac
+                // off-shift until evening), still bind it so the subtask waits cleanly in InReview
+                // rather than dumping engineering verification onto a passive helper or self-review.
+                LifecycleState::Offline | LifecycleState::Idle | LifecycleState::Busy
+                    if space_has_primary_verifier
+                        && weight > PASSIVE_DISPATCH_WEIGHT_MAX
+                        && rec.meta.lifecycle_state != LifecycleState::Offboarded =>
+                {
+                    0.2
                 }
                 _ => continue,
             };
@@ -6321,7 +6610,6 @@ impl HubEngine {
             } else {
                 1.0
             };
-            let weight = self.node_dispatch_weight(&nid);
             let weight_bonus = if weight == 0 {
                 -50.0
             } else {
@@ -6384,6 +6672,16 @@ impl HubEngine {
             })
             .collect();
 
+        let parallel_primary_count = team_roster
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.get("role_tier").and_then(Value::as_str),
+                    Some("primary" | "standard")
+                )
+            })
+            .count();
+
         let prompt = json!({
             "kind": "goal_plan",
             "goal_id": goal.goal_id,
@@ -6391,9 +6689,10 @@ impl HubEngine {
             "objective": goal.objective,
             "acceptance_criteria": goal.acceptance_criteria,
             "team_roster": team_roster,
+            "parallel_primary_count": parallel_primary_count,
             "add_subtask_tool": WORLD_TOOL_GOAL_ADD_SUBTASK,
             "artifact_tool": WORLD_TOOL_ARTIFACT_PUT,
-            "instructions": "You are the Planner for this unattended goal. Decompose the objective into 2-3 executable DAG subtasks with clear depends_on edges, then call khora_goal_add_subtask for each (owner_node_id may stay empty for engine self-organization; prefer assigning core development and verification subtasks to higher dispatch_weight primary teammates and avoid assigning heavy subtasks to light/passive teammates unless explicitly needed; for key deliverables prefer a distinct verifier_node_id and khora_artifact_put). End the turn after planning; the engine will advance the DAG automatically.",
+            "instructions": "You are the Planner for this unattended goal. Maximize safe parallel execution across available primary/standard teammates (see parallel_primary_count in team_roster): decompose independent modules, platform tracks, or implementation + independent test-harness preparation into concurrent DAG branches (2-6 modular subtasks, never bundle multiple independent deliverables into one monolithic serial subtask). Add depends_on edges ONLY for genuine hard code/build/integration dependencies. Leave owner_node_id empty for engine self-organization and dynamic load-balancing unless a subtask truly requires a host-specific capability (declare required_caps explicitly). Avoid assigning heavy subtasks to light/passive teammates unless explicitly needed; prefer a distinct verifier_node_id for cross-verification. Keep source code in Git branches/commits and use khora_artifact_put only for concise summaries and verification evidence. End the turn after planning; the engine will advance the DAG automatically.",
         })
         .to_string();
 
@@ -6463,7 +6762,7 @@ impl HubEngine {
         stage_note: String,
         now_ts: i64,
     ) -> Result<Value, ErrCode> {
-        let st = {
+        let mut st = {
             let store = self.lock_memory()?;
             store
                 .get_subtask(subtask_id)?
@@ -6507,6 +6806,21 @@ impl HubEngine {
             payload.clone(),
             now_ts,
         )?;
+        // Refresh subtask heartbeat timestamp (and re-assert Running if an owner reports live
+        // local progress after a Hub restart prematurely flipped it back to Ready).
+        let is_owner_progress = st.owner_node_id.as_deref() == Some(actor_id);
+        let is_verifier_progress = st.verifier_node_id.as_deref() == Some(actor_id);
+        if (is_owner_progress && matches!(st.status, SubtaskStatus::Running | SubtaskStatus::Ready))
+            || (is_verifier_progress && st.status == SubtaskStatus::InReview)
+        {
+            if is_owner_progress && st.status == SubtaskStatus::Ready && clamped_pct < 100 {
+                st.status = SubtaskStatus::Running;
+            }
+            st.updated_at = now_ts;
+            if let Ok(mut store) = self.lock_memory() {
+                let _ = store.upsert_subtask(&st);
+            }
+        }
         let _ = self.append_event_log(&EventLogRecord {
             event_id: self.next_event_id(),
             space_id: Some(st.space_id),
@@ -8086,6 +8400,23 @@ impl HubEngine {
         };
         outcome.welcome.security_policy = Some(effective_policy);
         self.persist_node_by_id(&outcome.welcome.node_id, now_ts)?;
+        if let Some(drain) = self.get_node_drain_state(&outcome.welcome.node_id)
+            && drain.draining
+        {
+            let offline_long_enough = drain.offline_since.is_some_and(|off_ts| {
+                now_ts.saturating_sub(off_ts) >= DEFAULT_DRAIN_AUTO_RESUME_OFFLINE_SEC
+            });
+            if offline_long_enough || now_ts >= drain.deadline_ts {
+                let _ = self.delete_ext_doc(WORLD_NODE_DRAIN_EXT_NS, &outcome.welcome.node_id);
+                let _ = self
+                    .nodes
+                    .set_node_schedulable(&outcome.welcome.node_id, true);
+            } else {
+                let _ = self
+                    .nodes
+                    .set_node_schedulable(&outcome.welcome.node_id, false);
+            }
+        }
         if let Some(change) = outcome.state_change {
             self.events.publish_node_state(change);
         }
@@ -8407,8 +8738,23 @@ impl HubEngine {
                 handoff_dispatches: Vec::new(),
             });
         };
+        if let Some(mut drain) = self.get_node_drain_state(node_id)
+            && drain.draining
+        {
+            if drain.offline_since.is_none() {
+                drain.offline_since = Some(now_ts);
+                if let Ok(val) = serde_json::to_value(&drain) {
+                    let _ = self.put_ext_doc(WORLD_NODE_DRAIN_EXT_NS, node_id, val, now_ts);
+                }
+            }
+        }
         self.events.publish_node_state(outcome.broadcast);
-        let handoff_dispatches = self.try_handoff_suspended(&outcome.suspended_turns, now_ts)?;
+        let mut handoff_dispatches = self.try_handoff_suspended(&outcome.suspended_turns, now_ts)?;
+        if self.is_node_draining(node_id)
+            && let Ok(sweep) = self.sweep_goal_boards(now_ts)
+        {
+            handoff_dispatches.extend(sweep.dispatches);
+        }
         Ok(StopLossOutcome {
             suspended_turns: outcome.suspended_turns,
             handoff_dispatches,
@@ -8925,6 +9271,11 @@ impl HubEngine {
             self.build_recovery_state_ext_doc(now_ts),
             now_ts,
         );
+        let broadcast_delta = if chunk.phase_code == PhaseCode::ToolExec {
+            compact_tool_exec_delta(&chunk.delta)
+        } else {
+            chunk.delta
+        };
         self.events.publish_turn_stream(TurnStreamPayload {
             turn_id: chunk.turn_id,
             space_id: turn.space_id,
@@ -8932,7 +9283,7 @@ impl HubEngine {
             event_kind: StreamEventKind::Chunk,
             phase_code: chunk.phase_code,
             status_code: None,
-            delta: chunk.delta,
+            delta: broadcast_delta,
             usage: None,
         });
         Ok(())
@@ -9070,6 +9421,7 @@ impl HubEngine {
         if done.phases.is_empty() && !turn.phase_traces.is_empty() {
             done.phases = turn.phase_traces;
         }
+        done.phases = compact_turn_phases(done.phases);
         self.persist_node_by_id(node_id, now_ts)?;
         self.spaces.record_turn_usage(&turn.space_id, &done.usage)?;
         self.record_daily_node_usage(node_id, &done.usage, now_ts);
@@ -9142,6 +9494,16 @@ impl HubEngine {
             usage: Some(done.usage),
         });
 
+        self.auto_capture_inner_thought_after_turn(
+            node_id,
+            &turn.input.from_id,
+            &turn.space_id,
+            turn.created_at,
+            &turn.input.content,
+            &output_for_flows,
+            status_code,
+            now_ts,
+        );
         let output_excerpt = sanitize_excerpt(&output_for_flows, MAX_COLLAB_EXCERPT_CHARS);
         self.evolve_collaborative_state_after_turn(
             node_id,
@@ -12710,6 +13072,35 @@ impl HubEngine {
                 )?;
                 Ok((json!({ "ok": true, "progress": doc }), Vec::new()))
             }
+            WORLD_TOOL_SUBTASK_HANDOFF => {
+                #[derive(Deserialize)]
+                struct HandoffArgs {
+                    subtask_id: String,
+                    summary: String,
+                    #[serde(default)]
+                    target_node_id: Option<String>,
+                }
+                let parsed: HandoffArgs =
+                    serde_json::from_value(args.clone()).map_err(|_| ErrCode::InvalidPayload)?;
+                let (st, dispatches) = self.handoff_subtask(
+                    node_id,
+                    parsed.subtask_id.trim(),
+                    parsed.summary,
+                    parsed.target_node_id,
+                    now_ts,
+                )?;
+                Ok((
+                    json!({
+                        "ok": true,
+                        "subtask_id": st.subtask_id,
+                        "status": st.status as u8,
+                        "owner_node_id": st.owner_node_id,
+                        "verifier_node_id": st.verifier_node_id,
+                        "dispatched": dispatches.len(),
+                    }),
+                    dispatches,
+                ))
+            }
             WORLD_TOOL_ARTIFACT_PUT => {
                 #[derive(Deserialize)]
                 struct ArtifactPutArgs {
@@ -13930,6 +14321,653 @@ impl HubEngine {
         Ok((slices, recalled_skill_ids))
     }
 
+    /// Returns persisted graceful-drain metadata for `node_id`, if any.
+    #[must_use]
+    pub fn get_node_drain_state(&self, node_id: &str) -> Option<NodeDrainState> {
+        self.get_ext_doc(WORLD_NODE_DRAIN_EXT_NS, node_id)
+            .ok()
+            .and_then(|doc| serde_json::from_value::<NodeDrainState>(doc.data).ok())
+    }
+
+    /// Returns `true` when `node_id` is currently marked as gracefully draining ahead of a
+    /// planned offline/shutdown.
+    #[must_use]
+    pub fn is_node_draining(&self, node_id: &str) -> bool {
+        self.get_node_drain_state(node_id)
+            .is_some_and(|d| d.draining)
+    }
+
+    /// Lists all active graceful-drain states across the hub.
+    #[must_use]
+    pub fn list_draining_nodes(&self) -> Vec<NodeDrainState> {
+        self.list_ext_docs(WORLD_NODE_DRAIN_EXT_NS)
+            .ok()
+            .into_iter()
+            .flatten()
+            .filter_map(|doc| serde_json::from_value::<NodeDrainState>(doc.data).ok())
+            .filter(|d| d.draining)
+            .collect()
+    }
+
+    /// Initiates a graceful pre-offline drain on `node_id`:
+    /// 1. Persists `world.node_drain/<node_id>` so no new work is scheduled onto this node.
+    /// 2. Immediately redistributes all unstarted (`Pending` / `Ready`) subtasks and verifier roles
+    ///    away from `node_id` to healthy non-draining peers (respecting hard `required_caps`).
+    /// 3. If `node_id` is online and holds active `Running` or `InReview` work, dispatches a
+    ///    high-priority shift-handover signal instructing it to checkpoint/push WIP and invoke
+    ///    `khora_subtask_handoff` immediately.
+    /// 4. Marks `node_id` non-schedulable and runs an immediate `sweep_goal_boards`.
+    pub fn drain_node(
+        &self,
+        node_id: &str,
+        requested_by: &str,
+        reason: Option<String>,
+        deadline_sec: Option<i64>,
+        now_ts: i64,
+    ) -> Result<DrainNodeOutcome, ErrCode> {
+        let node_rec = self
+            .nodes
+            .get_node(node_id)?
+            .ok_or(ErrCode::NodeNotFound)?;
+        let clean_reason = reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("planned_offline")
+            .chars()
+            .take(200)
+            .collect::<String>();
+        let effective_deadline_sec = deadline_sec
+            .unwrap_or(DEFAULT_DRAIN_DEADLINE_SEC)
+            .clamp(30, 7_200);
+        let offline_since = if node_rec.meta.lifecycle_state == LifecycleState::Offline {
+            Some(now_ts)
+        } else {
+            None
+        };
+        let mut drain_state = NodeDrainState {
+            node_id: node_id.to_string(),
+            draining: true,
+            reason: clean_reason.clone(),
+            requested_by: requested_by.to_string(),
+            started_at: now_ts,
+            deadline_ts: now_ts.saturating_add(effective_deadline_sec),
+            offline_since,
+            completed_notified: false,
+        };
+        if let Ok(val) = serde_json::to_value(&drain_state) {
+            let _ = self.put_ext_doc(WORLD_NODE_DRAIN_EXT_NS, node_id, val, now_ts)?;
+        }
+
+        let mut reassigned_subtask_ids = Vec::new();
+        let mut reassigned_verification_ids = Vec::new();
+        let mut active_subtasks: Vec<(String, String, String)> = Vec::new();
+
+        let active_goals: Vec<GoalRecord> = {
+            let store = self.lock_memory()?;
+            store
+                .list_goals(None)?
+                .into_iter()
+                .filter(|g| g.status == GoalStatus::Active)
+                .collect()
+        };
+        let allow_wake = !self.is_autonomy_paused();
+
+        for goal in active_goals {
+            let mut subtasks: Vec<SubtaskRecord> = {
+                let store = self.lock_memory()?;
+                store
+                    .list_all_subtasks()?
+                    .into_iter()
+                    .filter(|s| s.goal_id == goal.goal_id)
+                    .collect()
+            };
+            for st in &mut subtasks {
+                if matches!(st.status, SubtaskStatus::Done | SubtaskStatus::Failed) {
+                    continue;
+                }
+                let mut dirty = false;
+                if st.owner_node_id.as_deref() == Some(node_id)
+                    && matches!(st.status, SubtaskStatus::Pending | SubtaskStatus::Ready)
+                {
+                    let can_reassign = st.required_caps.is_empty()
+                        || self.has_other_capable_node(
+                            Some(node_id),
+                            &st.required_caps,
+                            allow_wake,
+                        );
+                    if can_reassign {
+                        st.owner_node_id = None;
+                        st.updated_at = now_ts;
+                        dirty = true;
+                        reassigned_subtask_ids.push(st.subtask_id.clone());
+                    }
+                }
+                if st.owner_node_id.as_deref() == Some(node_id)
+                    && st.status == SubtaskStatus::Running
+                {
+                    if node_rec.meta.lifecycle_state == LifecycleState::Offline {
+                        let can_reassign = st.required_caps.is_empty()
+                            || self.has_other_capable_node(
+                                Some(node_id),
+                                &st.required_caps,
+                                allow_wake,
+                            );
+                        if can_reassign {
+                            st.owner_node_id = None;
+                            st.status = SubtaskStatus::Ready;
+                            st.active_turn_id = None;
+                            st.last_feedback = Some(format!(
+                                "[DRAIN HANDOFF] Previous owner {node_id} is draining/offline ({clean_reason}); reassigned for continuation."
+                            ));
+                            st.updated_at = now_ts;
+                            dirty = true;
+                            reassigned_subtask_ids.push(st.subtask_id.clone());
+                        }
+                    } else {
+                        active_subtasks.push((
+                            st.subtask_id.clone(),
+                            goal.goal_id.clone(),
+                            st.space_id.clone(),
+                        ));
+                    }
+                }
+                if st.verifier_node_id.as_deref() == Some(node_id) {
+                    let alt_verifier = self
+                        .select_best_owner_and_verifier_with_caps(
+                            &st.space_id,
+                            &st.content,
+                            st.owner_node_id.as_deref(),
+                            &[],
+                            now_ts,
+                        )
+                        .map(|(nid, _)| nid)
+                        .filter(|nid| nid != node_id);
+                    if let Some(new_ver) = alt_verifier {
+                        st.verifier_node_id = Some(new_ver);
+                        if st.status == SubtaskStatus::InReview {
+                            st.active_turn_id = None;
+                        }
+                        st.updated_at = now_ts;
+                        dirty = true;
+                        reassigned_verification_ids.push(st.subtask_id.clone());
+                    } else if st.status == SubtaskStatus::InReview
+                        && node_rec.meta.lifecycle_state != LifecycleState::Offline
+                    {
+                        active_subtasks.push((
+                            st.subtask_id.clone(),
+                            goal.goal_id.clone(),
+                            st.space_id.clone(),
+                        ));
+                    }
+                }
+                if dirty {
+                    let mut store = self.lock_memory()?;
+                    store.upsert_subtask(st)?;
+                }
+            }
+        }
+
+        let mut dispatches = Vec::new();
+        let mut handover_signal_dispatched = false;
+        let node_is_online = matches!(
+            node_rec.meta.lifecycle_state,
+            LifecycleState::Idle | LifecycleState::Busy | LifecycleState::Sleeping
+        );
+        if node_is_online && (!active_subtasks.is_empty() || !node_rec.active_turns.is_empty()) {
+            if node_rec.meta.lifecycle_state == LifecycleState::Sleeping {
+                let _ = self.wake_sleeping_node(node_id, now_ts);
+            }
+            let target_space = active_subtasks
+                .first()
+                .map(|(_, _, sp)| sp.clone())
+                .or_else(|| {
+                    self.spaces.list_spaces().ok().and_then(|sps| {
+                        sps.into_iter()
+                            .find(|s| s.member_ids.iter().any(|m| m == node_id))
+                            .map(|s| s.space_id)
+                    })
+                })
+                .unwrap_or_else(|| "sp_global".to_string());
+            let task_list = if active_subtasks.is_empty() {
+                "- (active turn in progress)".to_string()
+            } else {
+                active_subtasks
+                    .iter()
+                    .map(|(sid, gid, _)| format!("- `{sid}` (goal `{gid}`)"))
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
+            let handover_prompt = format!(
+                "[URGENT SHIFT HANDOVER / DRAIN SIGNAL]\n\
+The operator signaled that node `{node_id}` will go offline soon (reason: `{clean_reason}`, handover deadline: {effective_deadline_sec}s).\n\
+You are now in DRAINING mode and will NOT receive any new tasks.\n\n\
+Active work currently assigned to you:\n{task_list}\n\n\
+Immediate handover checklist:\n\
+1. Do NOT start any new subtasks or long-running builds.\n\
+2. Save/commit/push any safe WIP (or write a structured handover checkpoint via `khora_artifact_put` noting exact repo, branch, commit SHA, modified files, test status, and remaining steps).\n\
+3. Immediately call `khora_subtask_handoff(subtask_id, summary, target_node_id?)` for each active subtask above so online teammates can seamlessly take over right now.\n\
+4. Keep your response concise once handoff is complete."
+            );
+            if let Ok(inst) = self.submit_client_input(
+                requested_by,
+                ClientInputPayload {
+                    space_id: target_space,
+                    target_node_id: Some(node_id.to_string()),
+                    input_type: 0,
+                    content: handover_prompt,
+                },
+                now_ts,
+            ) {
+                handover_signal_dispatched = true;
+                dispatches.push(inst);
+            }
+        }
+
+        let _ = self.nodes.set_node_schedulable(node_id, false);
+
+        let immediately_drained = active_subtasks.is_empty() && node_rec.active_turns.is_empty();
+        if immediately_drained {
+            drain_state.completed_notified = true;
+            if let Ok(val) = serde_json::to_value(&drain_state) {
+                let _ = self.put_ext_doc(WORLD_NODE_DRAIN_EXT_NS, node_id, val, now_ts);
+            }
+        }
+
+        let _ = self.append_event_log(&EventLogRecord {
+            event_id: self.next_event_id(),
+            space_id: None,
+            actor_id: requested_by.to_string(),
+            op: OpCode::WorldStimulus,
+            payload: json!({
+                "trajectory_kind": "node_drain_requested",
+                "node_id": node_id,
+                "reason": clean_reason,
+                "deadline_ts": drain_state.deadline_ts,
+                "reassigned_subtasks": reassigned_subtask_ids,
+                "reassigned_verifications": reassigned_verification_ids,
+                "active_subtasks": active_subtasks.iter().map(|(s, _, _)| s).collect::<Vec<_>>(),
+                "handover_signal_dispatched": handover_signal_dispatched,
+                "immediately_drained": immediately_drained,
+            }),
+            ts: now_ts,
+        });
+
+        if let Ok(sweep) = self.sweep_goal_boards(now_ts) {
+            dispatches.extend(sweep.dispatches);
+        }
+
+        Ok(DrainNodeOutcome {
+            drain_state,
+            reassigned_subtask_ids,
+            reassigned_verification_ids,
+            active_subtask_ids: active_subtasks.into_iter().map(|(s, _, _)| s).collect(),
+            handover_signal_dispatched,
+            immediately_drained,
+            dispatches,
+        })
+    }
+
+    /// Cancels an active graceful drain on `node_id`, restoring scheduling and immediately
+    /// sweeping goal boards.
+    pub fn undrain_node(
+        &self,
+        node_id: &str,
+        actor_id: &str,
+        now_ts: i64,
+    ) -> Result<GoalSweepOutcome, ErrCode> {
+        if self.nodes.get_node(node_id)?.is_none() {
+            return Err(ErrCode::NodeNotFound);
+        }
+        let _ = self.delete_ext_doc(WORLD_NODE_DRAIN_EXT_NS, node_id);
+        let _ = self.nodes.set_node_schedulable(node_id, true);
+        let _ = self.append_event_log(&EventLogRecord {
+            event_id: self.next_event_id(),
+            space_id: None,
+            actor_id: actor_id.to_string(),
+            op: OpCode::WorldStimulus,
+            payload: json!({
+                "trajectory_kind": "node_drain_cancelled",
+                "node_id": node_id,
+            }),
+            ts: now_ts,
+        });
+        self.sweep_goal_boards(now_ts)
+    }
+
+    /// Voluntarily hands off an in-flight `Running` or `InReview` subtask (e.g. during graceful
+    /// pre-offline drain) to another available peer, embedding the structured WIP handover
+    /// checkpoint in `last_feedback` and immediately sweeping Goal boards.
+    pub fn handoff_subtask(
+        &self,
+        actor_id: &str,
+        subtask_id: &str,
+        summary: String,
+        target_node_id: Option<String>,
+        now_ts: i64,
+    ) -> Result<(SubtaskRecord, Vec<DispatchInstruction>), ErrCode> {
+        let mut st = {
+            let store = self.lock_memory()?;
+            store
+                .get_subtask(subtask_id)?
+                .ok_or(ErrCode::InvalidPayload)?
+        };
+        let is_owner = st.owner_node_id.as_deref() == Some(actor_id);
+        let is_verifier = st.verifier_node_id.as_deref() == Some(actor_id);
+        if !is_owner && !is_verifier && !Self::is_admin_actor(actor_id) {
+            return Err(ErrCode::PermissionDenied);
+        }
+        if matches!(st.status, SubtaskStatus::Done | SubtaskStatus::Failed) {
+            return Err(ErrCode::InvalidPayload);
+        }
+        let clean_summary: String = summary.trim().chars().take(1_200).collect();
+        if clean_summary.is_empty() {
+            return Err(ErrCode::InvalidPayload);
+        }
+
+        let explicit_target = target_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && *s != actor_id && !self.is_node_draining(s))
+            .map(str::to_string);
+
+        if is_verifier && st.status == SubtaskStatus::InReview {
+            let next_ver = explicit_target.or_else(|| {
+                self.select_best_owner_and_verifier_with_caps(
+                    &st.space_id,
+                    &st.content,
+                    st.owner_node_id.as_deref(),
+                    &[],
+                    now_ts,
+                )
+                .map(|(nid, _)| nid)
+                .filter(|nid| nid != actor_id)
+            });
+            st.verifier_node_id = next_ver;
+            st.active_turn_id = None;
+            st.last_feedback = Some(format!(
+                "[VERIFIER HANDOFF from {actor_id}] {clean_summary}"
+            ));
+            st.updated_at = now_ts;
+        } else {
+            let allow_wake = !self.is_autonomy_paused();
+            let can_reassign = st.required_caps.is_empty()
+                || self.has_other_capable_node(Some(actor_id), &st.required_caps, allow_wake);
+            st.owner_node_id = if can_reassign {
+                explicit_target
+            } else {
+                st.owner_node_id.clone()
+            };
+            if let Some(ref target) = st.owner_node_id
+                && st.verifier_node_id.as_deref() == Some(target.as_str())
+            {
+                st.verifier_node_id = None;
+            }
+            st.status = SubtaskStatus::Ready;
+            st.active_turn_id = None;
+            st.last_feedback = Some(format!("[HANDOFF from {actor_id}] {clean_summary}"));
+            st.updated_at = now_ts;
+        }
+
+        {
+            let mut store = self.lock_memory()?;
+            store.upsert_subtask(&st)?;
+        }
+        let _ = self.append_event_log(&EventLogRecord {
+            event_id: self.next_event_id(),
+            space_id: Some(st.space_id.clone()),
+            actor_id: actor_id.to_string(),
+            op: OpCode::WorldStimulus,
+            payload: json!({
+                "trajectory_kind": "subtask_handoff",
+                "goal_id": st.goal_id,
+                "subtask_id": st.subtask_id,
+                "from_node_id": actor_id,
+                "target_node_id": st.owner_node_id,
+                "summary": clean_summary,
+            }),
+            ts: now_ts,
+        });
+
+        let sweep = self.sweep_goal_boards(now_ts)?;
+        let latest = {
+            let store = self.lock_memory()?;
+            store.get_subtask(subtask_id)?.unwrap_or(st)
+        };
+        Ok((latest, sweep.dispatches))
+    }
+
+    /// Checks all draining nodes and returns any that have now finished handing off all active
+    /// `Running` subtasks (marking `completed_notified = true` so callers emit a one-time notice).
+    pub fn collect_newly_completed_drains(&self, now_ts: i64) -> Vec<NodeDrainState> {
+        let mut completed = Vec::new();
+        let active_goal_ids: HashSet<String> = self
+            .lock_memory()
+            .ok()
+            .and_then(|s| s.list_goals(None).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|g| g.status == GoalStatus::Active)
+            .map(|g| g.goal_id)
+            .collect();
+        let mut active_subtasks_by_node: HashMap<String, usize> = HashMap::new();
+        if let Ok(all_sts) = self.lock_memory().and_then(|s| s.list_all_subtasks()) {
+            for st in all_sts {
+                if !active_goal_ids.contains(&st.goal_id) {
+                    continue;
+                }
+                if st.status == SubtaskStatus::Running
+                    && let Some(ref oid) = st.owner_node_id
+                {
+                    *active_subtasks_by_node.entry(oid.clone()).or_insert(0) += 1;
+                }
+                if st.status == SubtaskStatus::InReview
+                    && st.active_turn_id.is_some()
+                    && let Some(ref vid) = st.verifier_node_id
+                {
+                    *active_subtasks_by_node.entry(vid.clone()).or_insert(0) += 1;
+                }
+            }
+        }
+        for mut drain in self.list_draining_nodes() {
+            if drain.completed_notified {
+                continue;
+            }
+            let remaining = active_subtasks_by_node
+                .get(&drain.node_id)
+                .copied()
+                .unwrap_or(0);
+            let has_active_turns = self
+                .nodes
+                .get_node(&drain.node_id)
+                .ok()
+                .flatten()
+                .is_some_and(|rec| {
+                    rec.meta.lifecycle_state != LifecycleState::Offline
+                        && !rec.active_turns.is_empty()
+                });
+            if remaining == 0 && !has_active_turns {
+                drain.completed_notified = true;
+                if let Ok(val) = serde_json::to_value(&drain) {
+                    let _ = self.put_ext_doc(WORLD_NODE_DRAIN_EXT_NS, &drain.node_id, val, now_ts);
+                }
+                completed.push(drain);
+            }
+        }
+        completed
+    }
+
+    /// Returns `true` when `node_id` recently transitioned to `Offline` due to a transient
+    /// network/transport disconnect (not `OffboardCommand` or `QuotaExhausted`) and is still
+    /// within [`DEFAULT_DISCONNECT_REASSIGN_GRACE_SEC`] (10 minutes).
+    fn is_in_disconnect_grace_window(&self, node_id: &str, now_ts: i64) -> bool {
+        if self.is_node_draining(node_id) {
+            return false;
+        }
+        self.nodes
+            .get_node(node_id)
+            .ok()
+            .flatten()
+            .is_some_and(|rec| {
+                rec.meta.lifecycle_state == LifecycleState::Offline
+                    && !matches!(
+                        rec.meta.reason_code,
+                        ReasonCode::OffboardCommand | ReasonCode::QuotaExhausted
+                    )
+                    && now_ts.saturating_sub(rec.last_activity_ts)
+                        < DEFAULT_DISCONNECT_REASSIGN_GRACE_SEC
+            })
+    }
+
+    /// Returns `true` when at least one live (or wakeable sleeping) node OTHER than `exclude_node`
+    /// satisfies all capability tokens in `required_caps`.
+    fn has_other_capable_node(
+        &self,
+        exclude_node: Option<&str>,
+        required_caps: &[String],
+        allow_wake: bool,
+    ) -> bool {
+        let Ok(records) = self.nodes.list_node_records() else {
+            return false;
+        };
+        records.iter().any(|rec| {
+            if exclude_node == Some(rec.meta.node_id.as_str()) {
+                return false;
+            }
+            let alive = match rec.meta.lifecycle_state {
+                LifecycleState::Idle | LifecycleState::Busy => true,
+                LifecycleState::Sleeping => allow_wake,
+                _ => false,
+            };
+            if !alive {
+                return false;
+            }
+            let haystack = format!(
+                "{} {} {}",
+                rec.meta.node_id,
+                rec.meta.capability_note.as_deref().unwrap_or(""),
+                rec.meta.core_payload.essence
+            )
+            .to_ascii_lowercase();
+            required_caps
+                .iter()
+                .all(|cap| haystack.contains(&cap.trim().to_ascii_lowercase()))
+        })
+    }
+
+    /// Refreshes `updated_at` on any `Running` or `InReview` subtask whose `active_turn_id`
+    /// matches a freshly reconciled in-flight turn so orphan recovery resets its clock cleanly.
+    fn touch_subtask_for_turn(&self, turn_id: &str, now_ts: i64) {
+        let Ok(mut store) = self.lock_memory() else {
+            return;
+        };
+        let Ok(goals) = store.list_goals(None) else {
+            return;
+        };
+        for g in goals {
+            if g.status != GoalStatus::Active {
+                continue;
+            }
+            if let Ok(subtasks) = store.list_subtasks_for_goal(&g.goal_id) {
+                for mut st in subtasks {
+                    if st.active_turn_id.as_deref() == Some(turn_id) {
+                        st.updated_at = now_ts;
+                        let _ = store.upsert_subtask(&st);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Zero-token inner monologue auto-capture so every node (not only agents that explicitly
+    /// call `khora_inner_thought`) consistently populates perception & reflection trajectories:
+    /// - Reflex turns (`from_id == "world_stimulus"`): captures the brief reflex reply as an
+    ///   `inner_thought` (`mood = "reflex"`) unless the node already recorded one during the turn.
+    /// - Substantive goal/verification turns: captures a concise single-sentence lead reflection
+    ///   (`mood = "work_reflection"`) for `WORLD_PERCEPTION` nodes so busy primary workers also
+    ///   surface authentic thoughts without spending any extra LLM calls.
+    #[allow(clippy::too_many_arguments)]
+    fn auto_capture_inner_thought_after_turn(
+        &self,
+        node_id: &str,
+        from_id: &str,
+        space_id: &str,
+        turn_created_at: i64,
+        input_content: &str,
+        output: &str,
+        status_code: u16,
+        now_ts: i64,
+    ) {
+        if status_code != 0 || output.trim().is_empty() {
+            return;
+        }
+        let is_sensory = from_id == WORLD_STIMULUS_ACTOR_ID;
+        let is_work_turn = !is_sensory
+            && (input_content.contains("\"kind\":\"goal_subtask\"")
+                || input_content.contains("\"kind\": \"goal_subtask\"")
+                || input_content.contains("\"kind\":\"goal_subtask_verify\"")
+                || input_content.contains("\"kind\": \"goal_subtask_verify\""));
+        if !is_sensory && !is_work_turn {
+            return;
+        }
+
+        // Skip if this node already recorded an explicit `inner_thought` during this turn.
+        let already_recorded = self
+            .lock_memory()
+            .ok()
+            .and_then(|store| store.load_events_since(turn_created_at, 64).ok())
+            .is_some_and(|events| {
+                events.iter().any(|ev| {
+                    ev.op == OpCode::WorldStimulus
+                        && ev.actor_id == node_id
+                        && ev.payload.get("trajectory_kind").and_then(Value::as_str)
+                            == Some("inner_thought")
+                })
+            });
+        if already_recorded {
+            return;
+        }
+
+        let (mood, max_chars) = if is_sensory {
+            ("reflex", 320usize)
+        } else {
+            ("work_reflection", 220usize)
+        };
+        let thought = extract_concise_reflection(output, max_chars);
+        if thought.chars().count() < 6 {
+            return;
+        }
+
+        let event_id = self.next_event_id();
+        let _ = self.append_event_log(&EventLogRecord {
+            event_id: event_id.clone(),
+            space_id: Some(space_id.to_string()),
+            actor_id: node_id.to_string(),
+            op: OpCode::WorldStimulus,
+            payload: json!({
+                "trajectory_kind": "inner_thought",
+                "thought": thought,
+                "mood": mood,
+                "auto_captured": true,
+            }),
+            ts: now_ts,
+        });
+        self.events
+            .publish_world_stimulus(WorldStimulusBroadcastPayload {
+                event_id,
+                target_node_id: node_id.to_string(),
+                trajectory_kind: "inner_thought".to_string(),
+                stimulus_kind: None,
+                source_node_id: None,
+                room_id: Some(space_id.to_string()),
+                data: json!({
+                    "thought": thought,
+                    "mood": mood,
+                    "auto_captured": true,
+                }),
+            });
+    }
+
     fn try_handoff_suspended(
         &self,
         suspended: &[SuspendedTurn],
@@ -13939,6 +14977,24 @@ impl HubEngine {
         for item in suspended {
             // Never hand off an ambient world_pulse to a different peer on disconnect.
             if item.turn.input.from_id == "world_pulse" {
+                continue;
+            }
+            // Anti-split-brain disconnect grace: for Goal subtask execution or verification turns
+            // interrupted by a transient network/heartbeat disconnect (NOT offboard or quota stop),
+            // do NOT immediately steal & re-dispatch the turn to another peer at T=0s. The node's
+            // local subprocess may still be running; preserve ownership during the 10-minute grace
+            // window so reconnect reconciliation (`reconcile_node_state`) can seamlessly re-attach.
+            let is_transient_disconnect = !matches!(
+                item.reason_code,
+                ReasonCode::OffboardCommand | ReasonCode::QuotaExhausted
+            );
+            if is_transient_disconnect
+                && let Ok(val) = serde_json::from_str::<Value>(&item.turn.input.content)
+                && matches!(
+                    val.get("kind").and_then(Value::as_str),
+                    Some("goal_subtask" | "goal_subtask_verify")
+                )
+            {
                 continue;
             }
             let Some(space) = self.spaces.get_space(&item.turn.space_id)? else {
@@ -14212,6 +15268,39 @@ fn build_proposed_essence(node_id: &str, base_essence: &str, hot_cards: &[Memory
         (true, true) => node_id.to_string(),
     };
     truncate_essence(&combined, MAX_PROPOSED_ESSENCE_CHARS)
+}
+
+/// Extracts a concise single-paragraph reflection from a turn output, skipping markdown
+/// headings, fenced code blocks, and table rows so auto-captured inner thoughts stay crisp.
+fn extract_concise_reflection(raw: &str, max_chars: usize) -> String {
+    let mut in_code_fence = false;
+    let mut kept: Vec<&str> = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        if t.starts_with("```") {
+            in_code_fence = !in_code_fence;
+            continue;
+        }
+        if in_code_fence || t.is_empty() || t.starts_with('#') || t.starts_with('|') {
+            continue;
+        }
+        let cleaned = t
+            .trim_start_matches(|c: char| matches!(c, '-' | '*' | '>' | ' '))
+            .trim();
+        if cleaned.is_empty() {
+            continue;
+        }
+        kept.push(cleaned);
+        if kept.len() >= 2 {
+            break;
+        }
+    }
+    let joined = if kept.is_empty() {
+        raw.trim().to_string()
+    } else {
+        kept.join(" ")
+    };
+    sanitize_excerpt(&joined, max_chars)
 }
 
 fn sanitize_excerpt(raw: &str, max_chars: usize) -> String {
@@ -15805,7 +16894,8 @@ impl HubEngine {
                         now_ts,
                     );
                 }
-                report.reconciled_running.push(persisted.turn_id);
+                report.reconciled_running.push(persisted.turn_id.clone());
+                self.touch_subtask_for_turn(&persisted.turn_id, now_ts);
             } else {
                 // First, freeze any orphaned InFlight non-idempotent side effects linked to this
                 // missing turn so retries cannot double-execute and operators can verify them.
@@ -15921,7 +17011,8 @@ impl HubEngine {
                     // Legacy node omitted `in_flight_turn_ids` on a transient WS reconnect while
                     // this unkeyed turn is still live in Hub memory: preserve occupancy rather
                     // than force-cancelling an in-progress legacy turn.
-                    report.reconciled_running.push(persisted.turn_id);
+                    report.reconciled_running.push(persisted.turn_id.clone());
+                self.touch_subtask_for_turn(&persisted.turn_id, now_ts);
                 } else {
                     let _ =
                         self.nodes
@@ -18341,8 +19432,10 @@ mod tests {
         // MUST NOT hand off the verification turn back to n_owner (anti-self-review!)
         assert!(stop.handoff_dispatches.is_empty());
 
-        // Subtask stays InReview with active_turn_id cleared so sweep_goal_boards re-dispatches
-        // cleanly once n_verifier reconnects.
+        // Subtask stays InReview with active_turn_id preserved during the disconnect grace window
+        // so reconnect reconciliation can re-attach if the verifier's local process is still alive;
+        // once n_verifier reconnects fresh (Idle without the turn), sweep_goal_boards cleanly
+        // re-dispatches verification to n_verifier!
         let detail = hub.get_goal_with_subtasks(&goal.goal_id)?;
         let refreshed = detail
             .subtasks
@@ -18350,9 +19443,9 @@ mod tests {
             .find(|s| s.subtask_id == st.subtask_id)
             .expect("subtask");
         assert_eq!(refreshed.status, SubtaskStatus::InReview);
-        assert!(refreshed.active_turn_id.is_none());
+        assert!(refreshed.active_turn_id.is_some());
 
-        // Reconnect n_verifier -> sweep_goal_boards cleanly re-dispatches to n_verifier!
+        // Reconnect n_verifier fresh (without in-flight turn) -> sweep_goal_boards cleanly re-dispatches to n_verifier!
         hub.handle_node_register(make_reg("n_verifier"), 1_040)?;
         let sweep = hub.sweep_goal_boards(1_041)?;
         assert_eq!(sweep.dispatches.len(), 1);
@@ -18990,6 +20083,715 @@ mod tests {
         hub.set_autonomy_paused(false, 1_040)?;
         assert!(hub.evaluate_daily_cost_guardrail(1_041).is_none());
         assert!(!hub.is_autonomy_paused());
+        Ok(())
+    }
+
+    #[test]
+    fn disconnect_grace_window_prevents_premature_steal_and_reattaches_on_reconnect()
+    -> Result<(), ErrCode> {
+        let hub = HubEngine::new()?;
+        hub.create_space(make_space("sp_mac", vec!["n_mac", "n_win"]))?;
+        let mac_reg = make_reg("n_mac");
+        let win_reg = make_reg("n_win");
+        hub.handle_node_register(mac_reg.clone(), 1_000)?;
+        hub.handle_node_register(win_reg, 1_000)?;
+
+        let goal = hub.create_goal(
+            "admin_0",
+            khora_proto::CreateGoalBody {
+                goal_id: None,
+                space_id: "sp_mac".to_string(),
+                objective: "Test disconnect grace protection".to_string(),
+                acceptance_criteria: None,
+                max_retries: Some(2),
+            },
+            1_005,
+        )?;
+        let (st, disp) = hub.add_subtask(
+            &goal.goal_id,
+            khora_proto::CreateSubtaskBody {
+                subtask_id: Some("st_mac_job".to_string()),
+                owner_node_id: Some("n_mac".to_string()),
+                verifier_node_id: Some("n_win".to_string()),
+                depends_on: Vec::new(),
+                required_caps: vec!["mac".to_string()],
+                resource_locks: Vec::new(),
+                reasoning_effort: None,
+                content: "Run long Mac build".to_string(),
+                max_retries: Some(2),
+            },
+            1_010,
+        )?;
+        assert_eq!(disp.dispatches.len(), 1);
+        let turn_id = disp.dispatches[0].payload.turn_id.clone();
+        assert_eq!(st.status, SubtaskStatus::Running);
+
+        // Task runs for 3 minutes (past old 90s updated_at threshold), then Mac WS drops for 2 min!
+        let stop = hub.handle_node_disconnect("n_mac", ReasonCode::GracefulDisconnect, 1_200)?;
+        assert!(
+            stop.handoff_dispatches.is_empty(),
+            "transient disconnect must NOT steal goal_subtask at T=0s"
+        );
+
+        // Sweep at 10s offline and 2 minutes (120s) offline -> MUST stay Running on n_mac!
+        for check_ts in [1_210, 1_320] {
+            let sweep = hub.sweep_goal_boards(check_ts)?;
+            assert!(
+                sweep.dispatches.is_empty(),
+                "must NOT reassign to n_win during disconnect grace window at {check_ts}"
+            );
+            let cur = hub.get_subtask("st_mac_job")?.expect("subtask");
+            assert_eq!(cur.status, SubtaskStatus::Running);
+            assert_eq!(cur.owner_node_id.as_deref(), Some("n_mac"));
+            assert_eq!(cur.active_turn_id.as_deref(), Some(turn_id.as_str()));
+        }
+
+        // Mac reconnects at 2m05s (1325) and reconciles that its local process is STILL running turn_id!
+        hub.handle_node_register(mac_reg, 1_325)?;
+        let (reconcile_rep, _) = hub.reconcile_node_state(
+            "n_mac",
+            crate::NodeReconcileRequest {
+                in_flight_turn_ids: vec![turn_id.clone()],
+                completed_turns: Vec::new(),
+            },
+            1_326,
+        )?;
+        assert_eq!(reconcile_rep.reconciled_running, vec![turn_id.clone()]);
+        let mac_live = hub.nodes().get_node("n_mac")?.expect("mac node");
+        assert_eq!(mac_live.meta.lifecycle_state, LifecycleState::Busy);
+        assert!(mac_live.active_turns.iter().any(|t| t.turn_id == turn_id));
+
+        // Sweep after reconnect -> zero duplicate dispatches; subtask stays cleanly Running on n_mac!
+        let post_sweep = hub.sweep_goal_boards(1_330)?;
+        assert!(post_sweep.dispatches.is_empty());
+
+        // Now simulate Mac staying offline PAST the 10-min grace window (650s offline):
+        let _ = hub.handle_node_disconnect("n_mac", ReasonCode::HeartbeatTimeout, 1_400)?;
+        let late_sweep = hub.sweep_goal_boards(2_050)?;
+        // Because st_mac_job has required_caps=["mac"] and n_win is Windows, it MUST NOT steal to n_win!
+        assert!(late_sweep.dispatches.is_empty());
+        let after_grace = hub.get_subtask("st_mac_job")?.expect("subtask");
+        assert_eq!(after_grace.status, SubtaskStatus::Ready);
+        assert_eq!(after_grace.owner_node_id.as_deref(), Some("n_mac"));
+        Ok(())
+    }
+
+    #[test]
+    fn sensory_and_work_turns_auto_capture_inner_thought_without_duplicates() -> Result<(), ErrCode>
+    {
+        let hub = HubEngine::new()?;
+        let mut sp = make_space("sp_mono", vec!["n_a", "n_b"]);
+        sp.gov_policy = GovPolicy::Autonomous;
+        hub.create_space(sp)?;
+        hub.handle_node_register(make_reg("n_a"), 1_000)?;
+        hub.handle_node_register(make_reg("n_b"), 1_000)?;
+
+        // 1. Sensory stimulus turn where n_a replies with plain text (no explicit khora_inner_thought call).
+        let (_resp, maybe_disp) = hub.ingest_world_stimulus_with_dispatch(
+            &WorldStimulusRequest {
+                target_node_id: "n_a".to_string(),
+                stimulus_kind: khora_proto::StimulusKind::PeerEnteredRoom,
+                source_node_id: Some("n_b".to_string()),
+                space_id: Some("sp_mono".to_string()),
+                room_id: None,
+                facts: json!({ "event": "peer_online", "peer_node_id": "n_b" }),
+                cooldown_sec: Some(60),
+            },
+            true,
+            1_010,
+        )?;
+        let disp = maybe_disp.expect("sensory dispatch");
+        hub.handle_turn_done(
+            "n_a",
+            TurnDonePayload {
+                turn_id: disp.payload.turn_id,
+                status_code: 0,
+                output: "Noticed n_b came online; standing by for collaboration.".to_string(),
+                usage: UsageStats::default(),
+                phases: Vec::new(),
+            },
+            1_015,
+        )?;
+
+        let records = hub.query_node_records("n_a", Some("sp_mono"), Some(&[407]), None, 20)?;
+        let thoughts: Vec<_> = records
+            .records
+            .iter()
+            .filter(|r| {
+                r.payload.get("trajectory_kind").and_then(Value::as_str) == Some("inner_thought")
+            })
+            .collect();
+        assert_eq!(thoughts.len(), 1);
+        assert_eq!(thoughts[0].payload["mood"], json!("reflex"));
+        assert_eq!(thoughts[0].payload["auto_captured"], json!(true));
+
+        // 2. Goal subtask turn where n_b finishes substantive work -> auto work_reflection monologue.
+        let goal = hub.create_goal(
+            "admin_0",
+            khora_proto::CreateGoalBody {
+                goal_id: None,
+                space_id: "sp_mono".to_string(),
+                objective: "Work reflection test".to_string(),
+                acceptance_criteria: None,
+                max_retries: Some(1),
+            },
+            1_020,
+        )?;
+        let (_st, sw) = hub.add_subtask(
+            &goal.goal_id,
+            khora_proto::CreateSubtaskBody {
+                subtask_id: Some("st_refl".to_string()),
+                owner_node_id: Some("n_b".to_string()),
+                verifier_node_id: Some("n_a".to_string()),
+                depends_on: Vec::new(),
+                required_caps: Vec::new(),
+                resource_locks: Vec::new(),
+                reasoning_effort: None,
+                content: "Implement feature X".to_string(),
+                max_retries: Some(1),
+            },
+            1_025,
+        )?;
+        hub.handle_turn_done(
+            "n_b",
+            TurnDonePayload {
+                turn_id: sw.dispatches[0].payload.turn_id.clone(),
+                status_code: 0,
+                output: "# Summary\nImplemented feature X cleanly and verified all unit tests.\n```rust\nfn main() {}\n```".to_string(),
+                usage: UsageStats::default(),
+                phases: Vec::new(),
+            },
+            1_030,
+        )?;
+        let b_records = hub.query_node_records("n_b", Some("sp_mono"), Some(&[407]), None, 20)?;
+        let b_thoughts: Vec<_> = b_records
+            .records
+            .iter()
+            .filter(|r| {
+                r.payload.get("trajectory_kind").and_then(Value::as_str) == Some("inner_thought")
+            })
+            .collect();
+        assert_eq!(b_thoughts.len(), 1);
+        assert_eq!(b_thoughts[0].payload["mood"], json!("work_reflection"));
+        assert!(
+            b_thoughts[0].payload["thought"]
+                .as_str()
+                .unwrap_or("")
+                .contains("Implemented feature X cleanly")
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn tool_exec_code_dumps_are_compacted_and_capped_in_persisted_turn_done() -> Result<(), ErrCode>
+    {
+        let hub = HubEngine::new()?;
+        let mut sp = make_space("sp_compact", vec!["n_dev"]);
+        sp.gov_policy = GovPolicy::Autonomous;
+        hub.create_space(sp)?;
+        hub.handle_node_register(make_reg("n_dev"), 1_000)?;
+
+        let disp = hub.submit_client_input(
+            "admin_0",
+            ClientInputPayload {
+                space_id: "sp_compact".to_string(),
+                target_node_id: Some("n_dev".to_string()),
+                input_type: 1,
+                content: "Refactor module".to_string(),
+            },
+            1_005,
+        )?;
+        let turn_id = disp.payload.turn_id.clone();
+
+        // Simulate 20 noisy repeated read_file and massive /bin/zsh -lc code dumps (~16 KB).
+        for _ in 0..20 {
+            hub.handle_turn_chunk(
+                "n_dev",
+                TurnChunkPayload {
+                    turn_id: turn_id.clone(),
+                    phase_code: PhaseCode::ToolExec,
+                    delta: "read_file".to_string(),
+                },
+            )?;
+        }
+        let giant_shell = format!(
+            "/bin/zsh -lc \"cargo test --workspace && {}\"",
+            "x".repeat(16_000)
+        );
+        hub.handle_turn_chunk(
+            "n_dev",
+            TurnChunkPayload {
+                turn_id: turn_id.clone(),
+                phase_code: PhaseCode::ToolExec,
+                delta: giant_shell,
+            },
+        )?;
+        hub.handle_turn_done(
+            "n_dev",
+            TurnDonePayload {
+                turn_id: turn_id.clone(),
+                status_code: 0,
+                output: "Refactor complete.".to_string(),
+                usage: UsageStats::default(),
+                phases: Vec::new(),
+            },
+            1_010,
+        )?;
+
+        let records = hub.query_node_records("n_dev", Some("sp_compact"), Some(&[204]), None, 5)?;
+        let persisted: TurnDonePayload =
+            serde_json::from_value(records.records[0].payload.clone()).expect("TurnDonePayload");
+        assert_eq!(persisted.phases.len(), 1);
+        assert_eq!(persisted.phases[0].phase_code, PhaseCode::ToolExec);
+        assert!(
+            persisted.phases[0].content.len() <= 512,
+            "ToolExec phase must stay tightly compacted, got {} bytes",
+            persisted.phases[0].content.len()
+        );
+        assert!(!persisted.phases[0].content.contains("/bin/zsh -lc"));
+        Ok(())
+    }
+
+    #[test]
+    fn busy_owner_work_stealing_rebalances_ready_subtask_to_idle_primary_peer()
+    -> Result<(), ErrCode> {
+        let hub = HubEngine::new()?;
+        let mut sp = make_space("sp_par", vec!["n_gemini", "n_mac", "n_light"]);
+        sp.gov_policy = GovPolicy::Autonomous;
+        hub.create_space(sp)?;
+        hub.handle_node_register(make_reg("n_gemini"), 1_000)?;
+        hub.handle_node_register(make_reg("n_mac"), 1_000)?;
+        hub.handle_node_register(make_reg("n_light"), 1_000)?;
+        hub.set_node_dispatch_weight("n_gemini", 160, 1_001)?;
+        hub.set_node_dispatch_weight("n_mac", 160, 1_001)?;
+        hub.set_node_dispatch_weight("n_light", 30, 1_001)?;
+
+        let goal = hub.create_goal(
+            "admin_0",
+            khora_proto::CreateGoalBody {
+                goal_id: None,
+                space_id: "sp_par".to_string(),
+                objective: "Parallel work-stealing verification".to_string(),
+                acceptance_criteria: None,
+                max_retries: Some(1),
+            },
+            1_005,
+        )?;
+        // Subtask 1 starts running on n_gemini.
+        let (_st1, sw1) = hub.add_subtask(
+            &goal.goal_id,
+            khora_proto::CreateSubtaskBody {
+                subtask_id: Some("st_a".to_string()),
+                owner_node_id: Some("n_gemini".to_string()),
+                verifier_node_id: Some("n_mac".to_string()),
+                depends_on: Vec::new(),
+                required_caps: Vec::new(),
+                resource_locks: Vec::new(),
+                reasoning_effort: None,
+                content: "Module A implementation".to_string(),
+                max_retries: Some(1),
+            },
+            1_010,
+        )?;
+        hub.handle_node_state_change(
+            StateChangePayload {
+                node_id: "n_gemini".to_string(),
+                space_id: Some("sp_par".to_string()),
+                prev_state: LifecycleState::Idle,
+                next_state: LifecycleState::Busy,
+                reason_code: ReasonCode::EventWake,
+                turn_id: Some(sw1.dispatches[0].payload.turn_id.clone()),
+            },
+            1_011,
+        )?;
+
+        // Subtask 2 was also assigned to n_gemini (verifier n_mac), while n_mac is Idle!
+        let (st2, sw2) = hub.add_subtask(
+            &goal.goal_id,
+            khora_proto::CreateSubtaskBody {
+                subtask_id: Some("st_b".to_string()),
+                owner_node_id: Some("n_gemini".to_string()),
+                verifier_node_id: Some("n_mac".to_string()),
+                depends_on: Vec::new(),
+                required_caps: Vec::new(),
+                resource_locks: Vec::new(),
+                reasoning_effort: None,
+                content: "Module B independent work".to_string(),
+                max_retries: Some(1),
+            },
+            1_012,
+        )?;
+        // Within <120s owner-affinity window, st_b stays Ready without thrashing.
+        assert_eq!(st2.status, SubtaskStatus::Ready);
+        assert!(sw2.dispatches.is_empty());
+
+        // Past 120s affinity window while n_gemini is still Busy -> rebalances to Idle primary n_mac
+        // and swaps verifier to n_gemini to preserve anti-self-review!
+        let steal_sweep = hub.sweep_goal_boards(1_140)?;
+        assert_eq!(steal_sweep.dispatches.len(), 1);
+        assert_eq!(steal_sweep.dispatches[0].target_node_id, "n_mac");
+        let st2_live = hub.get_subtask("st_b")?.expect("st_b");
+        assert_eq!(st2_live.status, SubtaskStatus::Running);
+        assert_eq!(st2_live.owner_node_id.as_deref(), Some("n_mac"));
+        assert_eq!(st2_live.verifier_node_id.as_deref(), Some("n_gemini"));
+
+        // Mark n_mac Busy too; a third subtask must NEVER steal onto light weight=30 n_light!
+        hub.handle_node_state_change(
+            StateChangePayload {
+                node_id: "n_mac".to_string(),
+                space_id: Some("sp_par".to_string()),
+                prev_state: LifecycleState::Idle,
+                next_state: LifecycleState::Busy,
+                reason_code: ReasonCode::EventWake,
+                turn_id: Some(steal_sweep.dispatches[0].payload.turn_id.clone()),
+            },
+            1_141,
+        )?;
+        let (_st3, _) = hub.add_subtask(
+            &goal.goal_id,
+            khora_proto::CreateSubtaskBody {
+                subtask_id: Some("st_c".to_string()),
+                owner_node_id: Some("n_gemini".to_string()),
+                verifier_node_id: Some("n_mac".to_string()),
+                depends_on: Vec::new(),
+                required_caps: Vec::new(),
+                resource_locks: Vec::new(),
+                reasoning_effort: None,
+                content: "Heavy module C".to_string(),
+                max_retries: Some(1),
+            },
+            1_145,
+        )?;
+        let no_light_steal = hub.sweep_goal_boards(1_300)?;
+        assert!(
+            no_light_steal.dispatches.is_empty(),
+            "primary task must NEVER be work-stolen onto a light/passive teammate"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn fresh_subtask_progress_lease_suppresses_false_orphan_redispatch() -> Result<(), ErrCode> {
+        let hub = HubEngine::new()?;
+        let mut sp = make_space("sp_lease", vec!["n_worker"]);
+        sp.gov_policy = GovPolicy::Autonomous;
+        hub.create_space(sp)?;
+        hub.handle_node_register(make_reg("n_worker"), 1_000)?;
+
+        let goal = hub.create_goal(
+            "admin_0",
+            khora_proto::CreateGoalBody {
+                goal_id: None,
+                space_id: "sp_lease".to_string(),
+                objective: "Compile and test".to_string(),
+                acceptance_criteria: Some("All tests pass".to_string()),
+                max_retries: Some(2),
+            },
+            1_002,
+        )?;
+        let (st, sw1) = hub.add_subtask(
+            &goal.goal_id,
+            khora_proto::CreateSubtaskBody {
+                subtask_id: Some("st_compile".to_string()),
+                owner_node_id: Some("n_worker".to_string()),
+                verifier_node_id: None,
+                depends_on: Vec::new(),
+                required_caps: Vec::new(),
+                resource_locks: Vec::new(),
+                reasoning_effort: None,
+                content: "Long build".to_string(),
+                max_retries: Some(1),
+            },
+            1_003,
+        )?;
+        assert_eq!(st.status, SubtaskStatus::Running);
+        assert_eq!(sw1.dispatches.len(), 1);
+
+        // Simulate the turn finishing without calling khora_subtask_complete (or Hub restart
+        // clearing active_turns), so n_worker is back Idle with no active_turns while the local
+        // process continues reporting live progress via khora_subtask_progress.
+        hub.handle_turn_done(
+            "n_worker",
+            TurnDonePayload {
+                turn_id: sw1.dispatches[0].payload.turn_id.clone(),
+                status_code: 0,
+                output: "local build still running".to_string(),
+                usage: khora_proto::UsageStats::default(),
+                phases: Vec::new(),
+            },
+            1_050,
+        )?;
+        hub.report_subtask_progress(
+            "n_worker",
+            "st_compile",
+            92,
+            "Linking final test binary".to_string(),
+            1_100,
+        )?;
+
+        // Sweep 60s later: progress lease (300s) is fresh -> must NOT falsely re-dispatch!
+        let sw_protected = hub.sweep_goal_boards(1_160)?;
+        assert!(
+            sw_protected.dispatches.is_empty(),
+            "fresh progress lease must suppress false orphan re-dispatch"
+        );
+        let still_running = hub.get_subtask("st_compile")?.expect("st_compile");
+        assert_eq!(still_running.status, SubtaskStatus::Running);
+
+        // Past lease expiry (1_100 + 301 = 1_401) with worker online/idle and no active turn -> recovers cleanly!
+        hub.handle_node_heartbeat(
+            HeartbeatPayload {
+                node_id: "n_worker".to_string(),
+                lifecycle_state: LifecycleState::Idle,
+                quota_ratio: 1.0,
+                load_ratio: 0.1,
+            },
+            1_415,
+        )?;
+        let sw_recovered = hub.sweep_goal_boards(1_420)?;
+        assert_eq!(sw_recovered.dispatches.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn graceful_node_drain_handoff_and_auto_resume_work() -> Result<(), ErrCode> {
+        let hub = HubEngine::new()?;
+        let mut sp = make_space("sp_shift", vec!["n_mac", "n_win"]);
+        sp.gov_policy = GovPolicy::Autonomous;
+        hub.create_space(sp)?;
+        hub.handle_node_register(make_reg("n_mac"), 1_000)?;
+        hub.handle_node_register(make_reg("n_win"), 1_000)?;
+
+        let goal = hub.create_goal(
+            "admin_0",
+            khora_proto::CreateGoalBody {
+                goal_id: None,
+                space_id: "sp_shift".to_string(),
+                objective: "Shift handover verification".to_string(),
+                acceptance_criteria: Some("No stalled subtasks when Mac leaves".to_string()),
+                max_retries: Some(2),
+            },
+            1_002,
+        )?;
+        // Subtask 1 running on n_mac, Subtask 2 queued Ready on n_mac (depends on nothing, waits behind busy n_mac).
+        let (st1, sw1) = hub.add_subtask(
+            &goal.goal_id,
+            khora_proto::CreateSubtaskBody {
+                subtask_id: Some("st_active".to_string()),
+                owner_node_id: Some("n_mac".to_string()),
+                verifier_node_id: Some("n_win".to_string()),
+                depends_on: Vec::new(),
+                required_caps: Vec::new(),
+                resource_locks: Vec::new(),
+                reasoning_effort: None,
+                content: "Active work on Mac".to_string(),
+                max_retries: Some(1),
+            },
+            1_003,
+        )?;
+        assert_eq!(st1.status, SubtaskStatus::Running);
+        hub.handle_node_state_change(
+            StateChangePayload {
+                node_id: "n_mac".to_string(),
+                space_id: Some("sp_shift".to_string()),
+                prev_state: LifecycleState::Idle,
+                next_state: LifecycleState::Busy,
+                reason_code: ReasonCode::EventWake,
+                turn_id: Some(sw1.dispatches[0].payload.turn_id.clone()),
+            },
+            1_004,
+        )?;
+        let (st2, _) = hub.add_subtask(
+            &goal.goal_id,
+            khora_proto::CreateSubtaskBody {
+                subtask_id: Some("st_queued".to_string()),
+                owner_node_id: Some("n_mac".to_string()),
+                verifier_node_id: Some("n_win".to_string()),
+                depends_on: Vec::new(),
+                required_caps: Vec::new(),
+                resource_locks: Vec::new(),
+                reasoning_effort: None,
+                content: "Queued work originally for Mac".to_string(),
+                max_retries: Some(1),
+            },
+            1_005,
+        )?;
+        assert_eq!(st2.status, SubtaskStatus::Ready);
+
+        // Operator triggers graceful drain on n_mac before leaving office.
+        let outcome = hub.drain_node(
+            "n_mac",
+            "admin_0",
+            Some("leaving_office".to_string()),
+            Some(300),
+            1_010,
+        )?;
+        assert!(outcome.handover_signal_dispatched);
+        assert!(!outcome.immediately_drained);
+        assert_eq!(outcome.reassigned_subtask_ids, vec!["st_queued".to_string()]);
+        assert_eq!(outcome.active_subtask_ids, vec!["st_active".to_string()]);
+        assert!(hub.is_node_draining("n_mac"));
+        assert!(!hub.nodes.is_schedulable("n_mac")?);
+
+        // Queued st_queued was immediately picked up by idle n_win!
+        let st2_after = hub.get_subtask("st_queued")?.expect("st_queued");
+        assert_eq!(st2_after.owner_node_id.as_deref(), Some("n_win"));
+        assert_eq!(st2_after.status, SubtaskStatus::Running);
+
+        // n_mac saves WIP and calls khora_subtask_handoff for st_active!
+        let (st1_handed, _) = hub.handoff_subtask(
+            "n_mac",
+            "st_active",
+            "Pushed WIP branch wip/mac-handover at abc1234; remaining: run cargo test".to_string(),
+            Some("n_win".to_string()),
+            1_030,
+        )?;
+        assert_eq!(st1_handed.owner_node_id.as_deref(), Some("n_win"));
+        assert!(
+            st1_handed
+                .last_feedback
+                .as_deref()
+                .unwrap_or("")
+                .contains("[HANDOFF from n_mac]")
+        );
+
+        // Drain completion detector waits until both active subtasks and active turns clear.
+        hub.handle_turn_done(
+            "n_mac",
+            TurnDonePayload {
+                turn_id: sw1.dispatches[0].payload.turn_id.clone(),
+                status_code: 0,
+                output: "handed off".to_string(),
+                usage: khora_proto::UsageStats::default(),
+                phases: Vec::new(),
+            },
+            1_031,
+        )?;
+        for inst in &outcome.dispatches {
+            if inst.target_node_id == "n_mac" {
+                let _ = hub.handle_turn_done(
+                    "n_mac",
+                    TurnDonePayload {
+                        turn_id: inst.payload.turn_id.clone(),
+                        status_code: 0,
+                        output: "drain signal done".to_string(),
+                        usage: khora_proto::UsageStats::default(),
+                        phases: Vec::new(),
+                    },
+                    1_032,
+                );
+            }
+        }
+        let newly_done = hub.collect_newly_completed_drains(1_035);
+        assert_eq!(newly_done.len(), 1);
+        assert_eq!(newly_done[0].node_id, "n_mac");
+        assert!(hub.collect_newly_completed_drains(1_036).is_empty());
+
+        // n_mac closes lid (disconnects) at 1_050, then wakes up next morning (offline >= 600s).
+        let _ = hub.handle_node_disconnect("n_mac", ReasonCode::HeartbeatTimeout, 1_050)?;
+        assert!(hub.is_node_draining("n_mac"));
+
+        // Brief reconnect 20s later stays draining so shutdown blips do not pull new work.
+        let _ = hub.handle_node_register(make_reg("n_mac"), 1_070)?;
+        assert!(hub.is_node_draining("n_mac"));
+        assert!(!hub.nodes.is_schedulable("n_mac")?);
+
+        // Reconnect after >= 600s offline auto-resumes normal scheduling!
+        let _ = hub.handle_node_register(make_reg("n_mac"), 1_700)?;
+        assert!(!hub.is_node_draining("n_mac"));
+        assert!(hub.nodes.is_schedulable("n_mac")?);
+        Ok(())
+    }
+
+    #[test]
+    fn passive_low_weight_node_is_never_auto_assigned_when_primary_nodes_exist() -> Result<(), ErrCode>
+    {
+        let hub = HubEngine::new()?;
+        let mut sp = make_space("sp_dev", vec!["n_gemini", "n_mac", "n_light"]);
+        sp.gov_policy = GovPolicy::Autonomous;
+        hub.create_space(sp)?;
+        hub.handle_node_register(make_reg("n_gemini"), 1_000)?;
+        hub.handle_node_register(make_reg("n_mac"), 1_000)?;
+        hub.handle_node_register(make_reg("n_light"), 1_000)?;
+        hub.set_node_dispatch_weight("n_gemini", 150, 1_001)?;
+        hub.set_node_dispatch_weight("n_mac", 160, 1_001)?;
+        hub.set_node_dispatch_weight("n_light", 15, 1_001)?;
+        hub.set_independent_verify_required(true, 1_001)?;
+
+        // n_mac drains/leaves, n_gemini is Busy on task 1, only n_light (weight=15) is Idle.
+        let _ = hub.drain_node("n_mac", "admin_0", Some("offwork".to_string()), Some(600), 1_002)?;
+        let goal = hub.create_goal(
+            "admin_0",
+            khora_proto::CreateGoalBody {
+                goal_id: None,
+                space_id: "sp_dev".to_string(),
+                objective: "Dev work".to_string(),
+                acceptance_criteria: None,
+                max_retries: Some(1),
+            },
+            1_003,
+        )?;
+        let (_st1, sw1) = hub.add_subtask(
+            &goal.goal_id,
+            khora_proto::CreateSubtaskBody {
+                subtask_id: Some("st_1".to_string()),
+                owner_node_id: Some("n_gemini".to_string()),
+                verifier_node_id: None,
+                depends_on: Vec::new(),
+                required_caps: Vec::new(),
+                resource_locks: Vec::new(),
+                reasoning_effort: None,
+                content: "Core Rust fix".to_string(),
+                max_retries: Some(1),
+            },
+            1_004,
+        )?;
+        hub.handle_node_state_change(
+            StateChangePayload {
+                node_id: "n_gemini".to_string(),
+                space_id: Some("sp_dev".to_string()),
+                prev_state: LifecycleState::Idle,
+                next_state: LifecycleState::Busy,
+                reason_code: ReasonCode::EventWake,
+                turn_id: Some(sw1.dispatches[0].payload.turn_id.clone()),
+            },
+            1_005,
+        )?;
+
+        // Adding an unassigned Ready subtask must WAIT in Ready instead of auto-assigning to n_light!
+        let (st2, sw2) = hub.add_subtask(
+            &goal.goal_id,
+            khora_proto::CreateSubtaskBody {
+                subtask_id: Some("st_2".to_string()),
+                owner_node_id: None,
+                verifier_node_id: None,
+                depends_on: Vec::new(),
+                required_caps: Vec::new(),
+                resource_locks: Vec::new(),
+                reasoning_effort: None,
+                content: "Go backend refactor".to_string(),
+                max_retries: Some(1),
+            },
+            1_006,
+        )?;
+        assert_eq!(st2.status, SubtaskStatus::Ready);
+        assert_eq!(st2.owner_node_id, None);
+        assert!(
+            sw2.dispatches.is_empty(),
+            "passive node n_light (weight=15) must never receive unassigned dev subtasks"
+        );
+
+        // When n_gemini completes st_1, independent verifier must bind to n_mac (waiting in InReview),
+        // NEVER to passive n_light!
+        let (st1_done, _) = hub.complete_subtask(
+            "n_gemini",
+            "st_1",
+            true,
+            "All Rust tests pass".to_string(),
+            1_010,
+        )?;
+        assert_eq!(st1_done.status, SubtaskStatus::InReview);
+        assert_eq!(st1_done.verifier_node_id.as_deref(), Some("n_mac"));
         Ok(())
     }
 }

@@ -347,6 +347,25 @@ pub fn render_webhook_message(
 
     vars.entry("space_id".to_string())
         .or_insert_with(|| "sp_global".to_string());
+    if !vars.contains_key("from_node_id") {
+        let fallback_actor = vars
+            .get("node_id")
+            .cloned()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or_else(|| "Khora Engine".to_string());
+        vars.insert("from_node_id".to_string(), fallback_actor);
+    }
+    if !vars.contains_key("node_id") {
+        let fallback_node = vars
+            .get("from_node_id")
+            .cloned()
+            .unwrap_or_else(|| "system".to_string());
+        vars.insert("node_id".to_string(), fallback_node);
+    }
+    vars.entry("notice_title".to_string())
+        .or_insert_with(|| fallback_title.trim().to_string());
+    vars.entry("message".to_string())
+        .or_insert_with(|| fallback_summary.trim().to_string());
     vars.entry("args_preview".to_string())
         .or_insert_with(|| "-".to_string());
     vars.entry("turns".to_string())
@@ -997,5 +1016,35 @@ mod tests {
 
         let fs_err = inspect_webhook_response_body(r#"{"code":19021,"msg":"sign match fail"}"#);
         assert!(fs_err.as_deref().unwrap_or("").contains("code=19021"));
+    }
+
+    #[test]
+    fn render_webhook_message_populates_agent_notify_human_fallbacks_for_stall_alerts() {
+        let mut render = WebhookRenderConfig {
+            console_url: Some("https://console.example.com".to_string()),
+            tz_offset_min: Some(480),
+            templates: BTreeMap::new(),
+            labels: BTreeMap::new(),
+        };
+        render.templates.insert(
+            "agent_notify_human".to_string(),
+            WebhookEventTemplate {
+                title: "{from_node_id} notice: {notice_title}".to_string(),
+                body: "{message}\n- urgency: {urgency_label}".to_string(),
+            },
+        );
+        let (t, b) = render_webhook_message(
+            &render,
+            "agent_notify_human",
+            "Execution alert: worker_a turn t_31 (silent 18m)",
+            "node=worker_a | turn=t_31 | silent=1080s",
+            &json!({ "kind": "execution_stall_alert", "node_id": "worker_a", "turn_id": "t_31" }),
+            1_704_067_200,
+        );
+        assert!(!t.contains('{'));
+        assert!(!b.contains('{'));
+        assert!(t.contains("worker_a"));
+        assert!(t.contains("Execution alert: worker_a turn t_31"));
+        assert!(b.contains("silent=1080s"));
     }
 }

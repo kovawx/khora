@@ -21,7 +21,24 @@ use tokio::sync::mpsc;
 use crate::media::{MediaRecord, compose_message_with_attachments};
 use crate::state::HubState;
 
-const AGENT_REPLY_TIMEOUT_SECS: u64 = 180;
+/// Timeout for synchronous non-streaming HTTP inbound calls (`POST /v1/world/channels/inbound`).
+const SYNC_HTTP_REPLY_TIMEOUT_SECS: u64 = 180;
+/// Long-running wait ceiling for asynchronous bidirectional IM channels and SSE streams (60 min).
+/// Engineering agents routinely run builds, tests, and deployments for 5-20+ minutes; async
+/// channels stay attached with silent card keepalives instead of aborting at 180s.
+const ASYNC_CHANNEL_REPLY_TIMEOUT_SECS: u64 = 3_600;
+/// Interval between silent liveness checks & elapsed-time card keepalives during async waits.
+const ASYNC_KEEPALIVE_INTERVAL_SECS: u64 = 30;
+/// Ext-doc namespace persisting per-IM-conversation thread history and provider message ID maps.
+pub const WORLD_CHANNEL_THREADS_EXT_NS: &str = "world.channel_threads";
+/// Maximum messages retained per IM conversation thread ledger.
+const MAX_CHANNEL_THREAD_ENTRIES: usize = 16;
+/// Maximum recent IM thread exchanges injected into a follow-up prompt.
+const MAX_INJECTED_THREAD_EXCHANGES: usize = 6;
+/// Maximum total characters of injected IM thread history per turn.
+const MAX_INJECTED_THREAD_CHARS: usize = 1_800;
+/// Maximum age (seconds) for implicit sticky follow-up routing to the last active node in a thread.
+const THREAD_STICKY_ROUTING_WINDOW_SECS: i64 = 1_800;
 /// Minimum interval between live streaming card/message updates across all channel providers.
 pub const STREAM_UPDATE_MIN_INTERVAL_MS: u64 = 450;
 
@@ -43,6 +60,53 @@ pub struct InboundMessage {
     /// Optional media attachments (images, stickers, files, audio) captured by the channel driver.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub attachments: Vec<MediaRecord>,
+    /// Provider conversation/chat identifier (e.g. DingTalk `conversationId`, Feishu `chat_id`, or `dm:<sender>`).
+    #[serde(default)]
+    pub conversation_id: Option<String>,
+    /// Provider unique ID of this inbound message (e.g. DingTalk `msgId`, Feishu `message_id`).
+    #[serde(default)]
+    pub message_id: Option<String>,
+    /// Provider message ID being quoted/replied to (e.g. DingTalk `originalMsgId`, Feishu `parent_id`).
+    #[serde(default)]
+    pub reply_to_message_id: Option<String>,
+    /// Provider-supplied text snippet of the quoted/replied message (if available in callback).
+    #[serde(default)]
+    pub quoted_text: Option<String>,
+    /// Provider-supplied sender display name/ID of the quoted message (if available).
+    #[serde(default)]
+    pub quoted_sender: Option<String>,
+}
+
+/// Persisted message record inside a channel conversation thread ledger so IM multi-turn context
+/// and quote-reply resolution survive background goal churn and bot-card quote omissions.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ChannelThreadEntry {
+    #[serde(default)]
+    pub message_ids: Vec<String>,
+    pub role: String,
+    pub actor: String,
+    #[serde(default)]
+    pub node_id: Option<String>,
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    #[serde(default)]
+    pub event_kind: Option<String>,
+    #[serde(default)]
+    pub goal_id: Option<String>,
+    #[serde(default)]
+    pub subtask_id: Option<String>,
+    #[serde(default)]
+    pub approval_id: Option<String>,
+    pub text: String,
+    pub ts: i64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ChannelThreadDoc {
+    #[serde(default)]
+    entries: Vec<ChannelThreadEntry>,
+    #[serde(default)]
+    updated_at: i64,
 }
 
 /// Real-time provider-agnostic progress event emitted while a channel chat turn is executing.
@@ -55,6 +119,10 @@ pub enum InboundProgress {
         turn_id: String,
         space_id: String,
         attachment_count: usize,
+        #[serde(default)]
+        queued_behind_busy: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        busy_note: Option<String>,
     },
     /// Intermediate execution phase trace (reasoning / tool invocation / verification).
     Phase {
@@ -94,11 +162,13 @@ pub trait ChannelReplySink: Send {
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>>;
 
     /// Called once when execution finishes (for both instant commands and completed chat turns).
+    /// Returns an optional provider message/card ID so the channel thread ledger can resolve
+    /// future user quote-replies pointing back to this bot reply.
     fn on_final<'a>(
         &'a mut self,
         seq: u64,
         reply: &'a InboundReply,
-    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>>;
+    ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>>;
 }
 
 /// Formats a provider-agnostic single-line status label for intermediate turn phases.
@@ -143,11 +213,33 @@ pub fn format_accepted_markdown(
     turn_id: &str,
     attachment_count: usize,
 ) -> String {
+    format_accepted_markdown_with_note(node_id, turn_id, attachment_count, false, None)
+}
+
+/// Formats the initial status-confirmation Markdown with optional busy-queue transparency note.
+#[must_use]
+pub fn format_accepted_markdown_with_note(
+    node_id: &str,
+    turn_id: &str,
+    attachment_count: usize,
+    queued_behind_busy: bool,
+    busy_note: Option<&str>,
+) -> String {
     let att_note = if attachment_count > 0 {
         format!(" ({attachment_count} attachment(s))")
     } else {
         String::new()
     };
+    if queued_behind_busy {
+        let extra = busy_note
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| format!(" ({s})"))
+            .unwrap_or_default();
+        return format!(
+            "**{node_id}** (`{turn_id}`){att_note}\n\n> Queued: `{node_id}` is currently busy{extra} and will process this next. Tip: reply `/goal` to spin up a tracked follow-up task immediately."
+        );
+    }
     format!("**{node_id}** (`{turn_id}`){att_note}\n\n> Processing request...")
 }
 
@@ -177,6 +269,7 @@ pub async fn deliver_inbound_with_sink<S: ChannelReplySink>(
     msg: InboundMessage,
     mut sink: S,
 ) -> Option<InboundReply> {
+    let thread_key = compute_channel_thread_key(&msg);
     let (progress_tx, mut progress_rx) = mpsc::unbounded_channel();
     let state_exec = Arc::clone(&state);
     let exec_handle = tokio::spawn(async move {
@@ -197,11 +290,19 @@ pub async fn deliver_inbound_with_sink<S: ChannelReplySink>(
                 node_id,
                 turn_id,
                 attachment_count,
+                queued_behind_busy,
+                busy_note,
                 ..
             } => {
                 active_node_id = node_id.clone();
                 active_turn_id = turn_id.clone();
-                let initial_md = format_accepted_markdown(&node_id, &turn_id, attachment_count);
+                let initial_md = format_accepted_markdown_with_note(
+                    &node_id,
+                    &turn_id,
+                    attachment_count,
+                    queued_behind_busy,
+                    busy_note.as_deref(),
+                );
                 live_stream_open = sink.on_accepted(&node_id, &turn_id, &initial_md).await;
                 if live_stream_open {
                     last_push = Some(Instant::now());
@@ -254,7 +355,16 @@ pub async fn deliver_inbound_with_sink<S: ChannelReplySink>(
 
     let reply = exec_handle.await.ok()?;
     stream_seq += 1;
-    sink.on_final(stream_seq, &reply).await;
+    let outbound_msg_id = sink.on_final(stream_seq, &reply).await;
+    if let (Some(tkey), Some(out_id)) = (thread_key.as_deref(), outbound_msg_id.as_deref()) {
+        attach_outbound_message_id_to_thread(
+            &state,
+            tkey,
+            reply.turn_id.as_deref(),
+            out_id,
+            state.now_ts(),
+        );
+    }
     Some(reply)
 }
 
@@ -265,6 +375,10 @@ pub struct InboundReply {
     pub markdown: String,
     pub command_kind: String,
     pub authorized: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub node_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub turn_id: Option<String>,
 }
 
 /// Parsed operator command or direct chat message received from any IM channel.
@@ -275,7 +389,15 @@ pub enum BotCommand {
     Pause,
     Resume,
     Wake(Option<String>),
-    Cancel(String),
+    Cancel(Option<String>),
+    Recover(Option<String>),
+    Drain {
+        target_node: Option<String>,
+        reason: Option<String>,
+    },
+    Undrain(Option<String>),
+    RetrySubtask(Option<String>),
+    AcceptSubtask(Option<String>),
     Approve {
         approval_id: Option<String>,
         decision: ApprovalDecision,
@@ -312,11 +434,61 @@ pub fn parse_bot_command(raw: &str) -> BotCommand {
                 BotCommand::Wake(nid)
             }
             "cancel" | "abort" => {
-                if arg.is_empty() {
-                    BotCommand::Help
+                let nid = if arg.is_empty() {
+                    None
                 } else {
-                    BotCommand::Cancel(arg.to_string())
+                    Some(arg.to_string())
+                };
+                BotCommand::Cancel(nid)
+            }
+            "recover" => {
+                let nid = if arg.is_empty() {
+                    None
+                } else {
+                    Some(arg.to_string())
+                };
+                BotCommand::Recover(nid)
+            }
+            "drain" | "handover" | "offwork" => {
+                let mut parts = arg.splitn(2, char::is_whitespace);
+                let target_node = parts
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                let reason = parts
+                    .next()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string);
+                BotCommand::Drain {
+                    target_node,
+                    reason,
                 }
+            }
+            "undrain" | "rejoin" => {
+                let nid = if arg.is_empty() {
+                    None
+                } else {
+                    Some(arg.to_string())
+                };
+                BotCommand::Undrain(nid)
+            }
+            "retry" => {
+                let sid = if arg.is_empty() {
+                    None
+                } else {
+                    Some(arg.to_string())
+                };
+                BotCommand::RetrySubtask(sid)
+            }
+            "accept" => {
+                let sid = if arg.is_empty() {
+                    None
+                } else {
+                    Some(arg.to_string())
+                };
+                BotCommand::AcceptSubtask(sid)
             }
             "approve" | "allow" | "deny" => {
                 let mut tokens = arg.split_whitespace();
@@ -344,13 +516,7 @@ pub fn parse_bot_command(raw: &str) -> BotCommand {
                     decision,
                 }
             }
-            "goal" => {
-                if arg.is_empty() {
-                    BotCommand::Help
-                } else {
-                    BotCommand::CreateGoal(arg.to_string())
-                }
-            }
+            "goal" | "followup" | "track" => BotCommand::CreateGoal(arg.to_string()),
             other if !arg.is_empty() => BotCommand::Chat {
                 target_node: Some(other.to_string()),
                 content: arg.to_string(),
@@ -543,6 +709,8 @@ pub async fn execute_inbound_message_with_progress(
                 ),
                 command_kind: "unauthorized".to_string(),
                 authorized: false,
+                node_id: None,
+                turn_id: None,
             };
         }
     }
@@ -565,6 +733,19 @@ pub async fn execute_inbound_message_with_progress(
         parse_bot_command(&msg.text)
     };
 
+    let thread_key_for_cmd = compute_channel_thread_key(&msg);
+    let thread_doc_for_cmd = thread_key_for_cmd
+        .as_deref()
+        .map(|k| load_channel_thread(state, k))
+        .unwrap_or_default();
+    let quoted_for_cmd = resolve_quoted_thread_entry(
+        &thread_doc_for_cmd,
+        msg.reply_to_message_id.as_deref(),
+        msg.quoted_text.as_deref(),
+    )
+    .cloned()
+    .or_else(|| latest_recent_alert_entry(&thread_doc_for_cmd, now_ts).cloned());
+
     match cmd {
         BotCommand::Help => InboundReply {
             title: "Khora Commands".to_string(),
@@ -573,20 +754,27 @@ pub async fn execute_inbound_message_with_progress(
                 "- `/status` — Fleet state, active goals, and daily cost",
                 "- `/pause` | `/resume` — Toggle global autonomy guardrails",
                 "- `/wake [node]` — Wake sleeping agent(s) and advance boards",
-                "- `/cancel <node>` — Abort stuck turn on a node and re-queue subtask",
+                "- `/drain <node> [reason]` | `/undrain <node>` — Gracefully hand off work before a node goes offline (aliases: `/offwork`, `/handover`, `/rejoin`)",
+                "- `/recover [node]` — Recover stalled/blocked node (auto-fills from quoted alert)",
+                "- `/cancel [node]` — Abort stuck turn on a node and re-queue subtask",
+                "- `/retry [subtask_id]` | `/accept [subtask_id]` — Unblock a failed subtask (auto-fills from quoted alert)",
                 "- `/approve [id] [once|space|deny]` | `/deny [id]` — Resolve pending approval",
-                "- `/goal <objective>` — Create a new unattended goal",
-                "- `@<node> <message>` / `/<node> <message>` or plain text — Chat with an agent",
+                "- `/goal [objective]` | `/followup [note]` — Turn quoted alert or text into a tracked Goal immediately",
+                "- `@<node> <message>` / `/<node> <message>` or quote any alert/reply to follow up directly",
             ]
             .join("\n"),
             command_kind: "help".to_string(),
             authorized: true,
+            node_id: None,
+            turn_id: None,
         },
         BotCommand::Status => InboundReply {
             title: "Khora Status".to_string(),
             markdown: build_status_markdown(state, now_ts),
             command_kind: "status".to_string(),
             authorized: true,
+            node_id: None,
+            turn_id: None,
         },
         BotCommand::Pause => {
             let text = match state.engine().set_autonomy_paused(true, now_ts) {
@@ -598,6 +786,8 @@ pub async fn execute_inbound_message_with_progress(
                 markdown: text,
                 command_kind: "pause".to_string(),
                 authorized: true,
+                node_id: None,
+                turn_id: None,
             }
         }
         BotCommand::Resume => {
@@ -618,6 +808,8 @@ pub async fn execute_inbound_message_with_progress(
                 markdown: text,
                 command_kind: "resume".to_string(),
                 authorized: true,
+                node_id: None,
+                turn_id: None,
             }
         }
         BotCommand::Wake(maybe_node) => {
@@ -650,37 +842,214 @@ pub async fn execute_inbound_message_with_progress(
                 markdown: text,
                 command_kind: "wake".to_string(),
                 authorized: true,
+                node_id: None,
+                turn_id: None,
             }
         }
-        BotCommand::Cancel(raw_node_id) => {
-            let node_id = resolve_live_node_id(state, &raw_node_id);
-            let reason = format!("channel_bot_cancel({})", msg.provider);
-            let text = match state.cancel_node_turns(&node_id, Some(&reason), true, now_ts) {
-                Ok((ids, dispatched)) => format!(
-                    "Cancelled `{}` active turn(s) on `{node_id}` ({:?}); re-dispatched `{dispatched}`.",
-                    ids.len(),
-                    ids
-                ),
-                Err(e) => format!("Cancel failed for `{node_id}`: `{e:?}`"),
+        BotCommand::Cancel(maybe_node_id) => {
+            let resolved = maybe_node_id
+                .map(|raw| resolve_live_node_id(state, &raw))
+                .or_else(|| quoted_for_cmd.as_ref().and_then(|e| e.node_id.clone()));
+            let text = match resolved {
+                Some(node_id) => {
+                    let reason = format!("channel_bot_cancel({})", msg.provider);
+                    match state.cancel_node_turns(&node_id, Some(&reason), true, now_ts) {
+                        Ok((ids, dispatched)) => format!(
+                            "Cancelled `{}` active turn(s) on `{node_id}` ({:?}); re-dispatched `{dispatched}`.",
+                            ids.len(),
+                            ids
+                        ),
+                        Err(e) => format!("Cancel failed for `{node_id}`: `{e:?}`"),
+                    }
+                }
+                None => "Specify a node (`/cancel <node>`) or quote an alert first.".to_string(),
             };
             InboundReply {
                 title: "Khora Cancel".to_string(),
                 markdown: text,
                 command_kind: "cancel".to_string(),
                 authorized: true,
+                node_id: None,
+                turn_id: None,
+            }
+        }
+        BotCommand::Recover(maybe_node_id) => {
+            let resolved = maybe_node_id
+                .map(|raw| resolve_live_node_id(state, &raw))
+                .or_else(|| quoted_for_cmd.as_ref().and_then(|e| e.node_id.clone()));
+            let text = match resolved {
+                Some(node_id) => {
+                    let _ = state.engine().wake_sleeping_node(&node_id, now_ts);
+                    match state.engine().recover_blocked_node(&node_id, now_ts) {
+                        Ok((_, sweep)) => {
+                            let dispatched = sweep.dispatches.len();
+                            state.forward_handoffs(&sweep.dispatches);
+                            format!(
+                                "Recovered node `{node_id}` and swept `{dispatched}` ready task(s)."
+                            )
+                        }
+                        Err(e) => format!("Recover failed for `{node_id}`: `{e:?}`"),
+                    }
+                }
+                None => "Specify a node (`/recover <node>`) or quote an alert first.".to_string(),
+            };
+            InboundReply {
+                title: "Khora Recover".to_string(),
+                markdown: text,
+                command_kind: "recover".to_string(),
+                authorized: true,
+                node_id: None,
+                turn_id: None,
+            }
+        }
+        BotCommand::Drain {
+            target_node,
+            reason,
+        } => {
+            let resolved = target_node
+                .map(|raw| resolve_live_node_id(state, &raw))
+                .or_else(|| quoted_for_cmd.as_ref().and_then(|e| e.node_id.clone()));
+            let text = match resolved {
+                Some(node_id) => match state.engine().drain_node(
+                    &node_id,
+                    &actor_id,
+                    reason,
+                    None,
+                    now_ts,
+                ) {
+                    Ok(outcome) => {
+                        state.forward_handoffs(&outcome.dispatches);
+                        if outcome.immediately_drained {
+                            format!(
+                                "Node `{node_id}` is now **draining** and has **0 active subtasks** (reassigned {} queued subtask(s), {} review(s)). Safe to go offline immediately! It will auto-resume scheduling when reconnecting after >=10m offline (or run `/undrain {node_id}` anytime).",
+                                outcome.reassigned_subtask_ids.len(),
+                                outcome.reassigned_verification_ids.len()
+                            )
+                        } else {
+                            format!(
+                                "Node `{node_id}` entered **draining** mode (new tasks blocked; reassigned {} queued subtask(s) & {} review(s)). Sent urgent handover signal for {} active subtask(s) ({}); you will be notified as soon as handoff finishes (deadline 10m; safe to close lid anytime and peers will auto-takeover).",
+                                outcome.reassigned_subtask_ids.len(),
+                                outcome.reassigned_verification_ids.len(),
+                                outcome.active_subtask_ids.len(),
+                                outcome.active_subtask_ids.join(", ")
+                            )
+                        }
+                    }
+                    Err(e) => format!("Drain failed for `{node_id}`: `{e:?}`"),
+                },
+                None => "Specify a node (`/drain <node> [reason]`, e.g. `/drain codex`) or quote an alert first.".to_string(),
+            };
+            InboundReply {
+                title: "Khora Node Drain".to_string(),
+                markdown: text,
+                command_kind: "drain".to_string(),
+                authorized: true,
+                node_id: None,
+                turn_id: None,
+            }
+        }
+        BotCommand::Undrain(maybe_node_id) => {
+            let resolved = maybe_node_id
+                .map(|raw| resolve_live_node_id(state, &raw))
+                .or_else(|| quoted_for_cmd.as_ref().and_then(|e| e.node_id.clone()));
+            let text = match resolved {
+                Some(node_id) => match state.engine().undrain_node(&node_id, &actor_id, now_ts) {
+                    Ok(sweep) => {
+                        state.forward_handoffs(&sweep.dispatches);
+                        format!(
+                            "Node `{node_id}` resumed normal scheduling (undrained); dispatched `{}` ready task(s).",
+                            sweep.dispatches.len()
+                        )
+                    }
+                    Err(e) => format!("Undrain failed for `{node_id}`: `{e:?}`"),
+                },
+                None => "Specify a node (`/undrain <node>`).".to_string(),
+            };
+            InboundReply {
+                title: "Khora Node Resume".to_string(),
+                markdown: text,
+                command_kind: "undrain".to_string(),
+                authorized: true,
+                node_id: None,
+                turn_id: None,
+            }
+        }
+        BotCommand::RetrySubtask(maybe_subtask_id) => {
+            let resolved = maybe_subtask_id
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| quoted_for_cmd.as_ref().and_then(|e| e.subtask_id.clone()));
+            let text = match resolved {
+                Some(st_id) => match state.engine().retry_failed_subtask(
+                    &st_id,
+                    1,
+                    Some(format!("Retried via IM channel command ({actor_id})")),
+                    now_ts,
+                ) {
+                    Ok((st, dispatches)) => {
+                        let dispatched = dispatches.len();
+                        state.forward_handoffs(&dispatches);
+                        format!(
+                            "Re-queued subtask `{}` (goal `{}`); dispatched `{dispatched}` turn(s).",
+                            st.subtask_id, st.goal_id
+                        )
+                    }
+                    Err(e) => format!("Retry failed for subtask `{st_id}`: `{e:?}`"),
+                },
+                None => "Specify a subtask (`/retry <subtask_id>`) or quote a blocked-subtask alert.".to_string(),
+            };
+            InboundReply {
+                title: "Khora Retry".to_string(),
+                markdown: text,
+                command_kind: "retry".to_string(),
+                authorized: true,
+                node_id: None,
+                turn_id: None,
+            }
+        }
+        BotCommand::AcceptSubtask(maybe_subtask_id) => {
+            let resolved = maybe_subtask_id
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| quoted_for_cmd.as_ref().and_then(|e| e.subtask_id.clone()));
+            let text = match resolved {
+                Some(st_id) => match state.engine().accept_subtask_override(
+                    &st_id,
+                    Some(format!("Accepted via IM channel command ({actor_id})")),
+                    now_ts,
+                ) {
+                    Ok((st, dispatches)) => {
+                        let dispatched = dispatches.len();
+                        state.forward_handoffs(&dispatches);
+                        format!(
+                            "Accepted subtask `{}` (goal `{}`); unblocked & dispatched `{dispatched}` downstream turn(s).",
+                            st.subtask_id, st.goal_id
+                        )
+                    }
+                    Err(e) => format!("Accept override failed for subtask `{st_id}`: `{e:?}`"),
+                },
+                None => "Specify a subtask (`/accept <subtask_id>`) or quote a blocked-subtask alert.".to_string(),
+            };
+            InboundReply {
+                title: "Khora Accept".to_string(),
+                markdown: text,
+                command_kind: "accept".to_string(),
+                authorized: true,
+                node_id: None,
+                turn_id: None,
             }
         }
         BotCommand::Approve {
             approval_id,
             decision,
         } => {
-            let resolved_id = approval_id.or_else(|| {
-                state
-                    .engine()
-                    .list_pending_approvals()
-                    .ok()
-                    .and_then(|v| v.into_iter().next().map(|a| a.approval_id))
-            });
+            let resolved_id = approval_id
+                .or_else(|| quoted_for_cmd.as_ref().and_then(|e| e.approval_id.clone()))
+                .or_else(|| {
+                    state
+                        .engine()
+                        .list_pending_approvals()
+                        .ok()
+                        .and_then(|v| v.into_iter().next().map(|a| a.approval_id))
+                });
             let text = match resolved_id {
                 Some(aid) => match state.resolve_approval(
                     &actor_id,
@@ -699,17 +1068,57 @@ pub async fn execute_inbound_message_with_progress(
                 markdown: text,
                 command_kind: "approve".to_string(),
                 authorized: true,
+                node_id: None,
+                turn_id: None,
             }
         }
-        BotCommand::CreateGoal(objective) => {
-            let sid = resolve_engine_space_id(state, msg.explicit_space_id.as_deref(), None);
+        BotCommand::CreateGoal(raw_objective) => {
+            let trimmed_obj = raw_objective.trim();
+            let (objective, criteria) = if let Some(ref alert) = quoted_for_cmd {
+                let obj = if trimmed_obj.is_empty() {
+                    format!(
+                        "Follow up on alert from {}: {}",
+                        alert.node_id.as_deref().unwrap_or(&alert.actor),
+                        truncate_thread_text(alert.text.lines().next().unwrap_or(&alert.text), 120)
+                    )
+                } else {
+                    trimmed_obj.to_string()
+                };
+                let crit = format!(
+                    "Triggered as IM follow-up to alert/message from `{}`:\n\n{}\n\nOperator instruction: {}",
+                    alert.node_id.as_deref().unwrap_or(&alert.actor),
+                    alert.text,
+                    if trimmed_obj.is_empty() {
+                        "Diagnose root cause, remediate or verify stability, and report outcome via khora_notify_human."
+                    } else {
+                        trimmed_obj
+                    }
+                );
+                (obj, Some(crit))
+            } else if trimmed_obj.is_empty() {
+                return InboundReply {
+                    title: "Khora Goal".to_string(),
+                    markdown: "Usage: `/goal <objective>` (or quote any alert and send `/goal` or `/followup` to turn it into a tracked task).".to_string(),
+                    command_kind: "goal".to_string(),
+                    authorized: true,
+                    node_id: None,
+                    turn_id: None,
+                };
+            } else {
+                (trimmed_obj.to_string(), None)
+            };
+            let sid = resolve_engine_space_id(
+                state,
+                msg.explicit_space_id.as_deref(),
+                quoted_for_cmd.as_ref().and_then(|e| e.node_id.as_deref()),
+            );
             let text = match state.engine().create_goal(
                 &actor_id,
                 CreateGoalBody {
                     goal_id: None,
                     space_id: sid.clone(),
                     objective: objective.clone(),
-                    acceptance_criteria: None,
+                    acceptance_criteria: criteria,
                     max_retries: Some(2),
                 },
                 now_ts,
@@ -720,10 +1129,10 @@ pub async fn execute_inbound_message_with_progress(
                             state.forward_handoffs(&[dispatch]);
                             format!("Auto-planning dispatched to `{planner}`.")
                         }
-                        Err(_) => "Goal created (add subtasks in Console).".to_string(),
+                        Err(_) => "Goal created (will auto-plan when a teammate is free).".to_string(),
                     };
                     format!(
-                        "Created goal `{}` in `{sid}`.\n- Objective: {objective}\n- {plan_note}",
+                        "Created tracked follow-up goal `{}` in `{sid}`.\n- Objective: {objective}\n- {plan_note}",
                         goal.goal_id
                     )
                 }
@@ -734,12 +1143,26 @@ pub async fn execute_inbound_message_with_progress(
                 markdown: text,
                 command_kind: "goal".to_string(),
                 authorized: true,
+                node_id: None,
+                turn_id: None,
             }
         }
         BotCommand::Chat {
             target_node,
             content: msg_text,
         } => {
+            let thread_key = compute_channel_thread_key(&msg);
+            let thread_doc = thread_key
+                .as_deref()
+                .map(|k| load_channel_thread(state, k))
+                .unwrap_or_default();
+            let quoted_entry = resolve_quoted_thread_entry(
+                &thread_doc,
+                msg.reply_to_message_id.as_deref(),
+                msg.quoted_text.as_deref(),
+            )
+            .cloned();
+
             let explicit_target = target_node
                 .map(|raw| resolve_live_node_id(state, &raw))
                 .filter(|s| !s.is_empty())
@@ -751,14 +1174,32 @@ pub async fn execute_inbound_message_with_progress(
                         .map(|raw| resolve_live_node_id(state, raw))
                 });
 
+            // Sticky Quote Routing: when the user quotes/replies to a specific agent's message
+            // without explicitly @-mentioning a different agent, route straight back to that agent.
+            let quoted_target = if explicit_target.is_none() {
+                quoted_entry
+                    .as_ref()
+                    .and_then(|e| e.node_id.as_deref())
+                    .filter(|nid| is_node_routable(state, nid))
+                    .map(str::to_string)
+            } else {
+                None
+            };
+
+            let routing_text = build_routing_hint_text(
+                quoted_entry.as_ref(),
+                msg.quoted_text.as_deref(),
+                &msg_text,
+            );
             let hint_space_id =
                 resolve_engine_space_id(state, msg.explicit_space_id.as_deref(), None);
             let mut jev_picked: Option<String> = None;
             if explicit_target.is_none()
+                && quoted_target.is_none()
                 && let Some(route) = crate::decision::decide_inbound_route(
                     state,
                     Some(&hint_space_id),
-                    &msg_text,
+                    &routing_text,
                     msg.attachments.len(),
                 )
                 .await
@@ -769,6 +1210,8 @@ pub async fn execute_inbound_message_with_progress(
                         markdown: build_status_markdown(state, now_ts),
                         command_kind: "status".to_string(),
                         authorized: true,
+                        node_id: None,
+                        turn_id: None,
                     };
                 }
                 if route.intent == "create_goal"
@@ -802,15 +1245,49 @@ pub async fn execute_inbound_message_with_progress(
                             ),
                             command_kind: "goal".to_string(),
                             authorized: true,
+                            node_id: None,
+                            turn_id: None,
                         };
                     }
                 }
                 jev_picked = route.target_node;
             }
 
-            let chosen_node = explicit_target
+            let sticky_thread_target = if explicit_target.is_none()
+                && quoted_target.is_none()
+                && jev_picked.is_none()
+            {
+                recent_sticky_thread_node(state, &thread_doc, now_ts)
+            } else {
+                None
+            };
+
+            let chosen_node_initial = explicit_target
+                .clone()
+                .or(quoted_target)
                 .or(jev_picked)
+                .or(sticky_thread_target)
                 .or_else(|| pick_default_chat_node(state));
+
+            // Busy-Aware IM Triage: if the user did NOT explicitly @-pin a node, and the
+            // implicitly routed node (e.g. an alert sender) is currently Busy on a long background
+            // task, hand off immediate explanation/triage to an Idle online teammate (with full
+            // quoted alert context) instead of stalling the user behind a 15-minute queue!
+            let mut busy_triage_note: Option<String> = None;
+            let chosen_node = match chosen_node_initial {
+                Some(ref nid) if explicit_target.is_none() && is_node_currently_busy(state, nid) => {
+                    if let Some(idle_peer) = pick_idle_triage_node(state, Some(nid)) {
+                        busy_triage_note = Some(format!(
+                            "`{nid}` is currently busy on an active background task, so `{idle_peer}` is handling this reply immediately with the full quoted alert/conversation context. If follow-up execution is needed, use `khora_goal_create` or `khora_speak`."
+                        ));
+                        Some(idle_peer)
+                    } else {
+                        Some(nid.clone())
+                    }
+                }
+                other => other,
+            };
+
             let space_id = resolve_engine_space_id(
                 state,
                 msg.explicit_space_id.as_deref(),
@@ -823,11 +1300,30 @@ pub async fn execute_inbound_message_with_progress(
                     markdown: "No available online agent node found.".to_string(),
                     command_kind: "chat".to_string(),
                     authorized: true,
+                    node_id: None,
+                    turn_id: None,
                 };
             };
 
+            let target_busy_before_dispatch = is_node_currently_busy(state, &node_id);
+            let target_busy_turn_hint = if target_busy_before_dispatch {
+                active_turn_summary_for_node(state, &node_id)
+            } else {
+                None
+            };
+
             let attachment_count = msg.attachments.len();
-            let composed_content = compose_message_with_attachments(&msg_text, &msg.attachments);
+            let mut enriched_text = build_channel_context_prompt(
+                &thread_doc,
+                quoted_entry.as_ref(),
+                msg.quoted_text.as_deref(),
+                msg.quoted_sender.as_deref(),
+                &msg_text,
+            );
+            if let Some(ref note) = busy_triage_note {
+                enriched_text = format!("[System Routing Note]\n{note}\n\n{enriched_text}");
+            }
+            let composed_content = compose_message_with_attachments(&enriched_text, &msg.attachments);
             let _ = state.engine().wake_sleeping_node(&node_id, now_ts);
 
             let mut rx = state.engine().events().subscribe();
@@ -850,6 +1346,8 @@ pub async fn execute_inbound_message_with_progress(
                             ),
                             command_kind: "chat".to_string(),
                             authorized: true,
+                            node_id: Some(node_id),
+                            turn_id: None,
                         };
                     }
                     d
@@ -862,86 +1360,999 @@ pub async fn execute_inbound_message_with_progress(
                         ),
                         command_kind: "chat".to_string(),
                         authorized: true,
+                        node_id: Some(node_id),
+                        turn_id: None,
                     };
                 }
             };
             let turn_id = dispatch.payload.turn_id.clone();
+
+            // Persist the inbound user message into the channel thread ledger immediately.
+            if let Some(ref tkey) = thread_key {
+                let mut mids = Vec::new();
+                if let Some(mid) = msg.message_id.as_deref().map(str::trim).filter(|s| !s.is_empty())
+                {
+                    mids.push(mid.to_string());
+                }
+                append_channel_thread_entry(
+                    state,
+                    tkey,
+                    ChannelThreadEntry {
+                        message_ids: mids,
+                        role: "user".to_string(),
+                        actor: if msg.sender_id.trim().is_empty() {
+                            actor_id.clone()
+                        } else {
+                            msg.sender_id.clone()
+                        },
+                        node_id: Some(node_id.clone()),
+                        turn_id: Some(turn_id.clone()),
+                        event_kind: None,
+                        goal_id: None,
+                        subtask_id: None,
+                        approval_id: None,
+                        text: truncate_thread_text(&msg_text, 1_200),
+                        ts: now_ts,
+                    },
+                    now_ts,
+                );
+            }
+
             if let Some(ref tx) = progress_tx {
                 let _ = tx.send(InboundProgress::Accepted {
                     node_id: node_id.clone(),
                     turn_id: turn_id.clone(),
                     space_id: space_id.clone(),
                     attachment_count,
+                    queued_behind_busy: target_busy_before_dispatch,
+                    busy_note: target_busy_turn_hint,
                 });
             }
 
-            let reply = tokio::time::timeout(Duration::from_secs(AGENT_REPLY_TIMEOUT_SECS), async {
+            let is_async_channel = progress_tx.is_some();
+            let _live_waiter_guard = if is_async_channel {
+                state.mark_channel_waiter_active(&turn_id);
+                persist_pending_channel_reply(
+                    state,
+                    &PendingChannelReply {
+                        turn_id: turn_id.clone(),
+                        channel_id: msg.channel_id.clone(),
+                        provider: msg.provider.clone(),
+                        thread_key: thread_key.clone(),
+                        node_id: node_id.clone(),
+                        space_id: space_id.clone(),
+                        conversation_id: msg.conversation_id.clone(),
+                        sender_id: msg.sender_id.clone(),
+                        user_prompt_preview: truncate_thread_text(&msg_text, 140),
+                        created_at: now_ts,
+                    },
+                    now_ts,
+                );
+                Some(LiveChannelWaiterGuard {
+                    state,
+                    turn_id: turn_id.clone(),
+                })
+            } else {
+                None
+            };
+            let timeout_secs = if is_async_channel {
+                ASYNC_CHANNEL_REPLY_TIMEOUT_SECS
+            } else {
+                SYNC_HTTP_REPLY_TIMEOUT_SECS
+            };
+            let started_at = Instant::now();
+
+            let reply = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
                 let mut accumulated = String::new();
+                let mut last_phase_label = String::from("Working");
+                let mut keepalive =
+                    tokio::time::interval(Duration::from_secs(ASYNC_KEEPALIVE_INTERVAL_SECS));
+                keepalive.tick().await;
+
                 loop {
-                    match rx.recv().await {
-                        Ok(HubEvent::TurnStream(ev)) if ev.turn_id == turn_id => {
-                            match ev.event_kind {
-                                StreamEventKind::Done => {
-                                    let final_text = if !ev.delta.trim().is_empty() {
-                                        ev.delta
-                                    } else {
-                                        accumulated
-                                    };
-                                    return Some(final_text);
-                                }
-                                StreamEventKind::Chunk => {
-                                    if ev.phase_code == PhaseCode::OutputDelta {
-                                        accumulated.push_str(&ev.delta);
-                                        if let Some(ref tx) = progress_tx {
-                                            let _ = tx.send(InboundProgress::Delta {
-                                                node_id: node_id.clone(),
-                                                turn_id: turn_id.clone(),
-                                                accumulated: accumulated.clone(),
-                                            });
+                    tokio::select! {
+                        recv_res = rx.recv() => {
+                            match recv_res {
+                                Ok(HubEvent::TurnStream(ev)) if ev.turn_id == turn_id => {
+                                    match ev.event_kind {
+                                        StreamEventKind::Done => {
+                                            let final_text = if !ev.delta.trim().is_empty() {
+                                                ev.delta
+                                            } else {
+                                                accumulated
+                                            };
+                                            return Some(final_text);
                                         }
-                                    } else if let Some(ref tx) = progress_tx {
-                                        let summary: String = ev
-                                            .delta
-                                            .trim()
-                                            .chars()
-                                            .take(80)
-                                            .collect();
-                                        let _ = tx.send(InboundProgress::Phase {
-                                            node_id: node_id.clone(),
-                                            turn_id: turn_id.clone(),
-                                            phase_code: ev.phase_code,
-                                            summary,
-                                        });
+                                        StreamEventKind::Chunk => {
+                                            if ev.phase_code == PhaseCode::OutputDelta {
+                                                accumulated.push_str(&ev.delta);
+                                                if let Some(ref tx) = progress_tx {
+                                                    let _ = tx.send(InboundProgress::Delta {
+                                                        node_id: node_id.clone(),
+                                                        turn_id: turn_id.clone(),
+                                                        accumulated: accumulated.clone(),
+                                                    });
+                                                }
+                                            } else {
+                                                let summary: String = ev
+                                                    .delta
+                                                    .trim()
+                                                    .chars()
+                                                    .take(80)
+                                                    .collect();
+                                                if !summary.is_empty() {
+                                                    last_phase_label = summary.clone();
+                                                }
+                                                if let Some(ref tx) = progress_tx {
+                                                    let _ = tx.send(InboundProgress::Phase {
+                                                        node_id: node_id.clone(),
+                                                        turn_id: turn_id.clone(),
+                                                        phase_code: ev.phase_code,
+                                                        summary,
+                                                    });
+                                                }
+                                            }
+                                        }
                                     }
                                 }
+                                Ok(_) => {}
+                                Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                    // Recover immediately if the Done event fell in a lagged gap.
+                                    if let Some(done_out) =
+                                        lookup_completed_turn_output(state, &node_id, &space_id, &turn_id)
+                                    {
+                                        return Some(done_out);
+                                    }
+                                    continue;
+                                }
+                                Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
                             }
                         }
-                        Ok(_) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => continue,
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => return None,
+                        _ = keepalive.tick() => {
+                            // 1. Check persisted TurnDone in case broadcast lagged or node reconnected.
+                            if let Some(done_out) =
+                                lookup_completed_turn_output(state, &node_id, &space_id, &turn_id)
+                            {
+                                return Some(done_out);
+                            }
+                            // 2. Refresh elapsed status silently on the live streaming card.
+                            if let Some(ref tx) = progress_tx {
+                                let elapsed_secs = started_at.elapsed().as_secs();
+                                let mins = elapsed_secs / 60;
+                                let secs = elapsed_secs % 60;
+                                let elapsed_label = if mins > 0 {
+                                    format!("{mins}m {secs:02}s")
+                                } else {
+                                    format!("{secs}s")
+                                };
+                                let _ = tx.send(InboundProgress::Phase {
+                                    node_id: node_id.clone(),
+                                    turn_id: turn_id.clone(),
+                                    phase_code: PhaseCode::ToolExec,
+                                    summary: format!(
+                                        "Still working ({elapsed_label}) · {last_phase_label}"
+                                    ),
+                                });
+                            }
+                        }
                     }
                 }
             })
             .await;
 
-            let body = match reply {
+            let (body, raw_reply_for_ledger, turn_finished) = match reply {
                 Ok(Some(text)) if !text.trim().is_empty() => {
-                    format!("**{node_id}** (`{turn_id}`):\n\n{}", text.trim())
+                    let clean = text.trim().to_string();
+                    (
+                        format!("**{node_id}** (`{turn_id}`):\n\n{clean}"),
+                        Some(clean),
+                        true,
+                    )
                 }
-                Ok(Some(_)) => format!("**{node_id}** completed turn `{turn_id}` (empty output)."),
-                Ok(None) => format!("Stream closed while waiting for `{node_id}` (`{turn_id}`)."),
-                Err(_) => format!(
-                    "**{node_id}** is still working on `{turn_id}` (>{AGENT_REPLY_TIMEOUT_SECS}s). Use `/status` or open Console to inspect progress."
+                Ok(Some(_)) => (
+                    format!("**{node_id}** completed turn `{turn_id}` (empty output)."),
+                    None,
+                    true,
+                ),
+                Ok(None) => (
+                    format!("Stream closed while waiting for `{node_id}` (`{turn_id}`)."),
+                    None,
+                    false,
+                ),
+                Err(_) => (
+                    format!(
+                        "**{node_id}** is still working on `{turn_id}` (>{timeout_secs}s). Use `/status` or open Console to inspect progress."
+                    ),
+                    None,
+                    false,
                 ),
             };
+            if is_async_channel && turn_finished {
+                delete_pending_channel_reply(state, &turn_id);
+            }
+
+            if let (Some(tkey), Some(clean_reply)) = (thread_key.as_deref(), raw_reply_for_ledger) {
+                append_channel_thread_entry(
+                    state,
+                    tkey,
+                    ChannelThreadEntry {
+                        message_ids: Vec::new(),
+                        role: "assistant".to_string(),
+                        actor: node_id.clone(),
+                        node_id: Some(node_id.clone()),
+                        turn_id: Some(turn_id.clone()),
+                        event_kind: None,
+                        goal_id: None,
+                        subtask_id: None,
+                        approval_id: None,
+                        text: truncate_thread_text(&clean_reply, 1_200),
+                        ts: state.now_ts(),
+                    },
+                    state.now_ts(),
+                );
+            }
+
             InboundReply {
                 title: format!("Khora - {node_id}"),
                 markdown: body,
                 command_kind: "chat".to_string(),
                 authorized: true,
+                node_id: Some(node_id),
+                turn_id: Some(turn_id),
             }
         }
     }
+}
+
+/// Persistent ext-store namespace tracking in-flight async IM channel replies so replies
+/// survive `khora-hub` restarts (delivered automatically on late `TurnDone`, or explicitly
+/// notified when a turn was lost across a restart).
+pub const WORLD_CHANNEL_PENDING_REPLIES_EXT_NS: &str = "world.channel_pending_replies";
+const ORPHANED_CHANNEL_REPLY_GRACE_SECS: i64 = 120;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct PendingChannelReply {
+    turn_id: String,
+    channel_id: String,
+    provider: String,
+    #[serde(default)]
+    thread_key: Option<String>,
+    node_id: String,
+    #[serde(default)]
+    space_id: String,
+    #[serde(default)]
+    conversation_id: Option<String>,
+    #[serde(default)]
+    sender_id: String,
+    #[serde(default)]
+    user_prompt_preview: String,
+    created_at: i64,
+}
+
+struct LiveChannelWaiterGuard<'a> {
+    state: &'a HubState,
+    turn_id: String,
+}
+
+impl Drop for LiveChannelWaiterGuard<'_> {
+    fn drop(&mut self) {
+        self.state.clear_channel_waiter(&self.turn_id);
+    }
+}
+
+fn persist_pending_channel_reply(state: &HubState, entry: &PendingChannelReply, now_ts: i64) {
+    let key = sanitize_ext_key_part(&entry.turn_id, 64);
+    if key.is_empty() {
+        return;
+    }
+    if let Ok(val) = serde_json::to_value(entry) {
+        let _ = state.engine().put_ext_doc(
+            WORLD_CHANNEL_PENDING_REPLIES_EXT_NS,
+            &key,
+            val,
+            now_ts,
+        );
+    }
+}
+
+fn delete_pending_channel_reply(state: &HubState, turn_id: &str) {
+    let key = sanitize_ext_key_part(turn_id, 64);
+    if !key.is_empty() {
+        let _ = state
+            .engine()
+            .delete_ext_doc(WORLD_CHANNEL_PENDING_REPLIES_EXT_NS, &key);
+    }
+}
+
+fn take_pending_channel_reply(state: &HubState, turn_id: &str) -> Option<PendingChannelReply> {
+    let key = sanitize_ext_key_part(turn_id, 64);
+    if key.is_empty() {
+        return None;
+    }
+    let doc = state
+        .engine()
+        .get_ext_doc(WORLD_CHANNEL_PENDING_REPLIES_EXT_NS, &key)
+        .ok()?;
+    let entry: PendingChannelReply = serde_json::from_value(doc.data).ok()?;
+    let removed = state
+        .engine()
+        .delete_ext_doc(WORLD_CHANNEL_PENDING_REPLIES_EXT_NS, &key)
+        .ok()
+        .unwrap_or(false);
+    if removed { Some(entry) } else { None }
+}
+
+fn send_single_channel_proactive_message(
+    state: &HubState,
+    channel_id: &str,
+    event: &str,
+    title: String,
+    summary: String,
+    data: Value,
+    now_ts: i64,
+) {
+    let cfg = state.get_webhook_config();
+    let targets: Vec<_> = cfg
+        .webhooks
+        .into_iter()
+        .filter(|ep| ep.enabled && ep.id == channel_id)
+        .collect();
+    if targets.is_empty() {
+        return;
+    }
+    crate::webhooks::spawn_webhook_fanout_with_actions(
+        targets,
+        cfg.render,
+        event.to_string(),
+        title,
+        summary,
+        data,
+        now_ts,
+        Vec::new(),
+    );
+}
+
+/// Called from `OpCode::TurnDone` handling: if an async IM reply was waiting on `turn_id`
+/// before a Hub restart (or past the live streaming timeout) and no live in-memory waiter
+/// exists anymore, proactively delivers the finished reply back to the originating channel.
+pub fn maybe_deliver_recovered_channel_reply(
+    state: &HubState,
+    node_id: &str,
+    turn_id: &str,
+    output: &str,
+    now_ts: i64,
+) {
+    if state.has_live_channel_waiter(turn_id) {
+        return;
+    }
+    let Some(pending) = take_pending_channel_reply(state, turn_id) else {
+        return;
+    };
+    let clean = output.trim();
+    let reply_text = if clean.is_empty() {
+        format!("**{node_id}** completed turn `{turn_id}` (empty output).")
+    } else {
+        format!("**{node_id}** (`{turn_id}`):\n\n{clean}")
+    };
+    if let Some(ref tkey) = pending.thread_key
+        && !clean.is_empty()
+    {
+        append_channel_thread_entry(
+            state,
+            tkey,
+            ChannelThreadEntry {
+                message_ids: Vec::new(),
+                role: "assistant".to_string(),
+                actor: node_id.to_string(),
+                node_id: Some(node_id.to_string()),
+                turn_id: Some(turn_id.to_string()),
+                event_kind: None,
+                goal_id: None,
+                subtask_id: None,
+                approval_id: None,
+                text: truncate_thread_text(clean, 1_200),
+                ts: now_ts,
+            },
+            now_ts,
+        );
+    }
+    let title = format!("Khora - {node_id}");
+    let data = serde_json::json!({
+        "node_id": node_id,
+        "from_node_id": node_id,
+        "turn_id": turn_id,
+        "channel_id": pending.channel_id,
+        "provider": pending.provider,
+        "recovered_after_restart": true,
+        "message": reply_text,
+    });
+    send_single_channel_proactive_message(
+        state,
+        &pending.channel_id,
+        "channel_recovered_reply",
+        title,
+        reply_text,
+        data,
+        now_ts,
+    );
+}
+
+/// Maintenance sweep: detects persisted async IM replies orphaned by a Hub restart whose
+/// target turn is no longer active on the node, and sends a clear recovery notice instead of
+/// leaving the user silently hanging forever.
+pub fn sweep_orphaned_channel_replies(state: &HubState, now_ts: i64) -> usize {
+    let Ok(docs) = state
+        .engine()
+        .list_ext_docs(WORLD_CHANNEL_PENDING_REPLIES_EXT_NS)
+    else {
+        return 0;
+    };
+    let mut swept = 0usize;
+    for doc in docs {
+        let Ok(pending) = serde_json::from_value::<PendingChannelReply>(doc.data) else {
+            let _ = state
+                .engine()
+                .delete_ext_doc(WORLD_CHANNEL_PENDING_REPLIES_EXT_NS, &doc.key);
+            continue;
+        };
+        if state.has_live_channel_waiter(&pending.turn_id) {
+            continue;
+        }
+        if now_ts.saturating_sub(pending.created_at) < ORPHANED_CHANNEL_REPLY_GRACE_SECS {
+            continue;
+        }
+        let turn_still_active = state
+            .engine()
+            .nodes()
+            .get_node(&pending.node_id)
+            .ok()
+            .flatten()
+            .is_some_and(|rec| {
+                rec.active_turns
+                    .iter()
+                    .any(|t| t.turn_id == pending.turn_id)
+            });
+        if turn_still_active {
+            continue;
+        }
+        let Some(claimed) = take_pending_channel_reply(state, &pending.turn_id) else {
+            continue;
+        };
+        // Check whether TurnDone already landed in event_log right before the sweep.
+        let lookup_space = if claimed.space_id.trim().is_empty() {
+            "sp_global"
+        } else {
+            claimed.space_id.as_str()
+        };
+        if let Some(done_out) = lookup_completed_turn_output(
+            state,
+            &claimed.node_id,
+            lookup_space,
+            &claimed.turn_id,
+        ) {
+            let reply_text = format!("**{}** (`{}`):\n\n{}", claimed.node_id, claimed.turn_id, done_out.trim());
+            send_single_channel_proactive_message(
+                state,
+                &claimed.channel_id,
+                "channel_recovered_reply",
+                format!("Khora - {}", claimed.node_id),
+                reply_text.clone(),
+                serde_json::json!({
+                    "node_id": claimed.node_id,
+                    "turn_id": claimed.turn_id,
+                    "message": reply_text,
+                }),
+                now_ts,
+            );
+            swept += 1;
+            continue;
+        }
+        let notice = format!(
+            "Hub restarted while `{}` (`{}`) was queued/running for your message: \"{}\". Resend it or reply `/goal` to track as a task.",
+            claimed.node_id, claimed.turn_id, claimed.user_prompt_preview
+        );
+        send_single_channel_proactive_message(
+            state,
+            &claimed.channel_id,
+            "channel_reply_interrupted",
+            format!("Khora Notice - {}", claimed.node_id),
+            notice.clone(),
+            serde_json::json!({
+                "node_id": claimed.node_id,
+                "turn_id": claimed.turn_id,
+                "message": notice,
+            }),
+            now_ts,
+        );
+        swept += 1;
+    }
+    swept
+}
+
+fn sanitize_ext_key_part(raw: &str, max_len: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '-' {
+            out.push(ch);
+        } else {
+            out.push('_');
+        }
+        if out.len() >= max_len {
+            break;
+        }
+    }
+    out.trim_matches('_').to_string()
+}
+
+fn compute_channel_thread_key(msg: &InboundMessage) -> Option<String> {
+    let ch = sanitize_ext_key_part(&msg.channel_id, 32);
+    let conv_raw = msg
+        .conversation_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            let s = msg.sender_id.trim();
+            if s.is_empty() { None } else { Some(s) }
+        })?;
+    let conv = sanitize_ext_key_part(conv_raw, 56);
+    if ch.is_empty() || conv.is_empty() {
+        return None;
+    }
+    Some(format!("{ch}__{conv}"))
+}
+
+fn truncate_thread_text(raw: &str, max_chars: usize) -> String {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_string()
+    } else {
+        let head: String = trimmed.chars().take(max_chars).collect();
+        format!("{head}...")
+    }
+}
+
+fn load_channel_thread(state: &HubState, thread_key: &str) -> ChannelThreadDoc {
+    state
+        .engine()
+        .get_ext_doc(WORLD_CHANNEL_THREADS_EXT_NS, thread_key)
+        .ok()
+        .and_then(|doc| serde_json::from_value::<ChannelThreadDoc>(doc.data).ok())
+        .unwrap_or_default()
+}
+
+fn save_channel_thread(state: &HubState, thread_key: &str, doc: &ChannelThreadDoc, now_ts: i64) {
+    if let Ok(val) = serde_json::to_value(doc) {
+        let _ = state
+            .engine()
+            .put_ext_doc(WORLD_CHANNEL_THREADS_EXT_NS, thread_key, val, now_ts);
+    }
+}
+
+fn append_channel_thread_entry(
+    state: &HubState,
+    thread_key: &str,
+    entry: ChannelThreadEntry,
+    now_ts: i64,
+) {
+    let mut doc = load_channel_thread(state, thread_key);
+    doc.entries.push(entry);
+    if doc.entries.len() > MAX_CHANNEL_THREAD_ENTRIES {
+        let drop_n = doc.entries.len() - MAX_CHANNEL_THREAD_ENTRIES;
+        doc.entries.drain(0..drop_n);
+    }
+    doc.updated_at = now_ts;
+    save_channel_thread(state, thread_key, &doc, now_ts);
+}
+
+fn attach_outbound_message_id_to_thread(
+    state: &HubState,
+    thread_key: &str,
+    turn_id: Option<&str>,
+    outbound_msg_id: &str,
+    now_ts: i64,
+) {
+    let out_id = outbound_msg_id.trim();
+    if out_id.is_empty() {
+        return;
+    }
+    let mut doc = load_channel_thread(state, thread_key);
+    let target = if let Some(tid) = turn_id {
+        doc.entries
+            .iter_mut()
+            .rev()
+            .find(|e| e.role == "assistant" && e.turn_id.as_deref() == Some(tid))
+    } else {
+        doc.entries.iter_mut().rev().find(|e| e.role == "assistant")
+    };
+    if let Some(entry) = target {
+        if !entry.message_ids.iter().any(|m| m == out_id) {
+            entry.message_ids.push(out_id.to_string());
+            doc.updated_at = now_ts;
+            save_channel_thread(state, thread_key, &doc, now_ts);
+        }
+    }
+}
+
+/// Persists a proactive outbound alert/notification into every matching bidirectional IM
+/// channel's thread ledger so quoting or replying to the alert in DingTalk/Feishu/etc.
+/// automatically resolves the full alert body, sender node, goal/subtask IDs, and actions.
+pub fn record_proactive_alert_in_channel_threads(
+    state: &HubState,
+    endpoints: &[crate::webhooks::WebhookEndpoint],
+    event: &str,
+    title: &str,
+    summary: &str,
+    data: &Value,
+    now_ts: i64,
+) {
+    // Skip noisy lifecycle presence pings and connectivity tests from polluting IM chat history.
+    if matches!(event, "node_online" | "webhook_test") {
+        return;
+    }
+    let from_node = data
+        .get("from_node_id")
+        .or_else(|| data.get("node_id"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let turn_id = data
+        .get("turn_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let goal_id = data
+        .get("goal_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let subtask_id = data
+        .get("subtask_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let approval_id = data
+        .get("approval_id")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let alert_body = data
+        .get("message")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| summary.trim());
+    let alert_title = data
+        .get("title")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| title.trim());
+    let combined = if alert_body.is_empty() || alert_body == alert_title {
+        format!("[Alert:{event}] {alert_title}")
+    } else {
+        format!("[Alert:{event}] {alert_title}\n{alert_body}")
+    };
+
+    for ep in endpoints {
+        if !ep.enabled {
+            continue;
+        }
+        let Some(ref bi) = ep.bidirectional else {
+            continue;
+        };
+        if !bi.enabled {
+            continue;
+        }
+        let Some(target) = bi
+            .last_chat_target
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        else {
+            continue;
+        };
+        let conv_raw = if bi.last_chat_type.as_deref() == Some("group") {
+            target.to_string()
+        } else {
+            format!("dm:{target}")
+        };
+        let ch_part = sanitize_ext_key_part(&ep.id, 32);
+        let conv_part = sanitize_ext_key_part(&conv_raw, 56);
+        if ch_part.is_empty() || conv_part.is_empty() {
+            continue;
+        }
+        let tkey = format!("{ch_part}__{conv_part}");
+        append_channel_thread_entry(
+            state,
+            &tkey,
+            ChannelThreadEntry {
+                message_ids: Vec::new(),
+                role: "alert".to_string(),
+                actor: from_node
+                    .clone()
+                    .unwrap_or_else(|| "khora_engine".to_string()),
+                node_id: from_node.clone(),
+                turn_id: turn_id.clone(),
+                event_kind: Some(event.to_string()),
+                goal_id: goal_id.clone(),
+                subtask_id: subtask_id.clone(),
+                approval_id: approval_id.clone(),
+                text: truncate_thread_text(&combined, 1_200),
+                ts: now_ts,
+            },
+            now_ts,
+        );
+    }
+}
+
+fn latest_recent_alert_entry(doc: &ChannelThreadDoc, now_ts: i64) -> Option<&ChannelThreadEntry> {
+    doc.entries
+        .iter()
+        .rev()
+        .find(|e| e.role == "alert" && now_ts.saturating_sub(e.ts) <= 3_600)
+}
+
+fn is_node_currently_busy(state: &HubState, node_id: &str) -> bool {
+    state
+        .engine()
+        .nodes()
+        .get_node(node_id)
+        .ok()
+        .flatten()
+        .is_some_and(|rec| {
+            rec.meta.lifecycle_state == LifecycleState::Busy || !rec.active_turns.is_empty()
+        })
+}
+
+fn active_turn_summary_for_node(state: &HubState, node_id: &str) -> Option<String> {
+    let rec = state.engine().nodes().get_node(node_id).ok().flatten()?;
+    let active = rec.active_turns.first()?;
+    Some(format!("turn {}", active.turn_id))
+}
+
+fn pick_idle_triage_node(state: &HubState, exclude_node_id: Option<&str>) -> Option<String> {
+    let nodes = state.engine().list_nodes().ok()?;
+    nodes
+        .into_iter()
+        .filter(|n| {
+            exclude_node_id != Some(n.node_id.as_str())
+                && matches!(
+                    n.lifecycle_state,
+                    LifecycleState::Idle | LifecycleState::Sleeping
+                )
+                && !is_node_currently_busy(state, &n.node_id)
+        })
+        .max_by_key(|n| {
+            let idle_bonus: u32 = if n.lifecycle_state == LifecycleState::Idle {
+                1000
+            } else {
+                0
+            };
+            idle_bonus + u32::from(state.engine().node_dispatch_weight(&n.node_id))
+        })
+        .map(|n| n.node_id)
+}
+
+fn resolve_quoted_thread_entry<'a>(
+    doc: &'a ChannelThreadDoc,
+    reply_to_message_id: Option<&str>,
+    raw_quoted_text: Option<&str>,
+) -> Option<&'a ChannelThreadEntry> {
+    if let Some(rid) = reply_to_message_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if let Some(found) = doc
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.message_ids.iter().any(|m| m == rid))
+        {
+            return Some(found);
+        }
+    }
+    if let Some(qt) = raw_quoted_text.map(str::trim).filter(|s| s.len() >= 12) {
+        let probe: String = qt.chars().take(48).collect();
+        if let Some(found) = doc
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.text.contains(&probe) || qt.contains(&e.text))
+        {
+            return Some(found);
+        }
+    }
+    // DingTalk AI Cards & proactive `oToMessages` cards sometimes omit both `repliedMsg.content`
+    // and matching internal `msgId` when quoting a bot-sent message; fall back to the newest
+    // bot alert or assistant message in the same conversation.
+    if reply_to_message_id.is_some_and(|s| !s.trim().is_empty())
+        && raw_quoted_text.is_none_or(|s| s.trim().is_empty())
+    {
+        return doc
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.role == "alert" || e.role == "assistant");
+    }
+    None
+}
+
+fn is_node_routable(state: &HubState, node_id: &str) -> bool {
+    state
+        .engine()
+        .list_nodes()
+        .ok()
+        .is_some_and(|ns| {
+            ns.iter().any(|n| {
+                n.node_id == node_id
+                    && matches!(
+                        n.lifecycle_state,
+                        LifecycleState::Idle | LifecycleState::Sleeping | LifecycleState::Busy
+                    )
+            })
+        })
+}
+
+fn recent_sticky_thread_node(
+    state: &HubState,
+    doc: &ChannelThreadDoc,
+    now_ts: i64,
+) -> Option<String> {
+    let last = doc
+        .entries
+        .iter()
+        .rev()
+        .find(|e| e.role == "assistant" && e.node_id.is_some())?;
+    if now_ts.saturating_sub(last.ts) > THREAD_STICKY_ROUTING_WINDOW_SECS {
+        return None;
+    }
+    let nid = last.node_id.as_deref()?;
+    if is_node_routable(state, nid) {
+        Some(nid.to_string())
+    } else {
+        None
+    }
+}
+
+fn build_routing_hint_text(
+    quoted_entry: Option<&ChannelThreadEntry>,
+    raw_quoted_text: Option<&str>,
+    user_text: &str,
+) -> String {
+    let quote_body = quoted_entry
+        .map(|e| e.text.as_str())
+        .or(raw_quoted_text)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    match quote_body {
+        Some(q) => format!("[Quoted: {}] {}", truncate_thread_text(q, 240), user_text.trim()),
+        None => user_text.to_string(),
+    }
+}
+
+/// Composes the inbound prompt with native IM quote-reply context and isolated IM conversation
+/// thread history so multi-turn chats retain context even when background goals run in the space.
+#[must_use]
+fn build_channel_context_prompt(
+    thread: &ChannelThreadDoc,
+    quoted_entry: Option<&ChannelThreadEntry>,
+    raw_quoted_text: Option<&str>,
+    raw_quoted_sender: Option<&str>,
+    user_text: &str,
+) -> String {
+    let mut sections: Vec<String> = Vec::new();
+
+    // 1. Recent IM thread exchanges (isolated from background goal/stimulus noise)
+    let start_idx = thread
+        .entries
+        .len()
+        .saturating_sub(MAX_INJECTED_THREAD_EXCHANGES);
+    let recent = &thread.entries[start_idx..];
+    if !recent.is_empty() {
+        let mut hist_lines: Vec<String> = Vec::new();
+        let mut used_chars: usize = 0;
+        for entry in recent.iter().rev() {
+            let label = if entry.role == "alert" {
+                format!(
+                    "alert({})",
+                    entry.node_id.as_deref().unwrap_or(&entry.actor)
+                )
+            } else if entry.role == "assistant" {
+                entry.node_id.as_deref().unwrap_or(&entry.actor).to_string()
+            } else {
+                "user".to_string()
+            };
+            let line = format!("- {label}: {}", truncate_thread_text(&entry.text, 320));
+            if used_chars + line.len() > MAX_INJECTED_THREAD_CHARS && !hist_lines.is_empty() {
+                break;
+            }
+            used_chars += line.len();
+            hist_lines.push(line);
+        }
+        hist_lines.reverse();
+        if !hist_lines.is_empty() {
+            sections.push(format!(
+                "[IM Conversation History]\n{}",
+                hist_lines.join("\n")
+            ));
+        }
+    }
+
+    // 2. Explicit Quoted / Replied Message block
+    let resolved_quote = quoted_entry
+        .map(|e| {
+            let who = if e.role == "assistant" {
+                e.node_id.as_deref().unwrap_or(&e.actor).to_string()
+            } else {
+                raw_quoted_sender
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or("user")
+                    .to_string()
+            };
+            let turn_note = e
+                .turn_id
+                .as_deref()
+                .map(|t| format!(" (turn {t})"))
+                .unwrap_or_default();
+            (format!("{who}{turn_note}"), e.text.clone())
+        })
+        .or_else(|| {
+            raw_quoted_text
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|qt| {
+                    let who = raw_quoted_sender
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .unwrap_or("previous message")
+                        .to_string();
+                    (who, qt.to_string())
+                })
+        });
+    if let Some((who, body)) = resolved_quote {
+        sections.push(format!(
+            "[Quoted Message from {who}]\n{}",
+            truncate_thread_text(&body, 800)
+        ));
+    }
+
+    if sections.is_empty() {
+        user_text.to_string()
+    } else {
+        sections.push(format!("[Current User Message]\n{}", user_text.trim()));
+        sections.join("\n\n")
+    }
+}
+
+fn lookup_completed_turn_output(
+    state: &HubState,
+    node_id: &str,
+    space_id: &str,
+    turn_id: &str,
+) -> Option<String> {
+    let resp = state
+        .engine()
+        .query_node_records(node_id, Some(space_id), Some(&[204]), None, 10)
+        .ok()?;
+    for rec in resp.records {
+        if rec.payload.get("turn_id").and_then(Value::as_str) == Some(turn_id) {
+            return Some(
+                rec.payload
+                    .get("output")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            );
+        }
+    }
+    None
 }
 
 fn pick_default_chat_node(state: &HubState) -> Option<String> {
@@ -1052,8 +2463,31 @@ mod tests {
         );
         assert_eq!(
             parse_bot_command("/cancel worker_b"),
-            BotCommand::Cancel("worker_b".to_string())
+            BotCommand::Cancel(Some("worker_b".to_string()))
         );
+        assert_eq!(parse_bot_command("/cancel"), BotCommand::Cancel(None));
+        assert_eq!(parse_bot_command("/recover"), BotCommand::Recover(None));
+        assert_eq!(
+            parse_bot_command("/drain codex leaving office"),
+            BotCommand::Drain {
+                target_node: Some("codex".to_string()),
+                reason: Some("leaving office".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_bot_command("/offwork mac"),
+            BotCommand::Drain {
+                target_node: Some("mac".to_string()),
+                reason: None,
+            }
+        );
+        assert_eq!(
+            parse_bot_command("/undrain codex"),
+            BotCommand::Undrain(Some("codex".to_string()))
+        );
+        assert_eq!(parse_bot_command("/retry"), BotCommand::RetrySubtask(None));
+        assert_eq!(parse_bot_command("/accept st_1"), BotCommand::AcceptSubtask(Some("st_1".to_string())));
+        assert_eq!(parse_bot_command("/followup"), BotCommand::CreateGoal(String::new()));
         assert_eq!(
             parse_bot_command("/approve ap_1 space"),
             BotCommand::Approve {
@@ -1100,5 +2534,103 @@ mod tests {
                 content: "hello team".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn channel_thread_context_and_quote_resolution_work() {
+        let doc = ChannelThreadDoc {
+            entries: vec![
+                ChannelThreadEntry {
+                    message_ids: vec!["msg_u1".to_string()],
+                    role: "user".to_string(),
+                    actor: "u_1".to_string(),
+                    node_id: Some("worker_a".to_string()),
+                    turn_id: Some("t_10".to_string()),
+                    event_kind: None,
+                    goal_id: None,
+                    subtask_id: None,
+                    approval_id: None,
+                    text: "Check service production status".to_string(),
+                    ts: 1_000,
+                },
+                ChannelThreadEntry {
+                    message_ids: vec!["kh_card_10".to_string()],
+                    role: "assistant".to_string(),
+                    actor: "worker_a".to_string(),
+                    node_id: Some("worker_a".to_string()),
+                    turn_id: Some("t_10".to_string()),
+                    event_kind: None,
+                    goal_id: None,
+                    subtask_id: None,
+                    approval_id: None,
+                    text: "Service v0.2.0 is running on host-a with 78% disk usage.".to_string(),
+                    ts: 1_020,
+                },
+            ],
+            updated_at: 1_020,
+        };
+
+        // Exact provider ID match
+        let hit = resolve_quoted_thread_entry(&doc, Some("kh_card_10"), None);
+        assert_eq!(hit.and_then(|e| e.node_id.as_deref()), Some("worker_a"));
+
+        // Fallback when DingTalk omits bot card text and uses an internal msgId
+        let fallback = resolve_quoted_thread_entry(&doc, Some("dt_internal_unknown"), None);
+        assert_eq!(
+            fallback.and_then(|e| e.turn_id.as_deref()),
+            Some("t_10")
+        );
+
+        let prompt = build_channel_context_prompt(
+            &doc,
+            hit,
+            None,
+            None,
+            "Please clean old backups too",
+        );
+        assert!(prompt.contains("[IM Conversation History]"));
+        assert!(prompt.contains("[Quoted Message from worker_a (turn t_10)]"));
+        assert!(prompt.contains("78% disk usage"));
+        assert!(prompt.contains("[Current User Message]\nPlease clean old backups too"));
+    }
+
+    #[test]
+    fn proactive_alert_entry_resolves_for_quote_and_followup_prompt() {
+        let doc = ChannelThreadDoc {
+            entries: vec![ChannelThreadEntry {
+                message_ids: vec!["alert:agent_notify_human:1797925318".to_string()],
+                role: "alert".to_string(),
+                actor: "worker_a".to_string(),
+                node_id: Some("worker_a".to_string()),
+                turn_id: None,
+                event_kind: Some("agent_notify_human".to_string()),
+                goal_id: Some("g_monitor".to_string()),
+                subtask_id: Some("st_collect".to_string()),
+                approval_id: None,
+                text: "[Alert] Telemetry gap: collector process stuck in D-state for 98m."
+                    .to_string(),
+                ts: 1_797_925_318,
+            }],
+            updated_at: 1_797_925_318,
+        };
+
+        // DingTalk omits repliedMsg.content when user quotes a proactive bot card
+        let hit = resolve_quoted_thread_entry(&doc, Some("dt_unknown_proactive_id"), None);
+        assert!(hit.is_some());
+        let entry = hit.unwrap();
+        assert_eq!(entry.role, "alert");
+        assert_eq!(entry.node_id.as_deref(), Some("worker_a"));
+        assert_eq!(entry.subtask_id.as_deref(), Some("st_collect"));
+
+        let prompt = build_channel_context_prompt(
+            &doc,
+            hit,
+            None,
+            None,
+            "What happened and how do we fix it?",
+        );
+        assert!(prompt.contains("alert(worker_a)"));
+        assert!(prompt.contains("collector process stuck in D-state for 98m"));
+        assert!(prompt.contains("[Current User Message]\nWhat happened and how do we fix it?"));
     }
 }
