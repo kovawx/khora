@@ -81,7 +81,8 @@ export interface RuntimeControl {
   thinking_budget_tokens: number; // 0 = auto by effort level
   model_override?: string | null; // empty/null = keep node default
   active_model?: string | null; // live model reported by the running agent/CLI
-  cli_extra_args?: string[]; // extra CLI flags passed through to Codex/Claude/Gemini CLI
+  available_models?: string[]; // optional model catalog reported by the agent/CLI
+  cli_extra_args?: string[]; // extra CLI flags passed through to external CLI
 }
 
 export interface SecurityPolicy {

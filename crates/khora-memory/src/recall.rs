@@ -11,12 +11,24 @@ use std::collections::{HashMap, HashSet};
 use khora_proto::MemoryCard;
 
 const TOP_K_SEEDS: usize = 3;
-const MIN_LEXICAL_SIM: f32 = 0.14;
+const MIN_LEXICAL_SIM: f32 = 0.16;
 const MIN_SEMANTIC_SIM: f32 = 0.28;
-const MIN_FINAL_ACTIVATION: f32 = 0.14;
+const MIN_FINAL_ACTIVATION: f32 = 0.16;
 const ONE_HOP_SYNAPSE_DAMPING: f32 = 0.62;
 const TWO_HOP_SYNAPSE_DAMPING: f32 = 0.56;
 const ONE_HOP_ENTITY_DECAY: f32 = 0.55;
+
+/// Returns `true` for overly broad structural/space tags that must NOT act as 1-hop associative
+/// bridges (otherwise matching a single word would drag in an entire workspace's memory cards).
+fn is_generic_hub_entity(ent: &str) -> bool {
+    let lower = ent.trim().to_lowercase();
+    lower.is_empty()
+        || lower.starts_with("sp_")
+        || matches!(
+            lower.as_str(),
+            "global" | "all" | "distilled" | "khora_skill" | "world" | "studio" | "default"
+        )
+}
 
 /// Optional spatial, social, and Hebbian synaptic cues supplied to hippocampal recall.
 #[derive(Debug, Default)]
@@ -128,7 +140,29 @@ pub fn rank_and_truncate_hippocampal(
     ctx: &RecallContext<'_>,
     max_tokens: u32,
 ) -> Vec<MemoryCard> {
-    if candidates.is_empty() || max_tokens == 0 {
+    rank_and_truncate_hippocampal_with_limits(
+        candidates,
+        query,
+        query_embedding,
+        card_embeddings,
+        ctx,
+        max_tokens,
+        usize::MAX,
+    )
+}
+
+/// Full hippocampal associative ranker with both hard `max_tokens` and `max_cards` caps.
+#[must_use]
+pub fn rank_and_truncate_hippocampal_with_limits(
+    candidates: Vec<MemoryCard>,
+    query: &str,
+    query_embedding: Option<&[f32]>,
+    card_embeddings: &HashMap<String, Vec<f32>>,
+    ctx: &RecallContext<'_>,
+    max_tokens: u32,
+    max_cards: usize,
+) -> Vec<MemoryCard> {
+    if candidates.is_empty() || max_tokens == 0 || max_cards == 0 {
         return Vec::new();
     }
 
@@ -202,11 +236,14 @@ pub fn rank_and_truncate_hippocampal(
     });
     seed_indices.truncate(TOP_K_SEEDS);
 
-    // 1) 1-hop entity-link strength from Top-K seeds.
+    // 1) 1-hop entity-link strength from Top-K seeds (excluding generic space/global hub tags).
     let mut entity_strength: HashMap<&str, f32> = HashMap::new();
     for &idx in &seed_indices {
         let seed_score = seed_scores[idx];
         for ent in &candidates[idx].entity_ids {
+            if is_generic_hub_entity(ent) {
+                continue;
+            }
             let entry = entity_strength.entry(ent.as_str()).or_insert(0.0);
             if seed_score > *entry {
                 *entry = seed_score;
@@ -315,10 +352,13 @@ pub fn rank_and_truncate_hippocampal(
             .then_with(|| candidates[idx_a].card_id.cmp(&candidates[idx_b].card_id))
     });
 
-    // Enforce hard max_tokens truncation.
+    // Enforce hard max_tokens and max_cards truncation.
     let mut selected_indices = Vec::new();
     let mut used_tokens: u32 = 0;
     for (idx, _) in scored_indices {
+        if selected_indices.len() >= max_cards {
+            break;
+        }
         let cost = estimate_card_tokens(&candidates[idx]);
         if used_tokens.saturating_add(cost) <= max_tokens {
             used_tokens = used_tokens.saturating_add(cost);

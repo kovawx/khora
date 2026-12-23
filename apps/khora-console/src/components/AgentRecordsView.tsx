@@ -511,51 +511,51 @@ export function AgentRecordsView({
   ];
 
   return (
-    <div className="records-shell">
-      {/* SUMMARY KPI STRIP */}
-      <div className="records-kpi-card">
-        <div className="records-kpi-top">
-          <div className="records-kpi-badges">
-            <span className={`badge tone-${lifeStatus.tone}`} title={lifeStatus.title}>
+    <div className="records-shell" style={{ gap: 7 }}>
+      {/* COMPACT 1-LINE TELEMETRY STRIP (replaces giant 2-row KPI box so the feed gets maximum height) */}
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 8,
+          flexWrap: 'wrap',
+          padding: '5px 10px',
+          borderRadius: 9,
+          background: 'var(--bg-surface)',
+          border: '1px solid var(--border-subtle)',
+          fontSize: 11,
+          flexShrink: 0,
+        }}
+      >
+        <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+          {livePhaseInfo ? (
+            <span className={`records-live-pill tone-${livePhaseInfo.tone}`}>
+              <span className="records-live-dot" />
+              {livePhaseInfo.text}
+            </span>
+          ) : (
+            <span className={`badge tone-${lifeStatus.tone}`} style={{ fontSize: 10 }} title={lifeStatus.title}>
               {lifeStatus.text}
             </span>
-            {livePhaseInfo && (
-              <span className={`records-live-pill tone-${livePhaseInfo.tone}`}>
-                <span className="records-live-dot" />
-                {livePhaseInfo.text}
-              </span>
-            )}
-          </div>
-          <span
-            className={`records-source-badge ${mode === 'live' ? 'is-live' : 'is-demo'}`}
-            title={
-              mode === 'live'
-                ? '数据来源于 khorad 引擎 SQLite WAL 持久化事件日志与实时 WS 流'
-                : '当前为本地沙箱演练数据，切换至直连引擎即可读取 SQLite 持久化记录'
-            }
-          >
-            <Database size={10} />
-            {mode === 'live' ? '引擎 SQLite 持久化' : '沙箱演练记录'}
+          )}
+          <span className="mono" style={{ color: 'var(--text-secondary)' }}>
+            完成 <strong>{effectiveKpi.tasksOk}/{effectiveKpi.tasksTotal}</strong>
+            {' · '}均延 <strong>{effectiveKpi.avgLatencyMs >= 1000 ? `${(effectiveKpi.avgLatencyMs / 1000).toFixed(1)}s` : `${effectiveKpi.avgLatencyMs}ms`}</strong>
+            {' · '}<strong>{mergedRecords.length}</strong> 条
           </span>
         </div>
-
-        <div className="records-kpi-grid">
-          <div className="records-kpi-cell">
-            <span className="records-kpi-label">完成任务</span>
-            <span className="records-kpi-value mono">
-              {effectiveKpi.tasksOk}
-              <span className="records-kpi-dim"> / {effectiveKpi.tasksTotal}</span>
-            </span>
-          </div>
-          <div className="records-kpi-cell">
-            <span className="records-kpi-label">平均延迟</span>
-            <span className="records-kpi-value mono">{effectiveKpi.avgLatencyMs} ms</span>
-          </div>
-          <div className="records-kpi-cell">
-            <span className="records-kpi-label">记录条数</span>
-            <span className="records-kpi-value mono">{mergedRecords.length}</span>
-          </div>
-        </div>
+        <span
+          className={`records-source-badge ${mode === 'live' ? 'is-live' : 'is-demo'}`}
+          title={
+            mode === 'live'
+              ? '数据来源于 khorad 引擎 SQLite WAL 持久化事件日志与实时 WS 流'
+              : '当前为本地沙箱演练数据，切换至直连引擎即可读取 SQLite 持久化记录'
+          }
+        >
+          <Database size={10} />
+          {mode === 'live' ? 'SQLite 持久化' : '沙箱记录'}
+        </span>
       </div>
 
       {/* TOOLBAR: FILTERS + SEARCH + REFRESH/EXPORT */}
@@ -761,17 +761,25 @@ export function AgentRecordsView({
                 if (trajKind === 'inner_thought') {
                   const thoughtText =
                     asString(data.thought) ||
+                    asString(p.thought) ||
                     asString(data.text) ||
+                    asString(p.text) ||
                     asString(data.content) ||
+                    asString(p.content) ||
                     '（无声心理活动）';
-                  const mood = asString(data.mood);
+                  const mood = asString(data.mood) || asString(p.mood);
+                  const isAutoCaptured = Boolean(p.auto_captured || data.auto_captured);
                   return (
                     <div key={rec.event_id} className="traj-item">
                       <span className="traj-dot dot-violet" aria-hidden="true" />
                       <article className="records-card records-traj-card kind-inner-thought">
                         <div className="records-card-head">
                           <div className="records-card-head-left">
-                            <span className="badge tone-violet">💭 内心独白（仅老板可见）</span>
+                            <span className="badge tone-violet">
+                              {isAutoCaptured
+                                ? '💭 行为独白（自动捕获）'
+                                : '💭 内心独白（仅老板可见）'}
+                            </span>
                             {sourceNodeId && (
                               <span className="badge tone-neutral mono">因 {sourceNodeId}</span>
                             )}

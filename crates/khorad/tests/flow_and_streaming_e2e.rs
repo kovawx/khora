@@ -436,6 +436,7 @@ async fn auto_handoff_flow_wakes_sleeping_reviewer_and_delivers_final_review() -
             turn_id: reviewer_disp.turn_id.clone(),
             phase_code: PhaseCode::OutputDelta,
             delta: "approved:".to_string(),
+            usage: None,
         },
     )
     .await?;

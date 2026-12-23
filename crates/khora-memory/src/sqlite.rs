@@ -251,6 +251,17 @@ pub struct TurnUsageRecord {
     pub usage: UsageStats,
 }
 
+/// Persisted Hebbian co-recall synapse connecting two memory cards in a node's hippocampus.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct MemorySynapseRecord {
+    pub owner_node_id: String,
+    pub src_card_id: String,
+    pub dst_card_id: String,
+    pub weight: f32,
+    pub kind: String,
+    pub updated_at: i64,
+}
+
 /// Configurable 0-Token engine storage retention & pruning policy.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StorageRetentionPolicy {
@@ -967,6 +978,77 @@ impl SqliteMemoryStore {
         Ok(card)
     }
 
+    fn normalized_card_fingerprint(summary: &str) -> String {
+        let mut s = summary.trim();
+        // Strip leading "[sp_xxx] " prefix if present so space-prefixed duplicates match cleanly.
+        if let Some(rest) = s.strip_prefix('[')
+            && let Some(idx) = rest.find(']')
+            && idx <= 32
+        {
+            let tag = &rest[..idx];
+            if tag.starts_with("sp_") || tag.starts_with("goal:") {
+                s = rest[idx + 1..].trim();
+            }
+        }
+        s.split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .to_lowercase()
+            .chars()
+            .take(120)
+            .collect()
+    }
+
+    /// Writes `card`, or if an active card in the same `(mem_scope, owner_id)` already has the
+    /// same normalized summary fingerprint, reinforces that existing card (`recall_count += 1`,
+    /// heat/timestamp refresh, entity merge) instead of inserting a duplicate.
+    /// Returns `(card_id, was_created)`.
+    pub fn write_or_reinforce_card(&mut self, card: MemoryCard) -> Result<(String, bool), ErrCode> {
+        let target_fp = Self::normalized_card_fingerprint(&card.summary);
+        if !target_fp.is_empty() {
+            let existing =
+                self.list_cards_admin(Some(card.mem_scope), Some(&card.owner_id), false)?;
+            if let Some(matched) = existing
+                .into_iter()
+                .find(|c| Self::normalized_card_fingerprint(&c.summary) == target_fp)
+            {
+                let next_recall = matched.recall_count.saturating_add(1);
+                let next_heat = matched
+                    .heat_score
+                    .max(card.importance.clamp(0.0, 1.0))
+                    .max(0.65)
+                    .min(1.0);
+                let now_ts = card.created_at.max(matched.last_recalled_at);
+                let _ = self.conn.execute(
+                    "UPDATE memory_cards
+                     SET recall_count = ?1,
+                         heat_score = ?2,
+                         last_recalled_at = ?3,
+                         mem_tier = CASE WHEN mem_tier = 2 THEN 1 ELSE mem_tier END
+                     WHERE card_id = ?4",
+                    params![
+                        i64::from(next_recall),
+                        f64::from(next_heat),
+                        now_ts,
+                        matched.card_id
+                    ],
+                );
+                for ent in &card.entity_ids {
+                    let trimmed = ent.trim();
+                    if !trimmed.is_empty() {
+                        let _ = self.conn.execute(
+                            "INSERT OR IGNORE INTO memory_card_entities (card_id, entity_id) VALUES (?1, ?2)",
+                            params![matched.card_id, trimmed],
+                        );
+                    }
+                }
+                return Ok((matched.card_id, false));
+            }
+        }
+        let id = self.write_card(card)?;
+        Ok((id, true))
+    }
+
     /// Lists memory cards for Admin/Client audit queries with optional scope/owner/cold filters.
     pub fn list_cards_admin(
         &self,
@@ -1125,6 +1207,74 @@ impl SqliteMemoryStore {
         Ok(())
     }
 
+    /// Lists undirected Hebbian synapses (canonicalized so `src_card_id < dst_card_id`) for
+    /// audit / visualization endpoints, ordered by descending weight and recency.
+    pub fn list_synapses(
+        &self,
+        owner_node_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemorySynapseRecord>, ErrCode> {
+        let capped = i64::try_from(limit.clamp(1, 2_000)).unwrap_or(800);
+        let mut out = Vec::new();
+        if let Some(owner) = owner_node_id.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT owner_node_id, src_card_id, dst_card_id, weight, kind, updated_at
+                     FROM memory_synapses
+                     WHERE owner_node_id = ?1
+                       AND weight >= 0.08
+                       AND src_card_id < dst_card_id
+                     ORDER BY weight DESC, updated_at DESC
+                     LIMIT ?2",
+                )
+                .map_err(|_| ErrCode::InternalError)?;
+            let rows = stmt
+                .query_map(params![owner, capped], |row| {
+                    Ok(MemorySynapseRecord {
+                        owner_node_id: row.get(0)?,
+                        src_card_id: row.get(1)?,
+                        dst_card_id: row.get(2)?,
+                        weight: row.get::<_, f64>(3)? as f32,
+                        kind: row.get(4)?,
+                        updated_at: row.get(5)?,
+                    })
+                })
+                .map_err(|_| ErrCode::InternalError)?;
+            for item in rows {
+                out.push(item.map_err(|_| ErrCode::InternalError)?);
+            }
+        } else {
+            let mut stmt = self
+                .conn
+                .prepare(
+                    "SELECT owner_node_id, src_card_id, dst_card_id, weight, kind, updated_at
+                     FROM memory_synapses
+                     WHERE weight >= 0.08
+                       AND src_card_id < dst_card_id
+                     ORDER BY weight DESC, updated_at DESC
+                     LIMIT ?1",
+                )
+                .map_err(|_| ErrCode::InternalError)?;
+            let rows = stmt
+                .query_map(params![capped], |row| {
+                    Ok(MemorySynapseRecord {
+                        owner_node_id: row.get(0)?,
+                        src_card_id: row.get(1)?,
+                        dst_card_id: row.get(2)?,
+                        weight: row.get::<_, f64>(3)? as f32,
+                        kind: row.get(4)?,
+                        updated_at: row.get(5)?,
+                    })
+                })
+                .map_err(|_| ErrCode::InternalError)?;
+            for item in rows {
+                out.push(item.map_err(|_| ErrCode::InternalError)?);
+            }
+        }
+        Ok(out)
+    }
+
     /// Loads the weighted Hebbian synaptic adjacency list for a single agent's hippocampus.
     pub fn load_synapses_for_node(
         &self,
@@ -1198,7 +1348,34 @@ impl SqliteMemoryStore {
         include_cold: bool,
         now_ts: i64,
     ) -> Result<Vec<MemoryCard>, ErrCode> {
-        if max_tokens == 0 {
+        self.recall_hippocampal_with_limits(
+            node_id,
+            active_space_id,
+            participant_ids,
+            query,
+            scopes,
+            max_tokens,
+            usize::MAX,
+            include_cold,
+            now_ts,
+        )
+    }
+
+    /// Full hippocampal associative recall enforcing both `max_tokens` and `max_cards` caps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn recall_hippocampal_with_limits(
+        &mut self,
+        node_id: &str,
+        active_space_id: Option<&str>,
+        participant_ids: &[String],
+        query: &str,
+        scopes: &[MemScope],
+        max_tokens: u32,
+        max_cards: usize,
+        include_cold: bool,
+        now_ts: i64,
+    ) -> Result<Vec<MemoryCard>, ErrCode> {
+        if max_tokens == 0 || max_cards == 0 {
             return Ok(Vec::new());
         }
 
@@ -1222,23 +1399,25 @@ impl SqliteMemoryStore {
             } else {
                 HashMap::new()
             };
-            crate::recall::rank_and_truncate_hippocampal(
+            crate::recall::rank_and_truncate_hippocampal_with_limits(
                 candidates,
                 query,
                 query_vec.as_deref(),
                 &card_vecs,
                 &ctx,
                 max_tokens,
+                max_cards,
             )
         } else {
             let empty_vecs = HashMap::new();
-            crate::recall::rank_and_truncate_hippocampal(
+            crate::recall::rank_and_truncate_hippocampal_with_limits(
                 candidates,
                 query,
                 None,
                 &empty_vecs,
                 &ctx,
                 max_tokens,
+                max_cards,
             )
         };
         if recalled.is_empty() {

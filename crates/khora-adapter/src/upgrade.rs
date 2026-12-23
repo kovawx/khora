@@ -761,7 +761,7 @@ pub struct RuntimeInfoBootstrap {
     pub upgrade_available: bool,
 }
 
-/// Reports live adapter version/target/host/model to Hub and retrieves cloud policy + latest release hint.
+/// Reports live adapter version/target/host/model catalog to Hub and retrieves cloud policy + latest release hint.
 pub(crate) async fn report_runtime_bootstrap(
     client: &reqwest::Client,
     strict: bool,
@@ -769,6 +769,7 @@ pub(crate) async fn report_runtime_bootstrap(
     node_id: &str,
     token: &str,
     active_model: Option<String>,
+    available_models: Vec<String>,
 ) -> Option<RuntimeInfoBootstrap> {
     let url = format!(
         "{}/v1/nodes/{}/runtime-info",
@@ -776,7 +777,7 @@ pub(crate) async fn report_runtime_bootstrap(
         node_id
     );
     let source_repo = detect_source_repo_dir().map(|p| p.to_string_lossy().to_string());
-    let payload = json!({
+    let mut payload = json!({
         "active_model": active_model,
         "adapter_version": adapter_version(),
         "target_triple": target_triple(),
@@ -784,6 +785,11 @@ pub(crate) async fn report_runtime_bootstrap(
         "source_repo_dir": source_repo,
         "host_name": detect_host_name(),
     });
+    if !available_models.is_empty()
+        && let Some(obj) = payload.as_object_mut()
+    {
+        obj.insert("available_models".to_string(), json!(available_models));
+    }
 
     let resp = client
         .post(url)

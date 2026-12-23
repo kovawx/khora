@@ -432,6 +432,7 @@ export function InspectorDrawer(props: InspectorDrawerProps) {
   // Chat drawer internal state
   const [teamFeedMode, setTeamFeedMode] = useState<boolean>(true);
   const [showSystemActions, setShowSystemActions] = useState<boolean>(false);
+  const [drawerExpanded, setDrawerExpanded] = useState<boolean>(false);
 
   const splitThinkingFromDialogue = (
     rawContent: string,
@@ -817,11 +818,13 @@ export function InspectorDrawer(props: InspectorDrawerProps) {
   return (
     <aside
       className={`glass-drawer ${
-        openDrawer === 'flows' ||
-        openDrawer === 'goals' ||
-        (openDrawer === 'chat' && !teamFeedMode && (nodeSubTab === 'records' || nodeSubTab === 'params'))
-          ? 'drawer-wide'
-          : ''
+        drawerExpanded
+          ? 'drawer-expanded'
+          : openDrawer === 'flows' ||
+              openDrawer === 'goals' ||
+              (openDrawer === 'chat' && !teamFeedMode && (nodeSubTab === 'records' || nodeSubTab === 'params'))
+            ? 'drawer-wide'
+            : ''
       }`}
       style={
         openDrawer === 'flows'
@@ -842,13 +845,27 @@ export function InspectorDrawer(props: InspectorDrawerProps) {
             {openDrawer === 'inspector' && <Layers size={15} className="accent-emerald" />}
             <span className="drawer-title">{headerMeta.title}</span>
           </div>
-          <div className={`drawer-subtitle ${showRawCodes ? 'mono' : ''}`}>
-            {showRawCodes ? headerMeta.rawSubtitle : headerMeta.subtitle}
-          </div>
+          {openDrawer !== 'chat' && (
+            <div className={`drawer-subtitle ${showRawCodes ? 'mono' : ''}`}>
+              {showRawCodes ? headerMeta.rawSubtitle : headerMeta.subtitle}
+            </div>
+          )}
         </div>
-        <button type="button" className="icon-btn" onClick={onClose} title="关闭抽屉">
-          <X size={15} />
-        </button>
+        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+          {openDrawer !== 'flows' && (
+            <button
+              type="button"
+              className="icon-btn"
+              onClick={() => setDrawerExpanded((v) => !v)}
+              title={drawerExpanded ? '恢复默认宽度' : '宽屏展开（更方便看对话与轨迹）'}
+            >
+              <Maximize2 size={14} />
+            </button>
+          )}
+          <button type="button" className="icon-btn" onClick={onClose} title="关闭抽屉">
+            <X size={15} />
+          </button>
+        </div>
       </div>
 
       <div className="drawer-body">
@@ -1154,100 +1171,112 @@ export function InspectorDrawer(props: InspectorDrawerProps) {
               <>
                 {/* Active Node 3D Figurine / GLB Portrait Header & Quick Avatar Switch */}
                 <div className="chat-node-hero">
-                  <AvatarPortrait
-                    presetId={activeAvatar.presetId}
-                    customUrl={activeAvatar.customUrl}
-                    spritePack={activeSpritePack}
-                    spriteClipUrls={spriteClipUrls}
-                    model3dId={activeAvatar.model3dId}
-                    glbModelName={activeGlbModel?.name}
-                    alt={activeCustomName || activeProfile.displayName}
-                    monogram={activeAvatar.preset?.monogram || activeProfile.avatarText}
-                    accent={activeAvatar.preset?.accent || activeProfile.accentColor}
-                    size={54}
-                    pose={getChibiPoseForNodeState(
-                      activeNode.lifecycle_state,
-                      activeNode.reason_code,
-                    )}
-                    showBase={true}
-                    showHardwareWhenEmpty
-                  />
-                  <div className="chat-node-hero-meta">
-                    <div className="chat-node-hero-top">
-                      <span className="chat-node-hero-name">
-                        {activeCustomName || activeProfile.displayName}
-                      </span>
-                      <span className={`badge tone-${activeStatus.tone}`} style={{ fontSize: 10 }}>
-                        {activeStatus.text}
-                      </span>
-                      {(() => {
-                        const connProf =
-                          agentProfilesMap[activeNode.node_id] ??
-                          inferFallbackAgentProfile(activeNode.node_id);
-                        const accessTag = getAccessShortTag(connProf);
-                        return (
-                          <button
-                            type="button"
-                            className={`badge access-hero-pill tone-${accessTag.tone}`}
-                            title={`${getAccessBadgeText(connProf)} · 点击查看启动命令与 MCP 配置`}
-                            onClick={() => onOpenConnectionKit?.(activeNode.node_id)}
-                          >
-                            {accessTag.text}
-                          </button>
-                        );
-                      })()}
-                      {(() => {
-                        const rc = activeNode.runtime_control;
-                        const eff = rc?.reasoning_effort ?? 0;
-                        if (eff >= 2) {
-                          const effEntry = lookupEntry(REASONING_EFFORT_DICT, eff);
-                          const budgetInfo =
-                            rc && rc.thinking_budget_tokens > 0
-                              ? ` · 预算 ${rc.thinking_budget_tokens} tok`
+                  <div className="chat-node-hero-head">
+                    <AvatarPortrait
+                      presetId={activeAvatar.presetId}
+                      customUrl={activeAvatar.customUrl}
+                      spritePack={activeSpritePack}
+                      spriteClipUrls={spriteClipUrls}
+                      model3dId={activeAvatar.model3dId}
+                      glbModelName={activeGlbModel?.name}
+                      alt={activeCustomName || activeProfile.displayName}
+                      monogram={activeAvatar.preset?.monogram || activeProfile.avatarText}
+                      accent={activeAvatar.preset?.accent || activeProfile.accentColor}
+                      size={36}
+                      pose={getChibiPoseForNodeState(
+                        activeNode.lifecycle_state,
+                        activeNode.reason_code,
+                      )}
+                      showBase={false}
+                      showHardwareWhenEmpty
+                    />
+                    <div className="chat-node-hero-meta">
+                      <div className="chat-node-hero-top">
+                        <span className="chat-node-hero-name">
+                          {activeCustomName || activeProfile.displayName}
+                        </span>
+                        <span className={`badge tone-${activeStatus.tone}`} style={{ fontSize: 10 }}>
+                          {activeStatus.text}
+                        </span>
+                        {(() => {
+                          const connProf =
+                            agentProfilesMap[activeNode.node_id] ??
+                            inferFallbackAgentProfile(activeNode.node_id);
+                          const accessTag = getAccessShortTag(connProf);
+                          return (
+                            <button
+                              type="button"
+                              className={`badge access-hero-pill tone-${accessTag.tone}`}
+                              title={`${getAccessBadgeText(connProf)} · 点击查看启动命令与 MCP 配置`}
+                              onClick={() => onOpenConnectionKit?.(activeNode.node_id)}
+                            >
+                              {accessTag.text}
+                            </button>
+                          );
+                        })()}
+                        {(() => {
+                          const rc = activeNode.runtime_control;
+                          const eff = rc?.reasoning_effort ?? 0;
+                          if (eff >= 2) {
+                            const effEntry = lookupEntry(REASONING_EFFORT_DICT, eff);
+                            const budgetInfo =
+                              rc && rc.thinking_budget_tokens > 0
+                                ? ` · 预算 ${rc.thinking_budget_tokens} tok`
+                                : '';
+                            const modelInfo = rc?.model_override
+                              ? ` · 模型 ${rc.model_override}`
                               : '';
-                          const modelInfo = rc?.model_override
-                            ? ` · 模型 ${rc.model_override}`
-                            : '';
-                          return (
-                            <span
-                              className={`badge effort-hero-pill tone-${effEntry.tone} mono`}
-                              title={`${effEntry.label} (${effEntry.shortLabel})${budgetInfo}${modelInfo}`}
-                            >
-                              🧠 {effEntry.shortLabel}
-                            </span>
-                          );
-                        }
-                        if (eff === 1) {
-                          const effEntry = lookupEntry(REASONING_EFFORT_DICT, 1);
-                          return (
-                            <span
-                              className="badge effort-hero-pill tone-neutral"
-                              title={`${effEntry.label} — ${effEntry.desc}`}
-                            >
-                              思考关
-                            </span>
-                          );
-                        }
-                        return null;
-                      })()}
-                    </div>
-                    <div className="chat-node-hero-sub mono">
-                      <span className="chat-node-hero-id">{activeNode.node_id}</span>
-                      <span>·</span>
-                      <span
-                        className="badge tone-cyan mono"
-                        style={{ fontSize: 10, padding: '1px 6px' }}
-                        title="当前节点实际运行的模型"
-                      >
-                        {activeNode.runtime_control?.active_model ||
-                          activeNode.runtime_control?.model_override ||
-                          '模型待上报'}
-                      </span>
-                      <span>·</span>
-                      <span
-                        className="chat-node-hero-pack"
-                        title={
-                          activeGlbModel || activeAvatar.model3dId
+                            return (
+                              <span
+                                className={`badge effort-hero-pill tone-${effEntry.tone} mono`}
+                                title={`${effEntry.label} (${effEntry.shortLabel})${budgetInfo}${modelInfo}`}
+                              >
+                                🧠 {effEntry.shortLabel}
+                              </span>
+                            );
+                          }
+                          if (eff === 1) {
+                            const effEntry = lookupEntry(REASONING_EFFORT_DICT, 1);
+                            return (
+                              <span
+                                className="badge effort-hero-pill tone-neutral"
+                                title={`${effEntry.label} — ${effEntry.desc}`}
+                              >
+                                思考关
+                              </span>
+                            );
+                          }
+                          return null;
+                        })()}
+                      </div>
+                      <div className="chat-node-hero-sub mono">
+                        <span className="chat-node-hero-id">{activeNode.node_id}</span>
+                        <span>·</span>
+                        <span
+                          className="badge tone-cyan mono"
+                          style={{ fontSize: 10, padding: '1px 6px', flexShrink: 0 }}
+                          title="当前节点实际运行的模型"
+                        >
+                          {activeNode.runtime_control?.active_model ||
+                            activeNode.runtime_control?.model_override ||
+                            '模型待上报'}
+                        </span>
+                        <span>·</span>
+                        <span
+                          className="chat-node-hero-pack"
+                          title={
+                            activeGlbModel || activeAvatar.model3dId
+                              ? `3D 模型：${activeGlbModel?.name ?? activeAvatar.model3dId}`
+                              : activeSpritePack
+                                ? `动作包：${activeSpritePack.name}`
+                                : activeAvatar.preset
+                                  ? activeAvatar.preset.name
+                                  : activeAvatar.customUrl
+                                    ? '自定义形象'
+                                    : '纯硬件工位'
+                          }
+                        >
+                          {activeGlbModel || activeAvatar.model3dId
                             ? `3D 模型：${activeGlbModel?.name ?? activeAvatar.model3dId}`
                             : activeSpritePack
                               ? `动作包：${activeSpritePack.name}`
@@ -1255,22 +1284,12 @@ export function InspectorDrawer(props: InspectorDrawerProps) {
                                 ? activeAvatar.preset.name
                                 : activeAvatar.customUrl
                                   ? '自定义形象'
-                                  : '纯硬件工位'
-                        }
-                      >
-                        {activeGlbModel || activeAvatar.model3dId
-                          ? `3D 模型：${activeGlbModel?.name ?? activeAvatar.model3dId}`
-                          : activeSpritePack
-                            ? `动作包：${activeSpritePack.name}`
-                            : activeAvatar.preset
-                              ? activeAvatar.preset.name
-                              : activeAvatar.customUrl
-                                ? '自定义形象'
-                                : '纯硬件工位'}
-                      </span>
+                                  : '纯硬件工位'}
+                        </span>
+                      </div>
                     </div>
                   </div>
-                  <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexShrink: 0 }}>
+                  <div className="chat-node-hero-actions">
                     {activeNode.lifecycle_state === 5 && onWakeNode && (
                       <button
                         type="button"
@@ -1328,6 +1347,7 @@ export function InspectorDrawer(props: InspectorDrawerProps) {
                     <button
                       type="button"
                       className={`btn btn-xs chat-hero-avatar-btn ${showChatAvatarPicker ? 'btn-primary' : ''}`}
+                      style={{ marginLeft: 'auto' }}
                       onClick={() => setShowChatAvatarPicker((v) => !v)}
                       title="可选更换或取消绑定此员工的 3D 潮玩形象、外部 .glb 模型或动态动作包"
                     >

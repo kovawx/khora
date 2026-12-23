@@ -242,7 +242,14 @@ impl SpaceManager {
             .ok_or(ErrCode::SpaceNotFoundOrNotMember)?;
 
         entry.usage.turns_executed = entry.usage.turns_executed.saturating_add(1);
-        let turn_tokens = usage.in_tokens.saturating_add(usage.out_tokens);
+        let uncached_in = if usage.cached_in_tokens > usage.in_tokens {
+            usage.in_tokens
+        } else {
+            usage.in_tokens.saturating_sub(usage.cached_in_tokens)
+        };
+        let turn_tokens = uncached_in
+            .saturating_add(usage.cached_in_tokens)
+            .saturating_add(usage.out_tokens);
         entry.usage.spent_tokens = entry.usage.spent_tokens.saturating_add(turn_tokens);
         Ok(entry.usage)
     }

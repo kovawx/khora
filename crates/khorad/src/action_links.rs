@@ -442,6 +442,50 @@ impl ActionLinkManager {
                     ),
                 });
             }
+            "agent_notify_human"
+                if data.get("kind").and_then(Value::as_str) == Some("execution_stall_alert") =>
+            {
+                if let Some(node_id) = data
+                    .get("node_id")
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    let turn_id = data
+                        .get("turn_id")
+                        .and_then(Value::as_str)
+                        .unwrap_or("turn");
+                    let silent_sec = data
+                        .get("silent_sec")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let detail = format!("node={node_id} | turn={turn_id} | silent={}m", (silent_sec / 60).max(1));
+                    let retry_lbl = lbl("action.cancel_and_requeue_node", "Cancel Stuck Turn & Retry");
+                    let pause_lbl = lbl("action.pause_autonomy", "Pause Autonomy");
+                    btns.push(WebhookActionButton {
+                        title: retry_lbl.clone(),
+                        url: self.sign_action_url(
+                            console_url,
+                            "cancel_and_requeue_node",
+                            node_id,
+                            &retry_lbl,
+                            &detail,
+                            now_ts,
+                        ),
+                    });
+                    btns.push(WebhookActionButton {
+                        title: pause_lbl.clone(),
+                        url: self.sign_action_url(
+                            console_url,
+                            "pause_autonomy",
+                            "world",
+                            &pause_lbl,
+                            &detail,
+                            now_ts,
+                        ),
+                    });
+                }
+            }
             "node_upgrade_available" | "node_upgrade_failed" => {
                 if let Some(node_id) = data
                     .get("node_id")

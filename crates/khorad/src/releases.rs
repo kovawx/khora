@@ -540,6 +540,48 @@ fn save_node_upgrade(
     Ok(())
 }
 
+fn parse_semver_core(ver: &str) -> Option<(u64, u64, u64)> {
+    let core = ver
+        .trim()
+        .trim_start_matches('v')
+        .split(['+', '-'])
+        .next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
+    Some((major, minor, patch))
+}
+
+fn should_offer_auto_release(
+    current_version: &str,
+    candidate_version: &str,
+    candidate_uploaded_at: i64,
+    last_upgrade: Option<&NodeUpgradeRecord>,
+) -> bool {
+    let cur = current_version.trim();
+    let cand = candidate_version.trim();
+    if cur.is_empty() || cand.is_empty() || cur == cand {
+        return false;
+    }
+    // Never auto-downgrade a strictly higher semantic version.
+    if let (Some(cur_sv), Some(cand_sv)) = (parse_semver_core(cur), parse_semver_core(cand))
+        && cur_sv > cand_sv
+    {
+        return false;
+    }
+    // Do not auto-offer the exact same version that already failed/quarantined on this node
+    // unless a newer artifact was uploaded after that failure.
+    if let Some(upg) = last_upgrade
+        && upg.state == "failed"
+        && upg.to_version.as_deref() == Some(cand)
+        && candidate_uploaded_at <= upg.updated_at
+    {
+        return false;
+    }
+    true
+}
+
 /// Resolves the best available release for a node under hybrid mode:
 /// 1. Exact binary release matching `runtime.target_triple`.
 /// 2. Source-build release announcement when `allow_source_build_fallback` is true
@@ -550,6 +592,7 @@ pub fn resolve_release_hint_for_node(
     runtime: &NodeRuntimeRecord,
     policy: &AdapterPolicy,
 ) -> (Option<AdapterReleaseHint>, bool) {
+    let last_upgrade = get_node_upgrade(state, &runtime.node_id);
     if !runtime.target_triple.is_empty()
         && let Some(cat) = get_target_catalog(state, &runtime.target_triple)
         && let Some(latest) = cat.releases.first()
@@ -561,8 +604,12 @@ pub fn resolve_release_hint_for_node(
             sha256: Some(latest.sha256.clone()),
             source_commit: latest.source_commit.clone(),
         };
-        let available =
-            !runtime.adapter_version.is_empty() && runtime.adapter_version != hint.version;
+        let available = should_offer_auto_release(
+            &runtime.adapter_version,
+            &hint.version,
+            latest.uploaded_at,
+            last_upgrade.as_ref(),
+        );
         return (Some(hint), available);
     }
 
@@ -584,8 +631,12 @@ pub fn resolve_release_hint_for_node(
             sha256: None,
             source_commit: src.source_commit,
         };
-        let available =
-            !runtime.adapter_version.is_empty() && runtime.adapter_version != hint.version;
+        let available = should_offer_auto_release(
+            &runtime.adapter_version,
+            &hint.version,
+            src.announced_at,
+            last_upgrade.as_ref(),
+        );
         return (Some(hint), available);
     }
 

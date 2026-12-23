@@ -126,6 +126,11 @@ pub fn build_router(state: Arc<HubState>) -> Router {
         .route("/v1/flows", post(create_flow).get(list_flows))
         .route("/v1/flows/{flow_id}", delete(delete_flow))
         .route("/v1/memory/cards", get(list_memory_cards))
+        .route("/v1/memory/synapses", get(list_memory_synapses))
+        .route(
+            "/v1/world/memory-policy",
+            get(get_world_memory_policy_handler).put(put_world_memory_policy_handler),
+        )
         .route("/v1/memory/distill", post(post_distill_memory))
         .route("/v1/memory/sync-status", get(get_memory_sync_status))
         .route(
@@ -457,6 +462,12 @@ struct MemoryCardsQuery {
 }
 
 #[derive(Debug, Deserialize)]
+struct MemorySynapsesQuery {
+    owner_node_id: Option<String>,
+    limit: Option<usize>,
+}
+
+#[derive(Debug, Deserialize)]
 struct EvolutionProposalsQuery {
     node_id: Option<String>,
     status: Option<u8>,
@@ -655,6 +666,101 @@ async fn list_memory_cards(
         }
     }
     Ok(Json(MemSearchResPayload { cards }))
+}
+
+async fn list_memory_synapses(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    query: Result<Query<MemorySynapsesQuery>, QueryRejection>,
+) -> Result<Json<Value>, ApiError> {
+    let principal = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
+        .map_err(ApiError)?;
+
+    let Query(params) = query.map_err(|_| ApiError(ErrCode::InvalidPayload))?;
+    let limit = params.limit.unwrap_or(800).clamp(1, 2_000);
+    let mut synapses = state
+        .engine()
+        .list_memory_synapses(params.owner_node_id.as_deref(), limit)
+        .map_err(ApiError)?;
+
+    if principal.read_only_observer {
+        let public_space_ids: std::collections::HashSet<String> = state
+            .engine()
+            .spaces()
+            .list_spaces()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|s| s.space_type == khora_proto::SpaceType::GlobalPublic)
+            .map(|s| s.space_id)
+            .collect();
+        let visible_card_ids: std::collections::HashSet<String> = state
+            .engine()
+            .list_cards_audit(None, None, true)
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|c| {
+                c.mem_scope == MemScope::GlobalShared
+                    || (c.mem_scope == MemScope::SpaceShared
+                        && public_space_ids.contains(&c.owner_id))
+            })
+            .map(|c| c.card_id)
+            .collect();
+        synapses.retain(|s| {
+            visible_card_ids.contains(&s.src_card_id) && visible_card_ids.contains(&s.dst_card_id)
+        });
+    }
+
+    Ok(Json(json!({ "synapses": synapses })))
+}
+
+async fn get_world_memory_policy_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
+        .map_err(ApiError)?;
+    let mut policy = state.engine().get_memory_policy();
+    let has_api_key = policy
+        .model_api_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty());
+    policy.model_api_key = None;
+    let mut val = serde_json::to_value(&policy).map_err(|_| ApiError(ErrCode::InternalError))?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("has_api_key".to_string(), json!(has_api_key));
+    }
+    Ok(Json(val))
+}
+
+async fn put_world_memory_policy_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(ApiError)?;
+    let req: khora_core::MemoryConsolidationPolicy =
+        serde_json::from_slice(&body).map_err(|_| ApiError(ErrCode::InvalidPayload))?;
+    let mut saved = state
+        .engine()
+        .set_memory_policy(req, state.now_ts())
+        .map_err(ApiError)?;
+    let has_api_key = saved
+        .model_api_key
+        .as_deref()
+        .is_some_and(|k| !k.trim().is_empty());
+    saved.model_api_key = None;
+    let mut val = serde_json::to_value(&saved).map_err(|_| ApiError(ErrCode::InternalError))?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("has_api_key".to_string(), json!(has_api_key));
+    }
+    Ok(Json(val))
 }
 
 async fn get_memory_sync_status(
@@ -1813,6 +1919,8 @@ struct NodeRuntimeInfoBody {
     #[serde(default)]
     active_model: Option<String>,
     #[serde(default)]
+    available_models: Option<Vec<String>>,
+    #[serde(default)]
     adapter_version: Option<String>,
     #[serde(default)]
     target_triple: Option<String>,
@@ -1853,6 +1961,15 @@ async fn post_node_runtime_info(
             .report_node_active_model(&node_id, model, now_ts)
             .map_err(ApiError)?
             .is_some();
+    }
+    if let Some(models) = parsed.available_models
+        && !models.is_empty()
+        && state
+            .engine()
+            .report_node_available_models(&node_id, models, now_ts)
+            .map_err(ApiError)?
+    {
+        changed = true;
     }
     let runtime = releases::record_node_runtime(
         &state,
@@ -3438,6 +3555,26 @@ async fn post_action_confirm(
                 payload.target_id, dispatched
             ))
         }
+        "cancel_and_requeue_node" => state
+            .cancel_node_turns(
+                &payload.target_id,
+                Some("operator_stall_recovery"),
+                false,
+                now,
+            )
+            .map(|(cancelled, dispatched)| {
+                let extra = state
+                    .sweep_goal_boards(now)
+                    .map(|s| s.dispatches.len())
+                    .unwrap_or(0);
+                format!(
+                    "Cancelled {} stuck turn(s) on {} and re-dispatched {} turn(s).",
+                    cancelled.len(),
+                    payload.target_id,
+                    dispatched + extra
+                )
+            })
+            .map_err(|e| format!("Cancel & retry failed ({e:?}).")),
         other => Err(format!("Unsupported action: {other}")),
     };
 

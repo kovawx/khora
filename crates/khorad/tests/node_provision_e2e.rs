@@ -166,6 +166,7 @@ async fn dynamic_node_provision_mints_live_token_and_connects_without_restart() 
         thinking_budget_tokens: 12_000,
         model_override: Some("claude-sonnet-4-20250514".to_string()),
         active_model: None,
+        available_models: Vec::new(),
         cli_extra_args: vec!["--verbose".to_string()],
     };
     let expected_policy = SecurityPolicy {
@@ -310,6 +311,7 @@ async fn dynamic_node_provision_mints_live_token_and_connects_without_restart() 
         thinking_budget_tokens: 24_576,
         model_override: Some("claude-opus-4-20250514".to_string()),
         active_model: None,
+        available_models: Vec::new(),
         cli_extra_args: Vec::new(),
     };
     let update_req = ProvisionNodeRequest {

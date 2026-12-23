@@ -456,6 +456,18 @@ pub fn spawn_maintenance_loop(state: Arc<HubState>, cfg: MaintenanceConfig) -> J
                     tracing::warn!(error = %join_err, "maintenance_idle_sleep_task_failed");
                 }
             }
+            match state.sweep_pending_memory_consolidations(now_ts) {
+                Ok(dispatched) if dispatched > 0 => {
+                    tracing::info!(dispatched, "maintenance_memory_consolidation_dispatched");
+                }
+                Ok(_) => {}
+                Err(err) => {
+                    tracing::warn!(
+                        err_code = err as u16,
+                        "maintenance_memory_consolidation_sweep_failed"
+                    );
+                }
+            }
             if now_ts.saturating_sub(last_decay_ts) >= decay_interval_i64 {
                 match state.run_memory_decay_sweep(now_ts) {
                     Ok(demoted) => {

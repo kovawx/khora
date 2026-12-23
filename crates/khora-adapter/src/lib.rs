@@ -6,7 +6,7 @@
 pub mod sync;
 pub mod upgrade;
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::env;
 use std::fmt;
 use std::future::Future;
@@ -1053,6 +1053,141 @@ fn detect_initial_active_model() -> Option<String> {
     None
 }
 
+fn is_valid_model_id_token(raw: &str) -> bool {
+    let s = raw.trim();
+    !s.is_empty()
+        && s.len() <= 128
+        && !s.chars().any(|c| c.is_control() || c.is_whitespace())
+        && s.bytes().all(|b| {
+            b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':' | b'/' | b'@')
+        })
+        && (s.contains('-') || s.contains('.') || s.contains('/') || s.contains(':'))
+}
+
+/// Parses stdout from an optional external model-listing command (`KHORA_LIST_MODELS_CMD`)
+/// supporting JSON arrays, `{ "models": [...] }` / `{ "data": [...] }`, or line-oriented
+/// CLI tables (`model_id\tDisplay Name`).
+#[must_use]
+pub fn parse_available_models_output(raw: &str) -> Vec<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Vec::new();
+    }
+    fn push_unique_model(out: &mut Vec<String>, cand: &str) {
+        let s = cand.trim();
+        if !s.is_empty()
+            && s.len() <= 128
+            && !s.chars().any(char::is_control)
+            && !out.iter().any(|x| x == s)
+            && out.len() < 64
+        {
+            out.push(s.to_string());
+        }
+    }
+
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(val) = serde_json::from_str::<Value>(trimmed) {
+        let items = val
+            .as_array()
+            .or_else(|| val.get("models").and_then(Value::as_array))
+            .or_else(|| val.get("data").and_then(Value::as_array));
+        if let Some(arr) = items {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    push_unique_model(&mut out, s);
+                } else if let Some(s) = item
+                    .get("id")
+                    .or_else(|| item.get("model"))
+                    .or_else(|| item.get("name"))
+                    .and_then(Value::as_str)
+                {
+                    push_unique_model(&mut out, s);
+                }
+            }
+            if !out.is_empty() {
+                return out;
+            }
+        }
+    }
+
+    for line in trimmed.lines() {
+        let cleaned = line.trim();
+        if cleaned.is_empty() || cleaned.starts_with('#') {
+            continue;
+        }
+        let first = cleaned
+            .split('\t')
+            .next()
+            .unwrap_or(cleaned)
+            .trim()
+            .split_whitespace()
+            .next()
+            .unwrap_or("");
+        if is_valid_model_id_token(first) {
+            push_unique_model(&mut out, first);
+        }
+    }
+    out
+}
+
+/// Passively discovers the local agent's available model catalog without hardcoding vendor models:
+/// 1. Explicit `KHORA_AVAILABLE_MODELS` (JSON array or comma-separated list), if configured.
+/// 2. Optional `KHORA_LIST_MODELS_CMD` (generic external CLI probe, e.g. `agy models`), run once with timeout.
+/// 3. Falls back to merging `detect_initial_active_model()` if present.
+async fn detect_available_models(initial_active: Option<&str>) -> Vec<String> {
+    let mut models: Vec<String> = Vec::new();
+    if let Ok(raw) = env::var("KHORA_AVAILABLE_MODELS")
+        && let Ok(parsed) = parse_csv_or_json_list(&raw)
+    {
+        for m in parsed {
+            if !m.trim().is_empty() && !models.iter().any(|x| x == &m) && models.len() < 64 {
+                models.push(m);
+            }
+        }
+    }
+    if models.is_empty()
+        && let Ok(raw_cmd) = env::var("KHORA_LIST_MODELS_CMD")
+    {
+        let cmd_str = raw_cmd.trim();
+        if !cmd_str.is_empty() {
+            let parts: Vec<String> = if cmd_str.starts_with('[') {
+                serde_json::from_str(cmd_str).unwrap_or_default()
+            } else {
+                cmd_str.split_whitespace().map(str::to_string).collect()
+            };
+            if let Some((prog, args)) = parts.split_first() {
+                let mut cmd = Command::new(prog);
+                cmd.args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::piped())
+                    .stderr(Stdio::null());
+                #[cfg(windows)]
+                {
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    cmd.creation_flags(CREATE_NO_WINDOW);
+                }
+                if let Ok(Ok(output)) = timeout(Duration::from_secs(8), cmd.output()).await
+                    && output.status.success()
+                {
+                    let stdout_text = String::from_utf8_lossy(&output.stdout);
+                    for m in parse_available_models_output(&stdout_text) {
+                        if !models.iter().any(|x| x == &m) && models.len() < 64 {
+                            models.push(m);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if let Some(active) = initial_active.map(str::trim).filter(|s| !s.is_empty())
+        && !models.iter().any(|x| x == active)
+        && models.len() < 64
+    {
+        models.push(active.to_string());
+    }
+    models
+}
+
 fn spawn_report_active_model(
     hub_http_url: Option<String>,
     node_id: String,
@@ -1134,12 +1269,35 @@ async fn forward_cli_approval_to_hub(
 /// Best-effort token usage extraction from JSONL stream lines (Claude / Codex / Gemini / Antigravity / DeepSeek / Generic).
 #[must_use]
 pub fn extract_stream_usage(line: &str) -> Option<UsageStats> {
+    extract_stream_usage_sample(line).map(|s| s.usage)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct StreamUsageSample {
+    usage: UsageStats,
+    is_cumulative: bool,
+    step_key: Option<i64>,
+}
+
+fn extract_stream_usage_sample(line: &str) -> Option<StreamUsageSample> {
     let parsed = serde_json::from_str::<Value>(line.trim()).ok()?;
+    let event_kind = parsed
+        .get("event")
+        .or_else(|| parsed.get("type"))
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let step_update = parsed.get("step_update");
+    let has_result_usage = parsed
+        .get("result")
+        .and_then(|r| r.get("usage").or_else(|| r.get("usageMetadata")))
+        .is_some();
+    let has_step_usage = step_update.and_then(|s| s.get("usage")).is_some();
     let usage = parsed
         .get("usage")
         .or_else(|| parsed.get("usageMetadata"))
         .or_else(|| parsed.get("token_usage"))
-        .or_else(|| parsed.get("step_update").and_then(|s| s.get("usage")))
+        .or_else(|| step_update.and_then(|s| s.get("usage")))
         .or_else(|| parsed.get("result").and_then(|r| r.get("usage")))
         .or_else(|| parsed.get("result").and_then(|r| r.get("usageMetadata")))
         .or_else(|| parsed.get("response").and_then(|r| r.get("usage")))
@@ -1147,7 +1305,7 @@ pub fn extract_stream_usage(line: &str) -> Option<UsageStats> {
         .or_else(|| parsed.get("data").and_then(|d| d.get("usage")))
         .or_else(|| parsed.get("metrics").and_then(|m| m.get("usage")))
         .or_else(|| parsed.get("stats"))?;
-    let in_tokens = usage
+    let raw_in_tokens = usage
         .get("input_tokens")
         .or_else(|| usage.get("inputTokens"))
         .or_else(|| usage.get("prompt_tokens"))
@@ -1155,11 +1313,13 @@ pub fn extract_stream_usage(line: &str) -> Option<UsageStats> {
         .or_else(|| usage.get("in_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    let cached_in_tokens = usage
+    let split_cached = usage
         .get("cache_read_input_tokens")
         .or_else(|| usage.get("cache_read_tokens"))
         .or_else(|| usage.get("cacheReadTokens"))
-        .or_else(|| usage.get("cached_input_tokens"))
+        .and_then(Value::as_u64);
+    let inclusive_cached = usage
+        .get("cached_input_tokens")
         .or_else(|| usage.get("cached_in_tokens"))
         .or_else(|| usage.get("prompt_cache_hit_tokens"))
         .or_else(|| usage.get("cachedContentTokenCount"))
@@ -1168,8 +1328,8 @@ pub fn extract_stream_usage(line: &str) -> Option<UsageStats> {
                 .get("prompt_tokens_details")
                 .and_then(|d| d.get("cached_tokens"))
         })
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
+        .and_then(Value::as_u64);
+    let cached_in_tokens = split_cached.or(inclusive_cached).unwrap_or(0);
     let out_tokens = usage
         .get("output_tokens")
         .or_else(|| usage.get("outputTokens"))
@@ -1178,15 +1338,124 @@ pub fn extract_stream_usage(line: &str) -> Option<UsageStats> {
         .or_else(|| usage.get("out_tokens"))
         .and_then(Value::as_u64)
         .unwrap_or(0);
-    if in_tokens == 0 && cached_in_tokens == 0 && out_tokens == 0 {
+    if raw_in_tokens == 0 && cached_in_tokens == 0 && out_tokens == 0 {
         return None;
     }
-    Some(UsageStats {
-        in_tokens,
-        cached_in_tokens,
-        out_tokens,
-        latency_ms: 0,
+    // Normalize split-format providers (Anthropic `cache_read_input_tokens`, Antigravity `cache_read_tokens`,
+    // or any wrapper emitting `cached > raw_in`) into Khora's canonical inclusive `in_tokens = uncached + cached`
+    // so downstream Hub pricing & uncached token computation never mis-subtracts when `uncached >= cached`.
+    let total_tokens_hint = usage
+        .get("total_tokens")
+        .or_else(|| usage.get("totalTokenCount"))
+        .and_then(Value::as_u64);
+    let input_excludes_cached = split_cached.is_some()
+        || cached_in_tokens > raw_in_tokens
+        || (cached_in_tokens > 0
+            && total_tokens_hint == Some(raw_in_tokens.saturating_add(out_tokens)));
+    let in_tokens = if input_excludes_cached {
+        raw_in_tokens.saturating_add(cached_in_tokens)
+    } else {
+        raw_in_tokens
+    };
+    let step_key = step_update
+        .and_then(|s| s.get("step_index"))
+        .and_then(Value::as_i64)
+        .or_else(|| parsed.get("step_index").and_then(Value::as_i64));
+    let is_incremental_step = has_step_usage
+        || matches!(
+            event_kind.as_str(),
+            "step_update" | "step_finish" | "message_delta" | "assistant"
+        );
+    let is_cumulative = !is_incremental_step
+        && (has_result_usage
+            || parsed.get("stats").is_some()
+            || matches!(
+                event_kind.as_str(),
+                "result" | "turn.completed" | "turn/completed" | "response.completed" | ""
+            ));
+    Some(StreamUsageSample {
+        usage: UsageStats {
+            in_tokens,
+            cached_in_tokens,
+            out_tokens,
+            latency_ms: 0,
+        },
+        is_cumulative,
+        step_key,
     })
+}
+
+/// Passive, CLI-agnostic accumulator that sums per-step incremental usage events while
+/// reconciling cleanly with cumulative end-of-turn summary events so crashes or cancellations
+/// never drop previously completed steps.
+#[derive(Debug, Default, Clone)]
+pub struct StreamUsageAccumulator {
+    cumulative: UsageStats,
+    keyed_steps: HashMap<i64, UsageStats>,
+    unkeyed_step_sum: UsageStats,
+    last_emitted: UsageStats,
+}
+
+impl StreamUsageAccumulator {
+    /// Ingests one JSONL stream line and returns `Some(effective_usage)` whenever cumulative
+    /// usage strictly increases.
+    pub fn ingest_line(&mut self, line: &str) -> Option<UsageStats> {
+        let sample = extract_stream_usage_sample(line)?;
+        if sample.is_cumulative {
+            self.cumulative.in_tokens = self.cumulative.in_tokens.max(sample.usage.in_tokens);
+            self.cumulative.cached_in_tokens = self
+                .cumulative
+                .cached_in_tokens
+                .max(sample.usage.cached_in_tokens);
+            self.cumulative.out_tokens = self.cumulative.out_tokens.max(sample.usage.out_tokens);
+        } else if let Some(key) = sample.step_key {
+            let entry = self.keyed_steps.entry(key).or_default();
+            entry.in_tokens = entry.in_tokens.max(sample.usage.in_tokens);
+            entry.cached_in_tokens = entry.cached_in_tokens.max(sample.usage.cached_in_tokens);
+            entry.out_tokens = entry.out_tokens.max(sample.usage.out_tokens);
+        } else {
+            self.unkeyed_step_sum.in_tokens = self
+                .unkeyed_step_sum
+                .in_tokens
+                .saturating_add(sample.usage.in_tokens);
+            self.unkeyed_step_sum.cached_in_tokens = self
+                .unkeyed_step_sum
+                .cached_in_tokens
+                .saturating_add(sample.usage.cached_in_tokens);
+            self.unkeyed_step_sum.out_tokens = self
+                .unkeyed_step_sum
+                .out_tokens
+                .saturating_add(sample.usage.out_tokens);
+        }
+        let eff = self.effective();
+        if eff.in_tokens > self.last_emitted.in_tokens
+            || eff.cached_in_tokens > self.last_emitted.cached_in_tokens
+            || eff.out_tokens > self.last_emitted.out_tokens
+        {
+            self.last_emitted = eff.clone();
+            Some(eff)
+        } else {
+            None
+        }
+    }
+
+    #[must_use]
+    pub fn effective(&self) -> UsageStats {
+        let mut step_in = self.unkeyed_step_sum.in_tokens;
+        let mut step_cached = self.unkeyed_step_sum.cached_in_tokens;
+        let mut step_out = self.unkeyed_step_sum.out_tokens;
+        for u in self.keyed_steps.values() {
+            step_in = step_in.saturating_add(u.in_tokens);
+            step_cached = step_cached.saturating_add(u.cached_in_tokens);
+            step_out = step_out.saturating_add(u.out_tokens);
+        }
+        UsageStats {
+            in_tokens: self.cumulative.in_tokens.max(step_in),
+            cached_in_tokens: self.cumulative.cached_in_tokens.max(step_cached),
+            out_tokens: self.cumulative.out_tokens.max(step_out),
+            latency_ms: 0,
+        }
+    }
 }
 
 fn extract_tool_event_text(obj: &Map<String, Value>) -> Option<String> {
@@ -1279,6 +1548,7 @@ fn extract_value_text(val: &Value) -> Option<String> {
 pub struct BackendChunk {
     pub phase_code: PhaseCode,
     pub delta: String,
+    pub usage: Option<UsageStats>,
 }
 
 /// Final deliverable returned by an [`ExternalBackend`] upon turn completion.
@@ -1805,23 +2075,48 @@ impl ExternalBackend for SubprocessBackend {
 
             let mut output_lines = Vec::new();
             let mut stream_errors: Vec<String> = Vec::new();
-            let mut reported_usage = UsageStats::default();
+            let mut usage_acc = StreamUsageAccumulator::default();
             let mut reported_model: Option<String> = None;
+            let mut stream_idle_timed_out_sec: Option<u64> = None;
+            let idle_timeout_sec: u64 = env::var("KHORA_STREAM_IDLE_TIMEOUT_SEC")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(600);
             if let Some(stdout) = child.stdout.take() {
                 let mut lines = BufReader::new(stdout).lines();
-                while let Some(raw_line) = lines.next_line().await? {
+                loop {
+                    let next_res = if idle_timeout_sec > 0 {
+                        match tokio::time::timeout(
+                            Duration::from_secs(idle_timeout_sec),
+                            lines.next_line(),
+                        )
+                        .await
+                        {
+                            Ok(r) => r?,
+                            Err(_) => {
+                                stream_idle_timed_out_sec = Some(idle_timeout_sec);
+                                let _ = child.start_kill();
+                                break;
+                            }
+                        }
+                    } else {
+                        lines.next_line().await?
+                    };
+                    let Some(raw_line) = next_res else {
+                        break;
+                    };
                     let line = raw_line.trim_end_matches('\r').to_string();
+                    let mut pending_usage_update: Option<UsageStats> = None;
                     if self.output_format != BackendOutputFormat::Raw {
                         if let Some(err_msg) = extract_stream_error(&line)
                             && stream_errors.len() < 4
                         {
                             stream_errors.push(err_msg);
                         }
-                        if let Some(u) = extract_stream_usage(&line) {
-                            reported_usage.in_tokens = reported_usage.in_tokens.max(u.in_tokens);
-                            reported_usage.cached_in_tokens =
-                                reported_usage.cached_in_tokens.max(u.cached_in_tokens);
-                            reported_usage.out_tokens = reported_usage.out_tokens.max(u.out_tokens);
+                        if let Some(mut u) = usage_acc.ingest_line(&line) {
+                            u.latency_ms =
+                                u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                            pending_usage_update = Some(u);
                         }
                         if reported_model.is_none()
                             && let Some(m) = extract_stream_model(&line)
@@ -1849,13 +2144,24 @@ impl ExternalBackend for SubprocessBackend {
                         }
                         BackendOutputFormat::GenericJsonl => parse_generic_jsonl_line(&line),
                     };
-                    for (phase_code, delta) in parsed_chunks {
-                        let _ = chunk_tx.send(BackendChunk {
-                            phase_code,
-                            delta: delta.clone(),
-                        });
-                        if phase_code == PhaseCode::OutputDelta {
-                            output_lines.push(delta);
+                    if parsed_chunks.is_empty() {
+                        if let Some(u) = pending_usage_update.take() {
+                            let _ = chunk_tx.send(BackendChunk {
+                                phase_code: PhaseCode::Reasoning,
+                                delta: String::new(),
+                                usage: Some(u),
+                            });
+                        }
+                    } else {
+                        for (phase_code, delta) in parsed_chunks {
+                            let _ = chunk_tx.send(BackendChunk {
+                                phase_code,
+                                delta: delta.clone(),
+                                usage: pending_usage_update.take(),
+                            });
+                            if phase_code == PhaseCode::OutputDelta {
+                                output_lines.push(delta);
+                            }
                         }
                     }
                 }
@@ -1868,7 +2174,9 @@ impl ExternalBackend for SubprocessBackend {
                 None => Vec::new(),
             };
             let latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
-            let status_code = if exit_status.success() {
+            let status_code = if stream_idle_timed_out_sec.is_some() {
+                124
+            } else if exit_status.success() {
                 0
             } else {
                 let raw_code = exit_status.code().unwrap_or(1).max(1);
@@ -1880,6 +2188,22 @@ impl ExternalBackend for SubprocessBackend {
             } else {
                 output_lines.concat()
             };
+            if let Some(timeout_s) = stream_idle_timed_out_sec {
+                let note = format!(
+                    "[stream_idle_timeout] Subprocess produced no output for {timeout_s}s (possible network hang); terminated cleanly for recovery."
+                );
+                if output.trim().is_empty() {
+                    output = note.clone();
+                } else {
+                    output.push_str("\n\n");
+                    output.push_str(&note);
+                }
+                let _ = chunk_tx.send(BackendChunk {
+                    phase_code: PhaseCode::OutputDelta,
+                    delta: note,
+                    usage: None,
+                });
+            }
             if status_code != 0 && output.trim().is_empty() {
                 let detail = if !stream_errors.is_empty() {
                     stream_errors.join(" | ")
@@ -1902,9 +2226,11 @@ impl ExternalBackend for SubprocessBackend {
                     let _ = chunk_tx.send(BackendChunk {
                         phase_code: PhaseCode::OutputDelta,
                         delta: output.clone(),
+                        usage: None,
                     });
                 }
             }
+            let mut reported_usage = usage_acc.effective();
             reported_usage.latency_ms = latency_ms;
             Ok(BackendOutput {
                 status_code,
@@ -1986,26 +2312,32 @@ impl SubprocessBackend {
         .await?;
 
         let mut prompt_text = String::new();
-        if let Some(cp) = core_payload.as_ref()
-            && !cp.essence.trim().is_empty()
-        {
-            prompt_text.push_str("[Role] ");
-            prompt_text.push_str(cp.essence.trim());
-            prompt_text.push_str("\n\n");
-        }
-        if !dispatch.recalled_cards.is_empty() {
-            prompt_text.push_str("[Recalled Memory]\n");
-            for c in &dispatch.recalled_cards {
-                prompt_text.push_str("- ");
-                prompt_text.push_str(c.summary.trim());
+        let is_curation_turn =
+            dispatch.stage_hint.as_deref() == Some("memory_consolidation_curator");
+        if is_curation_turn {
+            prompt_text.push_str(&dispatch.input.content);
+        } else {
+            if let Some(cp) = core_payload.as_ref()
+                && !cp.essence.trim().is_empty()
+            {
+                prompt_text.push_str("[Role] ");
+                prompt_text.push_str(cp.essence.trim());
+                prompt_text.push_str("\n\n");
+            }
+            if !dispatch.recalled_cards.is_empty() {
+                prompt_text.push_str("[Recalled Memory]\n");
+                for c in &dispatch.recalled_cards {
+                    prompt_text.push_str("- ");
+                    prompt_text.push_str(c.summary.trim());
+                    prompt_text.push('\n');
+                }
                 prompt_text.push('\n');
             }
-            prompt_text.push('\n');
+            prompt_text.push_str(&format!(
+                "[Space: {} | From: {}]\n{}",
+                dispatch.space_id, dispatch.input.from_id, dispatch.input.content
+            ));
         }
-        prompt_text.push_str(&format!(
-            "[Space: {} | From: {}]\n{}",
-            dispatch.space_id, dispatch.input.from_id, dispatch.input.content
-        ));
 
         let model_override = dispatch
             .runtime_control
@@ -2026,7 +2358,7 @@ impl SubprocessBackend {
 
         let mut lines = BufReader::new(stdout).lines();
         let mut output_buf = String::new();
-        let mut reported_usage = UsageStats::default();
+        let mut usage_acc = StreamUsageAccumulator::default();
         let mut reported_model: Option<String> = None;
         let mut initialized = false;
         let mut thread_started = false;
@@ -2038,11 +2370,13 @@ impl SubprocessBackend {
             if line.is_empty() {
                 continue;
             }
-            if let Some(u) = extract_stream_usage(line) {
-                reported_usage.in_tokens = reported_usage.in_tokens.max(u.in_tokens);
-                reported_usage.cached_in_tokens =
-                    reported_usage.cached_in_tokens.max(u.cached_in_tokens);
-                reported_usage.out_tokens = reported_usage.out_tokens.max(u.out_tokens);
+            if let Some(mut u) = usage_acc.ingest_line(line) {
+                u.latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
+                let _ = chunk_tx.send(BackendChunk {
+                    phase_code: PhaseCode::Reasoning,
+                    delta: String::new(),
+                    usage: Some(u),
+                });
             }
             if reported_model.is_none()
                 && let Some(m) = extract_stream_model(line)
@@ -2162,6 +2496,7 @@ impl SubprocessBackend {
                     let _ = chunk_tx.send(BackendChunk {
                         phase_code: PhaseCode::ToolExec,
                         delta: format!("[approval_pending] {tool_id}: {params}"),
+                        usage: None,
                     });
                     let decision = forward_cli_approval_to_hub(
                         &hub_http,
@@ -2197,6 +2532,7 @@ impl SubprocessBackend {
                             let _ = chunk_tx.send(BackendChunk {
                                 phase_code: PhaseCode::OutputDelta,
                                 delta: delta.to_string(),
+                                usage: None,
                             });
                         }
                     }
@@ -2209,6 +2545,7 @@ impl SubprocessBackend {
                             let _ = chunk_tx.send(BackendChunk {
                                 phase_code: PhaseCode::Reasoning,
                                 delta: delta.to_string(),
+                                usage: None,
                             });
                         }
                     }
@@ -2221,6 +2558,7 @@ impl SubprocessBackend {
                             let _ = chunk_tx.send(BackendChunk {
                                 phase_code: PhaseCode::ToolExec,
                                 delta: delta.to_string(),
+                                usage: None,
                             });
                         }
                     }
@@ -2254,6 +2592,7 @@ impl SubprocessBackend {
         if !turn_completed && output_buf.is_empty() && status_code == 0 {
             status_code = 1;
         }
+        let mut reported_usage = usage_acc.effective();
         reported_usage.latency_ms = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         Ok(BackendOutput {
             status_code,
@@ -2507,6 +2846,8 @@ where
     let marker =
         env::var_os(upgrade::HEALTH_MARKER_ENV).filter(|v| !v.is_empty() && !*probation_done);
     let mut bootstrap = upgrade::RuntimeInfoBootstrap::default();
+    let initial_active_model = detect_initial_active_model();
+    let initial_available_models = detect_available_models(initial_active_model.as_deref()).await;
     for round in 0..if marker.is_some() { 2 } else { 1 } {
         if round > 0 {
             tokio::time::sleep(Duration::from_secs(1)).await;
@@ -2517,7 +2858,8 @@ where
             &hub_http_base,
             &config.node_id,
             &config.token,
-            detect_initial_active_model(),
+            initial_active_model.clone(),
+            initial_available_models.clone(),
         )
         .await;
         if marker.is_some() {
@@ -2694,6 +3036,7 @@ where
                                     turn_id: meta.turn_id.clone(),
                                     phase_code: chunk.phase_code,
                                     delta: chunk.delta,
+                                    usage: chunk.usage,
                                 },
                             )
                             .await?;
@@ -2741,6 +3084,7 @@ where
                                     turn_id: finished.turn_id.clone(),
                                     phase_code: chunk.phase_code,
                                     delta: chunk.delta,
+                                    usage: chunk.usage,
                                 },
                             )
                             .await?;
@@ -3875,7 +4219,8 @@ mod tests {
             ]
         );
         let usage = extract_stream_usage(claude_line).ok_or(AdapterError::Config("usage"))?;
-        assert_eq!(usage.in_tokens, 120);
+        // Claude's `cache_read_input_tokens` is excluded from `input_tokens`; adapter normalizes to canonical inclusive `in_tokens = 120 + 80 = 200`.
+        assert_eq!(usage.in_tokens, 200);
         assert_eq!(usage.cached_in_tokens, 80);
         assert_eq!(usage.out_tokens, 45);
 
@@ -3966,6 +4311,7 @@ mod tests {
             thinking_budget_tokens: 0,
             model_override: Some("o3".to_string()),
             active_model: None,
+            available_models: Vec::new(),
             cli_extra_args: vec![
                 " --search ".to_string(),
                 "".to_string(),
@@ -4005,6 +4351,7 @@ mod tests {
             thinking_budget_tokens: 16_384,
             model_override: Some("claude-opus-4-20250514".to_string()),
             active_model: None,
+            available_models: Vec::new(),
             cli_extra_args: vec!["--max-turns".to_string(), "12".to_string()],
         };
         let claude_args = claude.effective_args(None, Some(&rc_claude));
@@ -4036,6 +4383,110 @@ mod tests {
         assert_eq!(
             runtime_control_passthrough_args(ExternalAgentPreset::Aider, &gemini_rc),
             vec!["--model", "gemini-2.5-pro"]
+        );
+    }
+
+    #[test]
+    fn stream_usage_accumulator_sums_steps_and_reconciles_result() {
+        let mut acc = StreamUsageAccumulator::default();
+        // Step 1 incremental usage (split style: input_tokens = uncached, cache_read_tokens = cached)
+        let u1 = acc.ingest_line(
+            r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","usage":{"input_tokens":11723,"output_tokens":225,"cache_read_tokens":0}}}"#,
+        );
+        assert_eq!(
+            u1,
+            Some(UsageStats {
+                in_tokens: 11_723,
+                cached_in_tokens: 0,
+                out_tokens: 225,
+                latency_ms: 0,
+            })
+        );
+        // Duplicate update for same step_index=1 must NOT double-count.
+        assert_eq!(
+            acc.ingest_line(
+                r#"{"event":"step_update","step_update":{"step_index":1,"state":"DONE","usage":{"input_tokens":11723,"output_tokens":225,"cache_read_tokens":0}}}"#,
+            ),
+            None
+        );
+        // Step 3 adds incremental tokens on top of step 1 (normalized to canonical inclusive in_tokens:
+        // step 1 = 11723 + 0, step 3 = 2552 + 9501 = 12053 -> cumulative in_tokens = 23776).
+        let u2 = acc.ingest_line(
+            r#"{"event":"step_update","step_update":{"step_index":3,"state":"DONE","usage":{"input_tokens":2552,"output_tokens":73,"cache_read_tokens":9501}}}"#,
+        );
+        assert_eq!(
+            u2,
+            Some(UsageStats {
+                in_tokens: 23_776,
+                cached_in_tokens: 9_501,
+                out_tokens: 298,
+                latency_ms: 0,
+            })
+        );
+        // Authoritative cumulative result matches step sum cleanly (no double counting).
+        assert_eq!(
+            acc.ingest_line(
+                r#"{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":14275,"output_tokens":298,"cache_read_tokens":9501}}}"#,
+            ),
+            None
+        );
+        assert_eq!(
+            acc.effective(),
+            UsageStats {
+                in_tokens: 23_776,
+                cached_in_tokens: 9_501,
+                out_tokens: 298,
+                latency_ms: 0,
+            }
+        );
+
+        // Regression: split-format turn where uncached_in (18228) >= cache_read_tokens (13556)
+        // must normalize to canonical inclusive in_tokens = 31784 so Hub preserves uncached_in = 18228.
+        let mut short_split = StreamUsageAccumulator::default();
+        let su = short_split.ingest_line(
+            r#"{"event":"result","result":{"status":"SUCCESS","usage":{"input_tokens":18228,"output_tokens":479,"cache_read_tokens":13556,"total_tokens":18707}}}"#,
+        );
+        assert_eq!(
+            su,
+            Some(UsageStats {
+                in_tokens: 31_784,
+                cached_in_tokens: 13_556,
+                out_tokens: 479,
+                latency_ms: 0,
+            })
+        );
+
+        // Cumulative-only CLI (e.g. turn.completed) still works identically.
+        let mut codex_acc = StreamUsageAccumulator::default();
+        let cu = codex_acc.ingest_line(
+            r#"{"type":"turn.completed","usage":{"input_tokens":182883,"cached_input_tokens":169596,"output_tokens":763}}"#,
+        );
+        assert_eq!(
+            cu,
+            Some(UsageStats {
+                in_tokens: 182_883,
+                cached_in_tokens: 169_596,
+                out_tokens: 763,
+                latency_ms: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn parse_available_models_output_handles_table_and_json() {
+        let table = "Fetching available models...\nmodel-alpha-high\tAlpha (High)\nmodel-alpha-low\tAlpha (Low)\nmodel-beta-1.5\tBeta 1.5\nmodel-alpha-high\tDuplicate\n";
+        assert_eq!(
+            parse_available_models_output(table),
+            vec![
+                "model-alpha-high".to_string(),
+                "model-alpha-low".to_string(),
+                "model-beta-1.5".to_string(),
+            ]
+        );
+        let json_list = r#"{"data":[{"id":"m-one"},{"id":"m-two"}]}"#;
+        assert_eq!(
+            parse_available_models_output(json_list),
+            vec!["m-one".to_string(), "m-two".to_string()]
         );
     }
 }

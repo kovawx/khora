@@ -148,6 +148,7 @@ import { InspectorDrawer } from './components/InspectorDrawer';
 import { WorkOverviewPanel } from './components/WorkOverviewPanel';
 import { GuestVisitorModal } from './components/AccessShowcasePanel';
 import { UsageAnalyticsView } from './components/UsageAnalyticsView';
+import { HippocampusBrainView } from './components/HippocampusBrainView';
 import { HumanInboxPopover, type HumanInboxItem } from './components/HumanInboxPopover';
 import {
   TaskKanbanView,
@@ -522,7 +523,7 @@ export default function App() {
   const [mode, setMode] = useState<ConsoleMode>(IS_CLOUD_LIVE_ONLY ? 'live' : 'demo');
   const [blueprintMode, setBlueprintMode] = useState<BlueprintMode>('run');
   const [openDrawer, setOpenDrawer] = useState<DrawerKind>(null);
-  const [workspaceView, setWorkspaceView] = useState<'world' | 'overview' | 'kanban' | 'usage'>('world');
+  const [workspaceView, setWorkspaceView] = useState<'world' | 'overview' | 'kanban' | 'brain' | 'usage'>('world');
   const [usageRefreshSeq, setUsageRefreshSeq] = useState(0);
   const recentSpatialLinesRef = useRef<Record<string, string[]>>({});
   const worldGuardrailsRef = useRef<WorldGuardrailsSnapshot | null>(null);
@@ -769,6 +770,9 @@ export default function App() {
   const [activePhaseByNode, setActivePhaseByNode] = useState<
     Record<string, PhaseCode | undefined>
   >({});
+  const [activeTurnByNode, setActiveTurnByNode] = useState<
+    Record<string, string | undefined>
+  >({});
   const [activeHandoff, setActiveHandoff] = useState<ActiveHandoff | null>(null);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -836,6 +840,11 @@ export default function App() {
   >({});
   const openDrawerRef = useRef<DrawerKind>(openDrawer);
   openDrawerRef.current = openDrawer;
+  const workspaceViewRef = useRef(workspaceView);
+  workspaceViewRef.current = workspaceView;
+  const eventsRingRef = useRef<ProtocolEventItem[]>([]);
+  const lastEventsFlushAtRef = useRef<number>(0);
+  const extReloadTimersRef = useRef<Record<string, number>>({});
   const activeNodeSubTabRef = useRef<'terminal' | 'records' | 'params'>(activeNodeSubTab);
   activeNodeSubTabRef.current = activeNodeSubTab;
   const selectedNodeIdRef = useRef<string>(selectedNodeId);
@@ -1340,49 +1349,87 @@ export default function App() {
     [pushHudFeed, pushToast],
   );
 
+  // Sync buffered raw protocol events whenever a drawer opens so Event Log is always up to date
+  useEffect(() => {
+    if (openDrawer !== null && eventsRingRef.current.length > 0) {
+      setEvents([...eventsRingRef.current]);
+    }
+  }, [openDrawer]);
+
   // Publish this frontend's worldview manifest (`world.manifest/default`) & logical placement
   // (`world.placement/default`) to the headless engine so agents observe & trigger actions
-  const reloadWorldObjectsAndSkills = useCallback(async (clientOverride?: KhoraRestClient) => {
-    try {
-      const client = clientOverride ?? new KhoraRestClient(hubUrlRef.current, tokenRef.current);
-      const [objsRes, skillsRes, artifactsRes, progressRes] = await Promise.allSettled([
-        client.getExtDoc<{ objects?: WorldObjectLiveItem[] }>('world.objects', 'default'),
-        client.listExtDocs<WorldSkillPlaybook>('world.skills'),
-        client.listExtDocs<WorldArtifactItem>('world.artifacts'),
-        client.listExtDocs<SubtaskProgressCheckpoint>('world.subtask_progress'),
-      ]);
-      if (objsRes.status === 'fulfilled' && Array.isArray(objsRes.value.data?.objects)) {
-        setWorldObjects(objsRes.value.data.objects);
-      }
-      if (skillsRes.status === 'fulfilled' && Array.isArray(skillsRes.value)) {
-        setWorldSkills(
-          skillsRes.value
-            .map((doc) => doc.data)
-            .filter((d): d is WorldSkillPlaybook => Boolean(d && d.skill_id && d.title))
-            .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0)),
-        );
-      }
-      if (artifactsRes.status === 'fulfilled' && Array.isArray(artifactsRes.value)) {
-        setWorldArtifacts(
-          artifactsRes.value
-            .map((doc) => doc.data)
-            .filter((d): d is WorldArtifactItem => Boolean(d && d.artifact_id && d.title))
-            .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0)),
-        );
-      }
-      if (progressRes.status === 'fulfilled' && Array.isArray(progressRes.value)) {
-        const nextMap: Record<string, SubtaskProgressCheckpoint> = {};
-        for (const doc of progressRes.value) {
-          if (doc.data && doc.data.subtask_id) {
-            nextMap[doc.data.subtask_id] = doc.data;
-          }
+  const reloadWorldObjectsAndSkills = useCallback(
+    async (
+      clientOverride?: KhoraRestClient,
+      onlyNamespace?: 'world.objects' | 'world.skills' | 'world.artifacts' | 'world.subtask_progress',
+    ) => {
+      try {
+        const client = clientOverride ?? new KhoraRestClient(hubUrlRef.current, tokenRef.current);
+        const wantObjects = !onlyNamespace || onlyNamespace === 'world.objects';
+        const wantSkills = !onlyNamespace || onlyNamespace === 'world.skills';
+        const wantArtifacts = !onlyNamespace || onlyNamespace === 'world.artifacts';
+        const wantProgress = !onlyNamespace || onlyNamespace === 'world.subtask_progress';
+
+        const [objsRes, skillsRes, artifactsRes, progressRes] = await Promise.allSettled([
+          wantObjects
+            ? client.getExtDoc<{ objects?: WorldObjectLiveItem[] }>('world.objects', 'default')
+            : Promise.resolve(null),
+          wantSkills ? client.listExtDocs<WorldSkillPlaybook>('world.skills') : Promise.resolve(null),
+          wantArtifacts
+            ? client.listExtDocs<WorldArtifactItem>('world.artifacts')
+            : Promise.resolve(null),
+          wantProgress
+            ? client.listExtDocs<SubtaskProgressCheckpoint>('world.subtask_progress')
+            : Promise.resolve(null),
+        ]);
+        if (wantObjects && objsRes.status === 'fulfilled' && Array.isArray(objsRes.value?.data?.objects)) {
+          setWorldObjects(objsRes.value.data.objects);
         }
-        setSubtaskProgressMap(nextMap);
+        if (wantSkills && skillsRes.status === 'fulfilled' && Array.isArray(skillsRes.value)) {
+          setWorldSkills(
+            skillsRes.value
+              .map((doc) => doc.data)
+              .filter((d): d is WorldSkillPlaybook => Boolean(d && d.skill_id && d.title))
+              .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0)),
+          );
+        }
+        if (wantArtifacts && artifactsRes.status === 'fulfilled' && Array.isArray(artifactsRes.value)) {
+          setWorldArtifacts(
+            artifactsRes.value
+              .map((doc) => doc.data)
+              .filter((d): d is WorldArtifactItem => Boolean(d && d.artifact_id && d.title))
+              .sort((a, b) => (b.updated_at ?? 0) - (a.updated_at ?? 0)),
+          );
+        }
+        if (wantProgress && progressRes.status === 'fulfilled' && Array.isArray(progressRes.value)) {
+          const nextMap: Record<string, SubtaskProgressCheckpoint> = {};
+          for (const doc of progressRes.value) {
+            if (doc.data && doc.data.subtask_id) {
+              nextMap[doc.data.subtask_id] = doc.data;
+            }
+          }
+          setSubtaskProgressMap(nextMap);
+        }
+      } catch {
+        // non-fatal world objects/skills/artifacts sync
       }
-    } catch {
-      // non-fatal world objects/skills/artifacts sync
-    }
-  }, []);
+    },
+    [],
+  );
+
+  const scheduleExtNamespaceReload = useCallback(
+    (ns: 'world.objects' | 'world.skills' | 'world.artifacts' | 'world.subtask_progress') => {
+      const existing = extReloadTimersRef.current[ns];
+      if (existing) window.clearTimeout(existing);
+      extReloadTimersRef.current[ns] = window.setTimeout(() => {
+        delete extReloadTimersRef.current[ns];
+        if (modeRef.current === 'live') {
+          void reloadWorldObjectsAndSkills(undefined, ns);
+        }
+      }, 650);
+    },
+    [reloadWorldObjectsAndSkills],
+  );
 
   const handleDeleteArtifact = useCallback(
     async (artifactId: string) => {
@@ -2605,6 +2652,7 @@ export default function App() {
     setNodeRelationsMap(snap.initialRelations);
     turnStreamCacheRef.current = {};
     setActivePhaseByNode({});
+    setActiveTurnByNode({});
     setActiveHandoff(null);
     setSelectedNodeId(snap.nodes[0]?.node_id ?? '');
     remoteFloorplanVersionRef.current = 0;
@@ -2631,19 +2679,30 @@ export default function App() {
 
   const handleIncomingEnvelope = useCallback(
     (env: Envelope) => {
-      const summary = summarizeEnvelope(env);
       const ts = env.ts || Math.floor(Date.now() / 1000);
-      setEvents((prev) => [
-        {
+      // Buffer protocol events in O(1) ref ring-buffer; only push into React state when a drawer
+      // is actually visible (and throttled to <=2.5Hz) so high-frequency Op 403 token chunks
+      // NEVER trigger 60Hz full-App React re-renders!
+      const isStreamChunk = env.op === 403 && (env.p as TurnStreamPayload)?.event_kind === 0;
+      if (!isStreamChunk || openDrawerRef.current !== null) {
+        const summary = summarizeEnvelope(env);
+        const item: ProtocolEventItem = {
           id: `${env.op}_${env.seq}_${Math.random().toString(36).slice(2, 6)}`,
           ts,
           op: env.op,
           seq: env.seq,
           summary,
           raw: env,
-        },
-        ...prev.slice(0, 79),
-      ]);
+        };
+        eventsRingRef.current = [item, ...eventsRingRef.current.slice(0, 79)];
+        if (openDrawerRef.current !== null) {
+          const nowMs = Date.now();
+          if (nowMs - lastEventsFlushAtRef.current >= 400) {
+            lastEventsFlushAtRef.current = nowMs;
+            setEvents(eventsRingRef.current);
+          }
+        }
+      }
 
       switch (env.op) {
         case 401: {
@@ -2748,6 +2807,17 @@ export default function App() {
               const next = { ...prev };
               delete next[p.node_id];
               return next;
+            });
+            setActiveTurnByNode((prev) => {
+              if (prev[p.node_id] === undefined) return prev;
+              const next = { ...prev };
+              delete next[p.node_id];
+              return next;
+            });
+          } else if (p.turn_id) {
+            setActiveTurnByNode((prev) => {
+              if (prev[p.node_id] === p.turn_id) return prev;
+              return { ...prev, [p.node_id]: p.turn_id };
             });
           }
 
@@ -2953,6 +3023,18 @@ export default function App() {
             if (prev[p.node_id] === p.phase_code) return prev;
             return { ...prev, [p.node_id]: p.phase_code };
           });
+          if (p.turn_id && p.turn_id !== 'mcp') {
+            setActiveTurnByNode((prev) => {
+              if (p.event_kind === 1) {
+                if (prev[p.node_id] !== p.turn_id) return prev;
+                const next = { ...prev };
+                delete next[p.node_id];
+                return next;
+              }
+              if (prev[p.node_id] === p.turn_id) return prev;
+              return { ...prev, [p.node_id]: p.turn_id };
+            });
+          }
           // Track streaming phase traces for live Demo/SQLite record updates (O(1) ref mutation)
           const cache = turnStreamCacheRef.current[p.turn_id] ?? {
             spaceId: p.space_id,
@@ -2983,8 +3065,11 @@ export default function App() {
           const nowMsgMs = Date.now();
           const lastMsgFlushKey = `__msg_${p.node_id}_${p.turn_id}`;
           const lastMsgFlush = lastStreamBubbleAtRef.current[lastMsgFlushKey] ?? 0;
+          const chatVisible =
+            openDrawerRef.current === 'chat' || workspaceViewRef.current === 'overview';
+          const msgThrottleMs = chatVisible ? 180 : 1200;
           const shouldFlushMessages =
-            isMcpFrame || isDoneFrame || isNewCacheTurn || nowMsgMs - lastMsgFlush >= 160;
+            isMcpFrame || isDoneFrame || isNewCacheTurn || nowMsgMs - lastMsgFlush >= msgThrottleMs;
           if (shouldFlushMessages) {
             lastStreamBubbleAtRef.current[lastMsgFlushKey] = nowMsgMs;
             const snapshotOutput = cache.output;
@@ -3082,12 +3167,12 @@ export default function App() {
           }
 
           // Live Visual Dialogue: stream phase_code=0 tokens directly onto the 2D character's speech bubble
-          // throttled to ~11Hz so rapid token bursts never stall 60fps 2D animations!
-          if (p.event_kind === 0) {
+          // ONLY when 2D world is visible and throttled to ~5Hz so token bursts never stall UI!
+          if (p.event_kind === 0 && workspaceViewRef.current === 'world') {
             const nowMs = Date.now();
             const lastPush = lastStreamBubbleAtRef.current[p.node_id] ?? 0;
             if (p.phase_code === 0 && cache.output.trim()) {
-              if (nowMs - lastPush >= 90) {
+              if (nowMs - lastPush >= 200) {
                 lastStreamBubbleAtRef.current[p.node_id] = nowMs;
                 const liveClean = cache.output
                   .replace(/<(think|thought|reasoning)>[\s\S]*?<\/\1>/gi, '')
@@ -3306,7 +3391,7 @@ export default function App() {
             p.namespace === 'world.subtask_progress'
           ) {
             if (modeRef.current === 'live') {
-              void reloadWorldObjectsAndSkills();
+              scheduleExtNamespaceReload(p.namespace);
             }
           } else if (
             p.namespace === 'world.placement' &&
@@ -4635,7 +4720,11 @@ export default function App() {
         setSelectedNodeId(comp.bind_node_id);
         setOpenDrawer('chat');
       } else if (comp.type === 'memory_vault') {
-        setOpenDrawer('memory');
+        setOpenDrawer(null);
+        setWorkspaceView('brain');
+        if (modeRef.current === 'live') {
+          void reloadWorldObjectsAndSkills();
+        }
       } else if (comp.type === 'approval_beacon') {
         setOpenDrawer('guardrails');
       } else if (comp.type === 'meeting_table') {
@@ -6240,13 +6329,14 @@ export default function App() {
     }
   };
 
-  // Auto-sync Kanban board every 5s while open in live mode so background DAG transitions flow smoothly.
+  // Auto-sync Kanban board every 15s while open & visible in live mode (WS Op 406 already pushes deltas).
   useEffect(() => {
     if (workspaceView !== 'kanban' || mode !== 'live') return;
     const timer = window.setInterval(() => {
+      if (document.hidden) return;
       void handleRefreshGoals();
-      void reloadWorldObjectsAndSkills();
-    }, 5000);
+      void reloadWorldObjectsAndSkills(undefined, 'world.subtask_progress');
+    }, 15000);
     return () => window.clearInterval(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [workspaceView, mode]);
@@ -6936,7 +7026,11 @@ export default function App() {
   const handleOpenRoomDrawer = useCallback(
     (kind: ShelterRoomKind, room: ShelterRoom) => {
       if (kind === 'server') {
-        setOpenDrawer('memory');
+        setOpenDrawer(null);
+        setWorkspaceView('brain');
+        if (modeRef.current === 'live') {
+          void reloadWorldObjectsAndSkills();
+        }
       } else if (kind === 'approval') {
         setOpenDrawer('guardrails');
       } else if (kind === 'meeting') {
@@ -7593,10 +7687,10 @@ export default function App() {
 
   return (
     <div className="workbench-root">
-      {/* FULL-VIEWPORT 2D MULTI-FLOOR STUDIO BUILDING (HIDDEN CLEANLY WHEN KANBAN IS ACTIVE) */}
+      {/* FULL-VIEWPORT 2D MULTI-FLOOR STUDIO BUILDING (UNMOUNTED WHEN OTHER FULLSCREEN WORKSPACES ARE ACTIVE TO SAVE 100% GPU/RAF) */}
+      {workspaceView === 'world' && (
       <div
         style={{
-          display: workspaceView === 'world' ? 'block' : 'none',
           position: 'fixed',
           inset: 0,
         }}
@@ -7669,6 +7763,7 @@ export default function App() {
           onCommitShelterChange={handleCommitShelterChange}
         />
       </div>
+      )}
 
       {/* TOP-LEFT: CLICKABLE COLLABORATION TICKER (TECHNICAL SYNC NOISE FILTERED UNLESS DEV MODE) */}
       {(() => {
@@ -8000,6 +8095,37 @@ export default function App() {
             title="打开全屏 AI 任务看板与真实产出物/评审报告"
           >
             📋 任务与产出{worldArtifacts.length > 0 ? ` (${worldArtifacts.length})` : ''}
+          </button>
+          <button
+            type="button"
+            className={`seg-btn ${workspaceView === 'brain' ? 'active' : ''}`}
+            onClick={() => {
+              setWorkspaceView('brain');
+              setOpenDrawer(null);
+              if (mode === 'live') {
+                void reloadWorldObjectsAndSkills();
+                const client = new KhoraRestClient(hubUrl, token);
+                void client
+                  .listMemoryCards({ includeCold: true })
+                  .then((latest) => setMemoryCards(latest))
+                  .catch(() => {});
+              }
+            }}
+            title="打开全屏海马体记忆神经元 & 技能脑图（支持 2-hop 突触脉冲扩散、检索、置顶/归档与技能治理）"
+          >
+            🧠 海马体脑图
+            {proposals.filter((p) => p.status_code === 0).length > 0 ? (
+              <span
+                className="badge tone-amber"
+                style={{ marginLeft: 5, fontSize: 10, padding: '1px 5px' }}
+              >
+                待审 {proposals.filter((p) => p.status_code === 0).length}
+              </span>
+            ) : memoryCards.length + worldSkills.length > 0 ? (
+              <span style={{ opacity: 0.72, marginLeft: 4, fontSize: 11 }}>
+                ({memoryCards.length})
+              </span>
+            ) : null}
           </button>
           <button
             type="button"
@@ -8608,11 +8734,22 @@ export default function App() {
             <button
               type="button"
               className={`dock-btn ${openDrawer === 'memory' ? 'active' : ''}`}
-              onClick={() => setOpenDrawer((d) => (d === 'memory' ? null : 'memory'))}
-              title="管理员工记忆卡片与成长记录"
+              onClick={() => {
+                setOpenDrawer(null);
+                setWorkspaceView('brain');
+                if (mode === 'live') {
+                  void reloadWorldObjectsAndSkills();
+                  const client = new KhoraRestClient(hubUrl, token);
+                  void client
+                    .listMemoryCards({ includeCold: true })
+                    .then((latest) => setMemoryCards(latest))
+                    .catch(() => {});
+                }
+              }}
+              title="打开全屏海马体记忆神经元与技能脑图"
             >
               <Brain size={14} />
-              <span>记忆</span>
+              <span>海马体脑图</span>
             </button>
             <button
               type="button"
@@ -8851,7 +8988,8 @@ export default function App() {
         }}
       />
 
-      {/* RIGHT SLIDE-OVER GLASS INSPECTOR / TERMINAL DRAWER */}
+      {/* RIGHT SLIDE-OVER GLASS INSPECTOR / TERMINAL DRAWER (MOUNTED ONLY WHEN OPEN) */}
+      {openDrawer !== null && (
       <InspectorDrawer
         openDrawer={openDrawer}
         onClose={() => setOpenDrawer(null)}
@@ -8982,6 +9120,7 @@ export default function App() {
         onAdvanceGoal={handleAdvanceGoal}
         onDistillKnowledge={handleDistillKnowledge}
       />
+      )}
 
       {/* FULLSCREEN HUMAN-READABLE BOSS WORK OVERVIEW */}
       {workspaceView === 'overview' && (
@@ -9037,6 +9176,7 @@ export default function App() {
             spaces={spaces}
             avatarBindings={avatarBindings}
             activePhaseByNode={activePhaseByNode}
+            activeTurnByNode={activeTurnByNode}
             worldArtifacts={worldArtifacts}
             subtaskProgressMap={subtaskProgressMap}
             onRefreshGoals={handleRefreshGoals}
@@ -9048,6 +9188,34 @@ export default function App() {
             focusRequest={kanbanFocus}
           />
         </div>
+      )}
+
+      {/* FULLSCREEN HIPPOCAMPUS NEURAL MEMORY & SKILL MIND-MAP WORKSPACE */}
+      {workspaceView === 'brain' && (
+        <HippocampusBrainView
+          cards={memoryCards}
+          proposals={proposals}
+          nodes={nodes}
+          avatarBindings={avatarBindings}
+          showRawCodes={showRawCodes}
+          hubUrl={mode === 'live' ? hubUrl : undefined}
+          token={mode === 'live' ? token : undefined}
+          worldSkills={worldSkills}
+          onDeleteSkill={handleDeleteSkill}
+          onPatchCard={handlePatchCard}
+          onDeleteCard={handleDeleteCard}
+          onProposeEvolution={handleProposeEvolution}
+          onResolveProposal={handleResolveProposal}
+          onRollbackProposal={handleRollbackProposal}
+          onDeleteProposal={handleDeleteProposal}
+          onDistillKnowledge={handleDistillKnowledge}
+          onOpenNodeInspector={(nid) => {
+            setSelectedNodeId(nid);
+            setWorkspaceView('world');
+            setOpenDrawer('chat');
+            setMetaFocusSignal((n) => n + 1);
+          }}
+        />
       )}
 
       {/* FULLSCREEN HOURLY / DAILY AGENT USAGE ANALYTICS & CIRCUIT BREAKER WORKSPACE */}

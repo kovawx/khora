@@ -184,6 +184,7 @@ impl ExternalBackend for MockCodexBackend {
             let _ = chunk_tx.send(BackendChunk {
                 phase_code: PhaseCode::OutputDelta,
                 delta: format!("chunk:{essence}:{}", dispatch.input.content),
+                usage: None,
             });
             tokio::time::sleep(Duration::from_millis(20)).await;
             Ok(BackendOutput {
@@ -449,6 +450,7 @@ async fn hub_cancel_node_turns_aborts_running_adapter_turn_and_unblocks_next_tur
                 let _ = chunk_tx.send(BackendChunk {
                     phase_code: PhaseCode::OutputDelta,
                     delta: reply.clone(),
+                    usage: None,
                 });
                 Ok(BackendOutput {
                     status_code: 0,

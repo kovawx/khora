@@ -165,17 +165,6 @@ const EFFORT_PRESETS = [
   { code: 5, label: '极限 Max', short: 'Max', tone: 'tone-rose' },
 ];
 
-const MODEL_QUICK_CHIPS = [
-  'gpt-6.3-astra',
-  'gemini-4-neon-high',
-  'gemini-4-neon-xhigh',
-  'gemini-4-neon-medium',
-  'claude-opus-5-5-high',
-  'deepseek-flash',
-  'deepseek-chat',
-  'deepseek-reasoner',
-];
-
 function effortBadgeInfo(code: number | null | undefined): { label: string; tone: string } {
   if (code === null || code === undefined) {
     return { label: '历史未记', tone: 'tone-slate' };
@@ -229,6 +218,7 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
   const [hoveredIdx, setHoveredIdx] = useState<number | null>(null);
   const [pinnedIdx, setPinnedIdx] = useState<number | null>(null);
   const [showEmptyRows, setShowEmptyRows] = useState<boolean>(false);
+  const [hideZeroRetries, setHideZeroRetries] = useState<boolean>(true);
   const [busyNodeId, setBusyNodeId] = useState<string | null>(null);
   const [editingBudgetNode, setEditingBudgetNode] = useState<string | null>(null);
   const [budgetDraft, setBudgetDraft] = useState<string>('');
@@ -695,6 +685,11 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                   新增 {formatCompactTokens(filteredTotals.uncached_in_tokens)} · 缓存{' '}
                   {formatCompactTokens(filteredTotals.cached_in_tokens)} ({filteredTotals.cache_hit_pct}%) · 输出{' '}
                   {formatCompactTokens(filteredTotals.out_tokens)}
+                  {(data?.totals.inflight_spent_tokens ?? 0) > 0 && (
+                    <span style={{ color: '#0284c7', marginLeft: 6, fontWeight: 600 }}>
+                      · ⚡进行中 +{formatCompactTokens(data?.totals.inflight_spent_tokens ?? 0)}
+                    </span>
+                  )}
                 </div>
               </div>
 
@@ -720,9 +715,15 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                   ${filteredTotals.estimated_cost_usd.toFixed(4)}
                 </div>
                 <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginTop: 6 }}>
-                  {nodeSummaries.some((n) => !n.pricing_configured && n.window_spent_tokens > 0)
-                    ? '注：部分订阅/包月节点未设单价，费用按 $0 计'
-                    : '所有活跃节点均已配置单价'}
+                  {(data?.totals.inflight_cost_usd ?? 0) > 0 ? (
+                    <span className="mono" style={{ color: '#0284c7', fontWeight: 600 }}>
+                      ⚡ 进行中额外已耗 ${(data?.totals.inflight_cost_usd ?? 0).toFixed(4)}（{data?.totals.inflight_turns ?? 0} 个长回合）
+                    </span>
+                  ) : nodeSummaries.some((n) => !n.pricing_configured && n.window_spent_tokens > 0) ? (
+                    '注：部分订阅/包月节点未设单价，费用按 $0 计'
+                  ) : (
+                    '所有活跃节点均已配置单价'
+                  )}
                 </div>
               </div>
 
@@ -1361,6 +1362,18 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                           <span>均耗 {(n.daily_avg_latency_ms / 1000).toFixed(1)}s</span>
                         )}
                         {n.daily_cost_usd > 0 && <span>${n.daily_cost_usd.toFixed(4)}</span>}
+                        {(n.inflight_spent_tokens ?? 0) > 0 && (
+                          <span
+                            className="badge tone-cyan"
+                            style={{ fontSize: 10 }}
+                            title="当前正在执行中的回合已通过流式检查点上报的累计消耗（已计入今日实时监控与预算防护，回合结束后自动对账不重复计费）"
+                          >
+                            ⚡ 进行中 {formatCompactTokens(n.inflight_spent_tokens ?? 0)}
+                            {(n.inflight_cost_usd ?? 0) > 0
+                              ? ` · $${(n.inflight_cost_usd ?? 0).toFixed(4)}`
+                              : ''}
+                          </span>
+                        )}
                       </div>
 
                       {/* Window total vs Today */}
@@ -1616,7 +1629,7 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                               value={modelDraft}
                               onChange={(e) => setModelDraft(e.target.value)}
                               className="mono"
-                              placeholder="如 gpt-6.3-astra / gemini-4-neon-high / deepseek-flash"
+                              placeholder="留空沿用节点默认，或输入该 Agent 支持的模型 ID"
                               style={{
                                 width: '100%',
                                 padding: '4px 8px',
@@ -1627,19 +1640,44 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                                 fontSize: 11.5,
                               }}
                             />
-                            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
-                              {MODEL_QUICK_CHIPS.map((m) => (
-                                <button
-                                  key={m}
-                                  type="button"
-                                  className={`btn btn-sm mono ${modelDraft.trim() === m ? 'btn-primary' : ''}`}
-                                  style={{ padding: '1px 6px', fontSize: 10 }}
-                                  onClick={() => setModelDraft(m)}
-                                >
-                                  {m}
-                                </button>
-                              ))}
-                            </div>
+                            {(() => {
+                              const liveNode = nodes.find((x) => x.node_id === n.node_id);
+                              const reported = Array.from(
+                                new Set(
+                                  [
+                                    ...(n.available_models ?? []),
+                                    ...(liveNode?.runtime_control?.available_models ?? []),
+                                    ...(n.active_model ? [n.active_model] : []),
+                                    ...(n.model_override ? [n.model_override] : []),
+                                  ]
+                                    .map((s) => s.trim())
+                                    .filter(Boolean),
+                                ),
+                              );
+                              if (reported.length === 0) {
+                                return (
+                                  <div style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>
+                                    该节点暂未上报可选模型列表，可直接手动输入模型 ID（由 Agent 通过 runtime-info 上报 available_models 后自动展示）。
+                                  </div>
+                                );
+                              }
+                              return (
+                                <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                                  {reported.map((m) => (
+                                    <button
+                                      key={m}
+                                      type="button"
+                                      className={`btn btn-sm mono ${modelDraft.trim() === m ? 'btn-primary' : ''}`}
+                                      style={{ padding: '1px 6px', fontSize: 10 }}
+                                      onClick={() => setModelDraft(modelDraft.trim() === m ? '' : m)}
+                                      title="来自该 Agent 上报的可用模型列表"
+                                    >
+                                      {m}
+                                    </button>
+                                  ))}
+                                </div>
+                              );
+                            })()}
                             <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
                               <button
                                 type="button"
@@ -1978,9 +2016,37 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                 <div style={{ fontSize: 14, fontWeight: 700 }}>
                   💬 最近回合消耗明细（实际模型 × 思考强度）
                 </div>
-                <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                  展示窗口内最新 {(data?.recent_turns ?? []).filter((t) => selectedNodeId === 'all' || t.node_id === selectedNodeId).length} 次回合
-                </span>
+                {(() => {
+                  const scoped = (data?.recent_turns ?? []).filter(
+                    (t) => selectedNodeId === 'all' || t.node_id === selectedNodeId,
+                  );
+                  const zeroRetryCount = scoped.filter(
+                    (t) => t.status_code !== 0 && t.spent_tokens === 0 && !t.unmetered_failure,
+                  ).length;
+                  const visibleCount = hideZeroRetries
+                    ? scoped.length - zeroRetryCount
+                    : scoped.length;
+                  return (
+                    <div style={{ display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
+                      {zeroRetryCount > 0 && (
+                        <button
+                          type="button"
+                          className={`btn btn-sm ${hideZeroRetries ? 'btn-primary' : 'btn-ghost'}`}
+                          style={{ fontSize: 11, padding: '3px 9px' }}
+                          onClick={() => setHideZeroRetries((v) => !v)}
+                          title="过滤短时网络抖动/鉴权重试产生的 0-Token 失败空回合（长时异常中断仍会保留并标为未上报用量）"
+                        >
+                          {hideZeroRetries
+                            ? `已隐藏 ${zeroRetryCount} 条 0-Token 失败重试`
+                            : `显示全部（含 ${zeroRetryCount} 条 0-Token 失败重试）`}
+                        </button>
+                      )}
+                      <span className="mono" style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                        展示 {visibleCount} / {scoped.length} 次回合
+                      </span>
+                    </div>
+                  );
+                })()}
               </div>
               <div style={{ overflowX: 'auto' }}>
                 <table
@@ -2013,9 +2079,18 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                   </thead>
                   <tbody>
                     {(() => {
-                      const turns = (data?.recent_turns ?? []).filter(
-                        (t) => selectedNodeId === 'all' || t.node_id === selectedNodeId,
-                      );
+                      const turns = (data?.recent_turns ?? []).filter((t) => {
+                        if (selectedNodeId !== 'all' && t.node_id !== selectedNodeId) return false;
+                        if (
+                          hideZeroRetries &&
+                          t.status_code !== 0 &&
+                          t.spent_tokens === 0 &&
+                          !t.unmetered_failure
+                        ) {
+                          return false;
+                        }
+                        return true;
+                      });
                       if (turns.length === 0) {
                         return (
                           <tr>
@@ -2027,13 +2102,15 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                                 color: 'var(--text-muted)',
                               }}
                             >
-                              当前窗口暂无回合明细
+                              当前窗口暂无符合筛选条件的回合明细
                             </td>
                           </tr>
                         );
                       }
                       return turns.map((t, idx) => {
                         const eff = effortBadgeInfo(t.reasoning_effort);
+                        const isUnmetered = Boolean(t.unmetered_failure);
+                        const isCancelledSettled = t.status_code === 130 && t.spent_tokens > 0;
                         return (
                           <tr
                             key={`${t.turn_id}_${t.ts}_${idx}`}
@@ -2075,26 +2152,46 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                               </span>
                             </td>
                             <td style={{ padding: '6px 8px', textAlign: 'right' }}>
-                              {t.uncached_in_tokens.toLocaleString()}
+                              {isUnmetered ? '—' : t.uncached_in_tokens.toLocaleString()}
                             </td>
                             <td style={{ padding: '6px 8px', textAlign: 'right' }}>
-                              {t.cached_in_tokens.toLocaleString()}
+                              {isUnmetered ? '—' : t.cached_in_tokens.toLocaleString()}
                             </td>
                             <td style={{ padding: '6px 8px', textAlign: 'right' }}>
-                              {t.out_tokens.toLocaleString()}
+                              {isUnmetered ? '—' : t.out_tokens.toLocaleString()}
                             </td>
                             <td style={{ padding: '6px 8px', textAlign: 'right' }}>
                               {t.latency_ms > 0 ? `${(t.latency_ms / 1000).toFixed(1)}s` : '—'}
                             </td>
                             <td style={{ padding: '6px 8px', textAlign: 'right' }}>
-                              ${t.estimated_cost_usd.toFixed(4)}
+                              {isUnmetered ? (
+                                <span
+                                  className="badge tone-amber"
+                                  style={{ fontSize: 9.5 }}
+                                  title="外部 CLI 长时执行后异常中断，且未输出中途用量遥测；实际可能存在上游消耗"
+                                >
+                                  未上报用量
+                                </span>
+                              ) : (
+                                `$${t.estimated_cost_usd.toFixed(4)}`
+                              )}
                             </td>
                             <td style={{ padding: '6px 8px', textAlign: 'right' }}>
                               <span
-                                className={`badge ${t.status_code === 0 ? 'tone-emerald' : 'tone-rose'}`}
+                                className={`badge ${
+                                  t.status_code === 0
+                                    ? 'tone-emerald'
+                                    : isCancelledSettled
+                                      ? 'tone-amber'
+                                      : 'tone-rose'
+                                }`}
                                 style={{ fontSize: 9.5 }}
                               >
-                                {t.status_code === 0 ? 'OK' : `ERR ${t.status_code}`}
+                                {t.status_code === 0
+                                  ? 'OK'
+                                  : isCancelledSettled
+                                    ? '已取消·已结算'
+                                    : `ERR ${t.status_code}`}
                               </span>
                             </td>
                           </tr>

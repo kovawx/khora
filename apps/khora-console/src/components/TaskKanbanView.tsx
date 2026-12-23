@@ -40,6 +40,7 @@ import {
   GOAL_STATUS_DICT,
   PHASE_CODE_DICT,
   SUBTASK_STATUS_DICT,
+  getNodeDisplayProfile,
   lookupEntry,
 } from '../dictionary';
 
@@ -79,6 +80,7 @@ interface TaskKanbanViewProps {
   spaces: Space[];
   avatarBindings: AvatarBindingsMap;
   activePhaseByNode: Record<string, PhaseCode | undefined>;
+  activeTurnByNode?: Record<string, string | undefined>;
   worldArtifacts: WorldArtifactItem[];
   subtaskProgressMap: Record<string, SubtaskProgressCheckpoint>;
   onRefreshGoals: () => Promise<void>;
@@ -104,6 +106,32 @@ interface FlatKanbanItem {
   subtask: SubtaskRecord;
   progress?: SubtaskProgressCheckpoint;
   matchedArtifacts: WorldArtifactItem[];
+}
+
+interface SubtaskLiveStatus {
+  kind:
+    | 'executing'
+    | 'reviewing'
+    | 'queued_busy'
+    | 'waiting_approval'
+    | 'waiting_deps'
+    | 'waiting_node_idle'
+    | 'node_offline'
+    | 'ready'
+    | 'done'
+    | 'failed';
+  actorNodeId?: string | null;
+  actorName?: string;
+  headline: string;
+  subline?: string;
+  isLiveActive: boolean;
+  tone: 'cyan' | 'amber' | 'emerald' | 'rose' | 'violet' | 'neutral';
+}
+
+function shortTaskTitle(text: string, maxLen = 24): string {
+  const oneLine = text.replace(/\s+/g, ' ').replace(/^[#*\-\s`【\[]+/, '').trim();
+  if (oneLine.length <= maxLen) return oneLine;
+  return `${oneLine.slice(0, maxLen)}…`;
 }
 
 type KanbanColumnId = 'queued' | 'running' | 'review' | 'done' | 'failed';
@@ -317,6 +345,7 @@ export function TaskKanbanView({
   spaces,
   avatarBindings,
   activePhaseByNode,
+  activeTurnByNode = {},
   worldArtifacts,
   subtaskProgressMap,
   onRefreshGoals,
@@ -337,6 +366,14 @@ export function TaskKanbanView({
     return map;
   }, [nodes]);
 
+  const getNodeLabel = (nodeId: string | undefined | null): string => {
+    if (!nodeId) return '待分配';
+    const custom = avatarBindings[nodeId]?.display_name?.trim();
+    if (custom) return custom;
+    const meta = nodeById[nodeId];
+    return getNodeDisplayProfile(nodeId, meta?.core_payload.essence).shortName || nodeId;
+  };
+
   const [boardLayout, setBoardLayout] = useState<'delivery' | 'status' | 'agent' | 'artifacts'>('delivery');
   const [selectedGoalId, setSelectedGoalId] = useState<string | null>(null);
   const [deliveryArtId, setDeliveryArtId] = useState<string | null>(null);
@@ -344,6 +381,7 @@ export function TaskKanbanView({
   const [selectedArtifactId, setSelectedArtifactId] = useState<string | null>(null);
   const [copiedArtId, setCopiedArtId] = useState<string | null>(null);
   const [goalFilter, setGoalFilter] = useState<string>('all');
+  const [agentFilter, setAgentFilter] = useState<string>('all');
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [refreshing, setRefreshing] = useState(false);
 
@@ -449,9 +487,18 @@ export function TaskKanbanView({
     for (const bundle of goals) {
       if (goalFilter !== 'all' && bundle.goal.goal_id !== goalFilter) continue;
       for (const st of bundle.subtasks) {
+        if (
+          agentFilter !== 'all' &&
+          st.owner_node_id !== agentFilter &&
+          st.verifier_node_id !== agentFilter
+        ) {
+          continue;
+        }
         if (q) {
+          const ownerLabel = st.owner_node_id ? getNodeLabel(st.owner_node_id) : '';
+          const verifierLabel = st.verifier_node_id ? getNodeLabel(st.verifier_node_id) : '';
           const hay =
-            `${st.subtask_id} ${st.content} ${st.owner_node_id ?? ''} ${st.verifier_node_id ?? ''} ${bundle.goal.objective} ${st.result_summary ?? ''}`.toLowerCase();
+            `${st.subtask_id} ${st.content} ${st.owner_node_id ?? ''} ${ownerLabel} ${st.verifier_node_id ?? ''} ${verifierLabel} ${bundle.goal.objective} ${st.result_summary ?? ''}`.toLowerCase();
           if (!hay.includes(q)) continue;
         }
         const matchedArtifacts = worldArtifacts.filter((a) => {
@@ -470,7 +517,255 @@ export function TaskKanbanView({
       }
     }
     return out;
-  }, [goals, goalFilter, searchQuery, worldArtifacts, subtaskProgressMap]);
+  }, [goals, goalFilter, agentFilter, searchQuery, worldArtifacts, subtaskProgressMap, avatarBindings, nodeById]);
+
+  // Global live execution truth across all subtasks (independent of current search/filter)
+  const { liveStatusBySubtask, nodeWorkloadMap, teamSummary } = useMemo(() => {
+    const allSubtasks: SubtaskRecord[] = [];
+    const byId: Record<string, SubtaskRecord> = {};
+    for (const bundle of goals) {
+      for (const st of bundle.subtasks) {
+        allSubtasks.push(st);
+        byId[st.subtask_id] = st;
+      }
+    }
+
+    // Group active subtasks (Running=2, InReview=3) by the node currently holding the ball
+    const activeBallByNode: Record<string, SubtaskRecord[]> = {};
+    for (const st of allSubtasks) {
+      if (st.status !== 2 && st.status !== 3) continue;
+      const actor = st.status === 2 ? st.owner_node_id : st.verifier_node_id;
+      if (!actor) continue;
+      if (!activeBallByNode[actor]) activeBallByNode[actor] = [];
+      activeBallByNode[actor].push(st);
+    }
+
+    // Determine which SINGLE subtask is actually occupying each busy node right now
+    const occupyingSubtaskByNode: Record<string, SubtaskRecord | undefined> = {};
+    for (const [nodeId, list] of Object.entries(activeBallByNode)) {
+      const node = nodeById[nodeId];
+      if (!node || node.lifecycle_state !== 3) continue;
+      const liveTurnId = activeTurnByNode[nodeId];
+      // 1) Exact match against live WS turn_id
+      let winner = liveTurnId ? list.find((s) => s.active_turn_id === liveTurnId) : undefined;
+      // 2) Subtask with non-empty active_turn_id (prefer Running over InReview, newest updated_at)
+      if (!winner) {
+        const withTurn = list.filter((s) => Boolean(s.active_turn_id));
+        if (withTurn.length > 0) {
+          withTurn.sort((a, b) => (a.status - b.status) || (b.updated_at - a.updated_at));
+          winner = withTurn[0];
+        }
+      }
+      // 3) If only one active task belongs to this busy node, attribute current busy turn to it
+      if (!winner && list.length === 1) {
+        winner = list[0];
+      }
+      if (winner) occupyingSubtaskByNode[nodeId] = winner;
+    }
+
+    const statusMap: Record<string, SubtaskLiveStatus> = {};
+    for (const st of allSubtasks) {
+      if (st.status === 4) {
+        statusMap[st.subtask_id] = {
+          kind: 'done',
+          actorNodeId: st.verifier_node_id ?? st.owner_node_id,
+          actorName: getNodeLabel(st.verifier_node_id ?? st.owner_node_id),
+          headline: '已验收交付',
+          isLiveActive: false,
+          tone: 'emerald',
+        };
+        continue;
+      }
+      if (st.status === 5) {
+        statusMap[st.subtask_id] = {
+          kind: 'failed',
+          actorNodeId: st.owner_node_id,
+          actorName: getNodeLabel(st.owner_node_id),
+          headline: '执行失败 · 需人工介入或重试',
+          isLiveActive: false,
+          tone: 'rose',
+        };
+        continue;
+      }
+      if (st.status === 0 || st.status === 1) {
+        const unmetDeps = st.depends_on.filter((dep) => byId[dep] && byId[dep].status !== 4);
+        const ownerId = st.owner_node_id;
+        const ownerNode = ownerId ? nodeById[ownerId] : undefined;
+        const ownerName = getNodeLabel(ownerId);
+        if (unmetDeps.length > 0) {
+          statusMap[st.subtask_id] = {
+            kind: 'waiting_deps',
+            actorNodeId: ownerId,
+            actorName: ownerName,
+            headline: `等待前置任务完成（${unmetDeps.length} 项未完）`,
+            subline: `前置: ${unmetDeps.slice(0, 2).join(', ')}`,
+            isLiveActive: false,
+            tone: 'neutral',
+          };
+        } else if (ownerNode?.lifecycle_state === 1) {
+          statusMap[st.subtask_id] = {
+            kind: 'node_offline',
+            actorNodeId: ownerId,
+            actorName: ownerName,
+            headline: `${ownerName} 已离线（等待重连或改派）`,
+            isLiveActive: false,
+            tone: 'rose',
+          };
+        } else if (ownerNode?.lifecycle_state === 3) {
+          const blocker = ownerId ? occupyingSubtaskByNode[ownerId] : undefined;
+          statusMap[st.subtask_id] = {
+            kind: 'queued_busy',
+            actorNodeId: ownerId,
+            actorName: ownerName,
+            headline: blocker
+              ? `排队等待 ${ownerName}（正忙于「${shortTaskTitle(blocker.content, 16)}」）`
+              : `排队等待 ${ownerName} 空闲`,
+            isLiveActive: false,
+            tone: 'amber',
+          };
+        } else {
+          statusMap[st.subtask_id] = {
+            kind: 'ready',
+            actorNodeId: ownerId,
+            actorName: ownerName,
+            headline: ownerId ? `待 ${ownerName} 认领执行` : '就绪 · 等待空闲 AI 认领',
+            isLiveActive: false,
+            tone: 'neutral',
+          };
+        }
+        continue;
+      }
+
+      // Running (2) or InReview (3)
+      const isReview = st.status === 3;
+      const actorId = isReview ? st.verifier_node_id : st.owner_node_id;
+      const actorNode = actorId ? nodeById[actorId] : undefined;
+      const actorName = getNodeLabel(actorId);
+      const roleAction = isReview ? '验收' : '执行';
+
+      if (!actorId) {
+        statusMap[st.subtask_id] = {
+          kind: 'waiting_node_idle',
+          actorNodeId: null,
+          actorName: '待指派',
+          headline: isReview ? '等待引擎分配独立验收人' : '等待引擎分配执行人',
+          isLiveActive: false,
+          tone: 'amber',
+        };
+        continue;
+      }
+      if (!actorNode || actorNode.lifecycle_state === 1) {
+        statusMap[st.subtask_id] = {
+          kind: 'node_offline',
+          actorNodeId: actorId,
+          actorName,
+          headline: `${actorName} 已离线 · ${roleAction}暂停`,
+          isLiveActive: false,
+          tone: 'rose',
+        };
+        continue;
+      }
+      if (actorNode.lifecycle_state === 4) {
+        statusMap[st.subtask_id] = {
+          kind: 'waiting_approval',
+          actorNodeId: actorId,
+          actorName,
+          headline: `${actorName} 等待人工审批`,
+          isLiveActive: false,
+          tone: 'rose',
+        };
+        continue;
+      }
+      if (actorNode.lifecycle_state === 3) {
+        const occupier = occupyingSubtaskByNode[actorId];
+        const phaseCode = activePhaseByNode[actorId];
+        const phaseLabel =
+          phaseCode !== undefined
+            ? lookupEntry(PHASE_CODE_DICT, phaseCode, '处理中').label
+            : '处理中';
+        if (occupier && occupier.subtask_id === st.subtask_id) {
+          statusMap[st.subtask_id] = {
+            kind: isReview ? 'reviewing' : 'executing',
+            actorNodeId: actorId,
+            actorName,
+            headline: `${actorName} 正在${roleAction} · ${phaseLabel}`,
+            subline: st.active_turn_id || activeTurnByNode[actorId] || undefined,
+            isLiveActive: true,
+            tone: isReview ? 'violet' : 'cyan',
+          };
+        } else {
+          statusMap[st.subtask_id] = {
+            kind: 'queued_busy',
+            actorNodeId: actorId,
+            actorName,
+            headline: occupier
+              ? `排队等待 ${actorName}（正忙于「${shortTaskTitle(occupier.content, 16)}」）`
+              : `排队等待 ${actorName} 完成当前回合`,
+            subline: isReview ? '已交稿，待排到后立即验收' : '已排入该节点队列',
+            isLiveActive: false,
+            tone: 'amber',
+          };
+        }
+        continue;
+      }
+
+      // Node is Idle (2) or Sleeping (5) while subtask is Running/InReview
+      statusMap[st.subtask_id] = {
+        kind: 'waiting_node_idle',
+        actorNodeId: actorId,
+        actorName,
+        headline:
+          actorNode.lifecycle_state === 5
+            ? `等待唤醒 ${actorName} 进行${roleAction}（当前休眠）`
+            : `等待 ${actorName} 接手${roleAction}（当前空闲）`,
+        isLiveActive: false,
+        tone: 'amber',
+      };
+    }
+
+    const workload: Record<
+      string,
+      {
+        occupying?: SubtaskRecord;
+        queuedCount: number;
+        reviewQueueCount: number;
+        phaseLabel?: string;
+      }
+    > = {};
+    let busyCount = 0;
+    let sleepingCount = 0;
+    let idleCount = 0;
+    let offlineCount = 0;
+    for (const n of activeNodes) {
+      if (n.lifecycle_state === 3) busyCount++;
+      else if (n.lifecycle_state === 5) sleepingCount++;
+      else if (n.lifecycle_state === 1) offlineCount++;
+      else idleCount++;
+
+      const occ = occupyingSubtaskByNode[n.node_id];
+      const ballList = activeBallByNode[n.node_id] ?? [];
+      const queuedOnNode = ballList.filter((s) => s.subtask_id !== occ?.subtask_id);
+      const readyOwned = allSubtasks.filter(
+        (s) => (s.status === 0 || s.status === 1) && s.owner_node_id === n.node_id,
+      );
+      const phaseCode = activePhaseByNode[n.node_id];
+      workload[n.node_id] = {
+        occupying: occ,
+        queuedCount: queuedOnNode.length + readyOwned.length,
+        reviewQueueCount: queuedOnNode.filter((s) => s.status === 3).length,
+        phaseLabel:
+          phaseCode !== undefined
+            ? lookupEntry(PHASE_CODE_DICT, phaseCode, '处理中').label
+            : undefined,
+      };
+    }
+
+    return {
+      liveStatusBySubtask: statusMap,
+      nodeWorkloadMap: workload,
+      teamSummary: { busyCount, sleepingCount, idleCount, offlineCount },
+    };
+  }, [goals, activeNodes, nodeById, activePhaseByNode, activeTurnByNode, avatarBindings]);
 
   const selectedItem = useMemo(
     () => flatItems.find((i) => i.subtask.subtask_id === selectedSubtaskId) ?? null,
@@ -547,7 +842,11 @@ export function TaskKanbanView({
     }
   };
 
-  const renderNodeChip = (nodeId: string | undefined | null, roleLabel: 'owner' | 'verifier') => {
+  const renderNodeChip = (
+    nodeId: string | undefined | null,
+    roleLabel: 'owner' | 'verifier',
+    opts?: { isBallHolder?: boolean; isCompletedRole?: boolean },
+  ) => {
     if (!nodeId) {
       return (
         <span
@@ -559,21 +858,35 @@ export function TaskKanbanView({
       );
     }
     const meta = nodeById[nodeId];
+    const displayName = getNodeLabel(nodeId);
     const av = resolveAvatarSelection(null, avatarBindings, nodeId);
-    const pose = getChibiPoseForNodeState(meta?.lifecycle_state ?? 2, activePhaseByNode[nodeId]);
+    const st = meta?.lifecycle_state ?? 2;
+    const pose = getChibiPoseForNodeState(st, activePhaseByNode[nodeId]);
+    const stateDotColor =
+      st === 3 ? '#0284c7' : st === 4 ? '#e11d48' : st === 5 ? '#94a3b8' : st === 1 ? '#64748b' : '#10b981';
+    const stateText =
+      st === 3 ? '干活中' : st === 4 ? '待审批' : st === 5 ? '休眠' : st === 1 ? '离线' : '空闲';
+    const roleTag = roleLabel === 'verifier' ? '验收' : '执行';
+    const isHolder = opts?.isBallHolder === true;
+    const isCompleted = opts?.isCompletedRole === true;
     return (
       <span
-        className={`badge ${roleLabel === 'verifier' ? 'tone-amber' : 'tone-cyan'} mono`}
+        className={`badge ${isCompleted ? 'tone-neutral' : roleLabel === 'verifier' ? 'tone-amber' : 'tone-cyan'}`}
+        title={`${roleTag}: ${displayName} (${nodeId}) · 当前状态: ${stateText}`}
         style={{
           fontSize: 10.5,
           display: 'inline-flex',
           alignItems: 'center',
-          gap: 5,
+          gap: 4,
           padding: '2px 7px 2px 3px',
+          opacity: isCompleted ? 0.65 : 1,
+          outline: isHolder ? `1.5px solid ${roleLabel === 'verifier' ? '#d97706' : '#0284c7'}` : undefined,
+          fontWeight: isHolder ? 700 : 500,
         }}
       >
         <span
           style={{
+            position: 'relative',
             width: 18,
             height: 18,
             borderRadius: '50%',
@@ -581,15 +894,156 @@ export function TaskKanbanView({
             display: 'inline-flex',
             alignItems: 'center',
             justifyContent: 'center',
-            background: 'rgba(15, 23, 42, 0.25)',
+            background: 'rgba(15, 23, 42, 0.2)',
             flexShrink: 0,
           }}
         >
-          <AvatarPortrait presetId={av.presetId} customUrl={av.customUrl} alt={nodeId} size={18} pose={pose} />
+          <AvatarPortrait presetId={av.presetId} customUrl={av.customUrl} alt={displayName} size={18} pose={pose} />
         </span>
+        <span style={{ fontSize: 9.5, opacity: 0.78 }}>{roleTag}</span>
         {roleLabel === 'verifier' && <ShieldCheck size={10} />}
-        <span>{nodeId}</span>
+        <span>{displayName}</span>
+        {isCompleted ? (
+          <span style={{ fontSize: 9.5, color: '#10b981', fontWeight: 700 }}>✓</span>
+        ) : (
+          <span
+            style={{
+              width: 6,
+              height: 6,
+              borderRadius: '50%',
+              background: stateDotColor,
+              flexShrink: 0,
+            }}
+          />
+        )}
       </span>
+    );
+  };
+
+  const renderLiveStatusBanner = (live: SubtaskLiveStatus | undefined, compact = false) => {
+    if (!live || live.kind === 'done') return null;
+    const palette: Record<
+      SubtaskLiveStatus['tone'],
+      { bg: string; border: string; color: string; dot: string }
+    > = {
+      cyan: {
+        bg: 'rgba(2, 132, 199, 0.11)',
+        border: 'rgba(2, 132, 199, 0.35)',
+        color: '#0369a1',
+        dot: '#0284c7',
+      },
+      violet: {
+        bg: 'rgba(124, 58, 237, 0.11)',
+        border: 'rgba(124, 58, 237, 0.35)',
+        color: '#6d28d9',
+        dot: '#7c3aed',
+      },
+      amber: {
+        bg: 'rgba(217, 119, 6, 0.1)',
+        border: 'rgba(217, 119, 6, 0.32)',
+        color: '#b45309',
+        dot: '#d97706',
+      },
+      rose: {
+        bg: 'rgba(225, 29, 72, 0.1)',
+        border: 'rgba(225, 29, 72, 0.32)',
+        color: '#be123c',
+        dot: '#e11d48',
+      },
+      emerald: {
+        bg: 'rgba(16, 185, 129, 0.1)',
+        border: 'rgba(16, 185, 129, 0.32)',
+        color: '#047857',
+        dot: '#10b981',
+      },
+      neutral: {
+        bg: 'var(--bg-surface-subtle)',
+        border: 'var(--border-subtle)',
+        color: 'var(--text-muted)',
+        dot: '#94a3b8',
+      },
+    };
+    const p = palette[live.tone];
+    const prefix = live.isLiveActive
+      ? null
+      : live.kind === 'queued_busy'
+        ? '⏳'
+        : live.kind === 'waiting_deps'
+          ? '🔗'
+          : live.kind === 'node_offline'
+            ? '⚫'
+            : live.kind === 'waiting_approval'
+              ? '🛡️'
+              : live.kind === 'waiting_node_idle'
+                ? '💤'
+                : live.kind === 'failed'
+                  ? '⚠️'
+                  : '🕒';
+
+    return (
+      <div
+        title={live.subline ? `${live.headline} · ${live.subline}` : live.headline}
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          gap: 6,
+          padding: compact ? '3px 7px' : '5px 8px',
+          borderRadius: 7,
+          background: p.bg,
+          border: `1px solid ${p.border}`,
+          color: p.color,
+          fontSize: compact ? 10.5 : 11,
+          fontWeight: live.isLiveActive ? 700 : 600,
+          lineHeight: 1.35,
+        }}
+      >
+        <span
+          style={{
+            display: 'inline-flex',
+            alignItems: 'center',
+            gap: 5,
+            minWidth: 0,
+            overflow: 'hidden',
+            textOverflow: 'ellipsis',
+            whiteSpace: 'nowrap',
+          }}
+        >
+          {live.isLiveActive ? (
+            <span
+              className="status-dot pulse"
+              style={{
+                width: 7,
+                height: 7,
+                borderRadius: '50%',
+                background: p.dot,
+                flexShrink: 0,
+              }}
+            />
+          ) : (
+            <span style={{ flexShrink: 0 }}>{prefix}</span>
+          )}
+          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+            {live.headline}
+          </span>
+        </span>
+        {live.subline && !compact && (
+          <span
+            className="mono"
+            style={{
+              fontSize: 9.5,
+              opacity: 0.78,
+              flexShrink: 0,
+              maxWidth: '40%',
+              overflow: 'hidden',
+              textOverflow: 'ellipsis',
+              whiteSpace: 'nowrap',
+            }}
+          >
+            {live.subline}
+          </span>
+        )}
+      </div>
     );
   };
 
@@ -602,13 +1056,8 @@ export function TaskKanbanView({
     const isFailed = subtask.status === 5;
     const isSelected = selectedSubtaskId === subtask.subtask_id;
     const isPatching = patchingId === subtask.subtask_id;
-    const ownerPhase = subtask.owner_node_id ? activePhaseByNode[subtask.owner_node_id] : undefined;
-    const verifierPhase = subtask.verifier_node_id
-      ? activePhaseByNode[subtask.verifier_node_id]
-      : undefined;
-    const livePhase = isRunning ? ownerPhase : isReview ? verifierPhase : undefined;
-    const livePhaseEntry =
-      livePhase !== undefined ? lookupEntry(PHASE_CODE_DICT, livePhase, '执行') : null;
+    const liveStatus = liveStatusBySubtask[subtask.subtask_id];
+    const isActivelyBurning = liveStatus?.isLiveActive === true;
     const pct = effectiveProgressPct(item);
 
     return (
@@ -634,16 +1083,18 @@ export function TaskKanbanView({
           borderRadius: 12,
           border: isSelected
             ? '1.5px solid var(--accent-cyan)'
-            : isRunning
-              ? '1px solid rgba(2, 132, 199, 0.45)'
-              : isFailed
-                ? '1px solid rgba(225, 29, 72, 0.45)'
-                : '1px solid var(--border-subtle)',
+            : isActivelyBurning
+              ? '1.5px solid rgba(2, 132, 199, 0.55)'
+              : liveStatus?.kind === 'queued_busy'
+                ? '1px solid rgba(217, 119, 6, 0.42)'
+                : isFailed
+                  ? '1px solid rgba(225, 29, 72, 0.45)'
+                  : '1px solid var(--border-subtle)',
           background: isSelected
             ? 'rgba(56, 189, 248, 0.1)'
             : 'var(--bg-surface)',
-          boxShadow: isRunning
-            ? '0 4px 16px rgba(2, 132, 199, 0.12)'
+          boxShadow: isActivelyBurning
+            ? '0 4px 16px rgba(2, 132, 199, 0.14)'
             : '0 1px 4px rgba(15, 23, 42, 0.06)',
           cursor: 'grab',
           display: 'flex',
@@ -698,21 +1149,25 @@ export function TaskKanbanView({
           {subtask.content}
         </div>
 
-        {/* Owner -> Verifier Row */}
+        {/* Owner -> Verifier Row (highlights whoever currently holds the ball) */}
         <div style={{ display: 'flex', alignItems: 'center', gap: 5, flexWrap: 'wrap' }}>
-          {renderNodeChip(subtask.owner_node_id, 'owner')}
+          {renderNodeChip(subtask.owner_node_id, 'owner', {
+            isBallHolder: isRunning,
+            isCompletedRole: isReview || isDone,
+          })}
           {subtask.verifier_node_id && (
             <>
               <ArrowRight size={11} color="var(--text-muted)" />
-              {renderNodeChip(subtask.verifier_node_id, 'verifier')}
+              {renderNodeChip(subtask.verifier_node_id, 'verifier', {
+                isBallHolder: isReview,
+                isCompletedRole: isDone,
+              })}
             </>
           )}
-          {livePhaseEntry && (
-            <span className="badge tone-violet mono" style={{ fontSize: 10 }}>
-              ⚡ {livePhaseEntry.label}
-            </span>
-          )}
         </div>
+
+        {/* Unambiguous Live Execution / Queue / Waiting Banner */}
+        {renderLiveStatusBanner(liveStatus)}
 
         {/* Progress Bar & Stage Note */}
         {(isRunning || isReview || isDone || progress) && (
@@ -900,6 +1355,16 @@ export function TaskKanbanView({
                   需介入 {counts.failed}
                 </span>
               )}
+              <span
+                className="badge tone-neutral"
+                style={{ fontSize: 11 }}
+                title="真实节点实时在岗统计（不同于任务卡片数）"
+              >
+                实际在忙 {teamSummary.busyCount} 人
+                {teamSummary.sleepingCount > 0 ? ` · 休眠 ${teamSummary.sleepingCount}` : ''}
+                {teamSummary.idleCount > 0 ? ` · 空闲 ${teamSummary.idleCount}` : ''}
+                {teamSummary.offlineCount > 0 ? ` · 离线 ${teamSummary.offlineCount}` : ''}
+              </span>
             </div>
           </div>
 
@@ -1016,6 +1481,155 @@ export function TaskKanbanView({
             </button>
           </div>
         </div>
+
+        {/* Live Team Roster Strip: who is actually working vs waiting/sleeping */}
+        {activeNodes.length > 0 && (
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              gap: 8,
+              flexWrap: 'wrap',
+              paddingTop: 6,
+              borderTop: '1px dashed var(--border-subtle)',
+            }}
+          >
+            <span style={{ fontSize: 11, fontWeight: 700, color: 'var(--text-muted)', flexShrink: 0 }}>
+              全员实况：
+            </span>
+            {activeNodes.map((n) => {
+              const name = getNodeLabel(n.node_id);
+              const av = resolveAvatarSelection(null, avatarBindings, n.node_id);
+              const wl = nodeWorkloadMap[n.node_id];
+              const isBusy = n.lifecycle_state === 3;
+              const isApproval = n.lifecycle_state === 4;
+              const isSleep = n.lifecycle_state === 5;
+              const isOffline = n.lifecycle_state === 1;
+              const isFiltered = agentFilter === n.node_id;
+
+              let detailText = '空闲待命';
+              if (isBusy) {
+                const taskHint = wl?.occupying
+                  ? `${wl.occupying.status === 3 ? '验收' : '执行'}「${shortTaskTitle(wl.occupying.content, 14)}」`
+                  : '处理对话/后台回合';
+                detailText = `${wl?.phaseLabel ? `${wl.phaseLabel} · ` : ''}${taskHint}`;
+              } else if (isApproval) {
+                detailText = '等待人工审批';
+              } else if (isOffline) {
+                detailText = '已离线';
+              } else if (isSleep) {
+                detailText = wl && wl.queuedCount > 0 ? `休眠 · 待唤醒 (${wl.queuedCount})` : '休眠中 · 无待办';
+              } else if (wl && wl.queuedCount > 0) {
+                detailText = `空闲 · 待办 ${wl.queuedCount}`;
+              }
+
+              const borderColor = isFiltered
+                ? 'var(--accent-cyan)'
+                : isBusy
+                  ? 'rgba(2, 132, 199, 0.45)'
+                  : isApproval
+                    ? 'rgba(225, 29, 72, 0.42)'
+                    : 'var(--border-subtle)';
+              const bgColor = isFiltered
+                ? 'rgba(2, 132, 199, 0.14)'
+                : isBusy
+                  ? 'rgba(2, 132, 199, 0.08)'
+                  : isApproval
+                    ? 'rgba(225, 29, 72, 0.08)'
+                    : 'var(--bg-surface-subtle)';
+
+              return (
+                <button
+                  key={n.node_id}
+                  type="button"
+                  onClick={() => setAgentFilter((cur) => (cur === n.node_id ? 'all' : n.node_id))}
+                  title={`点击按 ${name} (${n.node_id}) 筛选任务`}
+                  style={{
+                    display: 'inline-flex',
+                    alignItems: 'center',
+                    gap: 6,
+                    padding: '4px 10px 4px 5px',
+                    borderRadius: 999,
+                    border: `1px solid ${borderColor}`,
+                    background: bgColor,
+                    cursor: 'pointer',
+                    fontSize: 11.5,
+                    color: 'var(--text-primary)',
+                    maxWidth: 420,
+                  }}
+                >
+                  <span
+                    style={{
+                      width: 20,
+                      height: 20,
+                      borderRadius: '50%',
+                      overflow: 'hidden',
+                      display: 'inline-flex',
+                      alignItems: 'center',
+                      justifyContent: 'center',
+                      background: 'rgba(15, 23, 42, 0.15)',
+                      flexShrink: 0,
+                    }}
+                  >
+                    <AvatarPortrait
+                      presetId={av.presetId}
+                      customUrl={av.customUrl}
+                      alt={name}
+                      size={20}
+                      pose={getChibiPoseForNodeState(n.lifecycle_state, activePhaseByNode[n.node_id])}
+                    />
+                  </span>
+                  <span
+                    className={isBusy ? 'status-dot pulse' : undefined}
+                    style={{
+                      width: 7,
+                      height: 7,
+                      borderRadius: '50%',
+                      background: isBusy
+                        ? '#0284c7'
+                        : isApproval
+                          ? '#e11d48'
+                          : isOffline
+                            ? '#64748b'
+                            : isSleep
+                              ? '#94a3b8'
+                              : '#10b981',
+                      flexShrink: 0,
+                    }}
+                  />
+                  <strong style={{ flexShrink: 0 }}>{name}</strong>
+                  <span
+                    style={{
+                      color: isBusy ? '#0369a1' : isApproval ? '#be123c' : 'var(--text-muted)',
+                      fontWeight: isBusy ? 600 : 400,
+                      overflow: 'hidden',
+                      textOverflow: 'ellipsis',
+                      whiteSpace: 'nowrap',
+                    }}
+                  >
+                    {detailText}
+                  </span>
+                  {isBusy && wl && wl.queuedCount > 0 && (
+                    <span className="badge tone-amber mono" style={{ fontSize: 10, padding: '1px 6px' }}>
+                      另排 {wl.queuedCount} 项
+                    </span>
+                  )}
+                </button>
+              );
+            })}
+            {agentFilter !== 'all' && (
+              <button
+                type="button"
+                className="btn btn-xs"
+                onClick={() => setAgentFilter('all')}
+                style={{ fontSize: 11 }}
+              >
+                <X size={11} />
+                清除按 {getNodeLabel(agentFilter)} 筛选
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Inline One-Sentence Engineering Task Composer */}
         {showQuickGoal && (
@@ -1599,11 +2213,7 @@ export function TaskKanbanView({
                           const isRunning = st.status === 2;
                           const isReview = st.status === 3;
                           const isFailed = st.status === 5;
-                          const ownerPhase = st.owner_node_id ? activePhaseByNode[st.owner_node_id] : undefined;
-                          const verifierPhase = st.verifier_node_id ? activePhaseByNode[st.verifier_node_id] : undefined;
-                          const livePhase = isRunning ? ownerPhase : isReview ? verifierPhase : undefined;
-                          const livePhaseEntry =
-                            livePhase !== undefined ? lookupEntry(PHASE_CODE_DICT, livePhase, '执行') : null;
+                          const liveStatus = liveStatusBySubtask[st.subtask_id];
                           const stPct = effectiveProgressPct({
                             goal,
                             subtask: st,
@@ -1620,8 +2230,8 @@ export function TaskKanbanView({
                                 borderRadius: 12,
                                 border: isDone
                                   ? '1px solid rgba(16, 185, 129, 0.35)'
-                                  : isRunning
-                                    ? '1px solid rgba(2, 132, 199, 0.45)'
+                                  : liveStatus?.isLiveActive
+                                    ? '1.5px solid rgba(2, 132, 199, 0.5)'
                                     : isFailed
                                       ? '1px solid rgba(225, 29, 72, 0.45)'
                                       : '1px solid var(--border-subtle)',
@@ -1644,18 +2254,20 @@ export function TaskKanbanView({
                                   >
                                     {stEntry.label}
                                   </span>
-                                  {renderNodeChip(st.owner_node_id, 'owner')}
+                                  {renderNodeChip(st.owner_node_id, 'owner', {
+                                    isBallHolder: isRunning,
+                                    isCompletedRole: isReview || isDone,
+                                  })}
                                   {st.verifier_node_id && (
                                     <>
                                       <ArrowRight size={11} color="var(--text-muted)" />
-                                      {renderNodeChip(st.verifier_node_id, 'verifier')}
+                                      {renderNodeChip(st.verifier_node_id, 'verifier', {
+                                        isBallHolder: isReview,
+                                        isCompletedRole: isDone,
+                                      })}
                                     </>
                                   )}
-                                  {livePhaseEntry && (
-                                    <span className="badge tone-violet mono" style={{ fontSize: 10 }}>
-                                      ⚡ {livePhaseEntry.label}
-                                    </span>
-                                  )}
+                                  {renderLiveStatusBanner(liveStatus, true)}
                                   {st.depends_on.map((dep) => (
                                     <span key={dep} className="badge tone-neutral mono" style={{ fontSize: 10 }}>
                                       <GitBranch size={9} style={{ marginRight: 2 }} />
@@ -2259,23 +2871,39 @@ export function TaskKanbanView({
                   accent: '#64748b',
                   node: null as NodeMeta | null,
                 },
-                ...activeNodes.map((n) => ({
-                  id: n.node_id,
-                  title: n.node_id,
-                  subtitle:
-                    n.lifecycle_state === 3
-                      ? '运行中 (Busy) · 拖入可改派给 TA'
-                      : n.lifecycle_state === 5
-                        ? '休眠待唤醒 (Sleeping) · 拖入自动唤醒'
-                        : '在线空闲 (Idle) · 拖入立即执行',
-                  accent: n.lifecycle_state === 3 ? '#0284c7' : '#10b981',
-                  node: n,
-                })),
+                ...activeNodes.map((n) => {
+                  const wl = nodeWorkloadMap[n.node_id];
+                  const label = getNodeLabel(n.node_id);
+                  return {
+                    id: n.node_id,
+                    title: `${label} (${n.node_id})`,
+                    subtitle:
+                      n.lifecycle_state === 3
+                        ? `干活中${wl?.phaseLabel ? ` · ${wl.phaseLabel}` : ''}${wl && wl.queuedCount > 0 ? ` · 另排 ${wl.queuedCount} 项` : ''}`
+                        : n.lifecycle_state === 4
+                          ? '等待人工审批 (Approval)'
+                          : n.lifecycle_state === 5
+                            ? '休眠待唤醒 (Sleeping) · 拖入自动唤醒'
+                            : n.lifecycle_state === 1
+                              ? '已离线 (Offline)'
+                              : '在线空闲 (Idle) · 拖入立即执行',
+                    accent:
+                      n.lifecycle_state === 3
+                        ? '#0284c7'
+                        : n.lifecycle_state === 4
+                          ? '#e11d48'
+                          : n.lifecycle_state === 5 || n.lifecycle_state === 1
+                            ? '#94a3b8'
+                            : '#10b981',
+                    node: n,
+                  };
+                }),
               ].map((lane) => {
                 const laneItems = flatItems.filter((i) =>
                   lane.id === '__unassigned__'
                     ? !i.subtask.owner_node_id
-                    : i.subtask.owner_node_id === lane.id,
+                    : i.subtask.owner_node_id === lane.id ||
+                      (i.subtask.status === 3 && i.subtask.verifier_node_id === lane.id),
                 );
                 const isOver = dragOverTarget === `agent:${lane.id}`;
                 return (
@@ -2429,6 +3057,9 @@ export function TaskKanbanView({
               </button>
             </div>
 
+            {/* Live Truth Status Banner for Selected Subtask */}
+            {renderLiveStatusBanner(liveStatusBySubtask[selectedItem.subtask.subtask_id])}
+
             {/* Full Subtask Description */}
             <div
               style={{
@@ -2473,7 +3104,7 @@ export function TaskKanbanView({
                     <option value="">⚡ 自动自组织认领</option>
                     {activeNodes.map((n) => (
                       <option key={n.node_id} value={n.node_id}>
-                        {n.node_id}
+                        {getNodeLabel(n.node_id)} ({n.node_id})
                       </option>
                     ))}
                   </select>
@@ -2495,7 +3126,7 @@ export function TaskKanbanView({
                       .filter((n) => n.node_id !== selectedItem.subtask.owner_node_id)
                       .map((n) => (
                         <option key={n.node_id} value={n.node_id}>
-                          {n.node_id}
+                          {getNodeLabel(n.node_id)} ({n.node_id})
                         </option>
                       ))}
                   </select>

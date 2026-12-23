@@ -1502,9 +1502,18 @@ impl NodeRegistry {
                 .runtime_control
                 .as_ref()
                 .and_then(|rc| rc.active_model.clone());
+            let prev_available = record
+                .meta
+                .runtime_control
+                .as_ref()
+                .map(|rc| rc.available_models.clone())
+                .unwrap_or_default();
             let mut sanitized = sanitize_runtime_control(runtime_control);
             if sanitized.active_model.is_none() {
                 sanitized.active_model = prev_active;
+            }
+            if sanitized.available_models.is_empty() {
+                sanitized.available_models = prev_available;
             }
             record.meta.runtime_control = Some(sanitized);
         }
@@ -1556,11 +1565,51 @@ impl NodeRegistry {
             .meta
             .runtime_control
             .get_or_insert_with(RuntimeControl::default);
-        if rc.active_model.as_deref() == Some(bounded.as_str()) {
+        let mut changed = false;
+        if rc.active_model.as_deref() != Some(bounded.as_str()) {
+            rc.active_model = Some(bounded.clone());
+            changed = true;
+        }
+        if !rc.available_models.iter().any(|m| m == &bounded) && rc.available_models.len() < 64 {
+            rc.available_models.push(bounded.clone());
+            changed = true;
+        }
+        if !changed {
             return Ok(None);
         }
-        rc.active_model = Some(bounded.clone());
         Ok(Some(bounded))
+    }
+
+    /// Updates the agent-reported `available_models` catalog without bumping `meta_version`.
+    pub fn set_node_available_models(
+        &self,
+        node_id: &str,
+        models: Vec<String>,
+    ) -> Result<bool, ErrCode> {
+        let mut sanitized = sanitize_available_models(models);
+        if sanitized.is_empty() {
+            return Ok(false);
+        }
+        let mut state = self.write_state()?;
+        let record = state.nodes.get_mut(node_id).ok_or(ErrCode::NodeNotFound)?;
+        if record.meta.lifecycle_state == LifecycleState::Offboarded {
+            return Err(ErrCode::NodeNotFound);
+        }
+        let rc = record
+            .meta
+            .runtime_control
+            .get_or_insert_with(RuntimeControl::default);
+        if let Some(ref active) = rc.active_model
+            && !sanitized.iter().any(|m| m == active)
+            && sanitized.len() < 64
+        {
+            sanitized.push(active.clone());
+        }
+        if rc.available_models == sanitized {
+            return Ok(false);
+        }
+        rc.available_models = sanitized;
+        Ok(true)
     }
 
     /// Updates a single numeric metric on `NodeMeta.metrics` and returns the `op=405` delta payload.
@@ -1678,6 +1727,26 @@ pub fn sanitize_capability_note(raw: Option<String>) -> Option<String> {
     .filter(|s| !s.is_empty())
 }
 
+/// Sanitizes agent-reported model IDs (trims, removes control chars, deduplicates preserving order, caps at 64).
+#[must_use]
+pub fn sanitize_available_models(raw: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty() || trimmed.chars().any(char::is_control) {
+            continue;
+        }
+        let bounded: String = trimmed.chars().take(128).collect();
+        if !out.iter().any(|existing| existing == &bounded) {
+            out.push(bounded);
+            if out.len() >= 64 {
+                break;
+            }
+        }
+    }
+    out
+}
+
 /// Sanitizes panel-supplied [`RuntimeControl`] fields (trims `model_override`, filters control
 /// chars and empty entries from `cli_extra_args`, and enforces bounded arg count & length).
 #[must_use]
@@ -1691,6 +1760,7 @@ pub fn sanitize_runtime_control(rc: RuntimeControl) -> RuntimeControl {
         .map(|m| m.trim().to_string())
         .filter(|m| !m.is_empty() && !m.chars().any(char::is_control))
         .map(|m| m.chars().take(128).collect());
+    let available_models = sanitize_available_models(rc.available_models);
     let cli_extra_args = rc
         .cli_extra_args
         .into_iter()
@@ -1708,6 +1778,7 @@ pub fn sanitize_runtime_control(rc: RuntimeControl) -> RuntimeControl {
         thinking_budget_tokens: rc.thinking_budget_tokens,
         model_override,
         active_model,
+        available_models,
         cli_extra_args,
     }
 }

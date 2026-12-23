@@ -8,9 +8,11 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use khora_memory::{
-    DecayConfig, EmbeddingProvider, MemoryStore, OpenAiCompatConsolidator, OpenAiCompatEmbedder,
-    RuleConsolidator, SleepConsolidator, SqliteMemoryStore, StoragePruneReport,
-    StorageRetentionPolicy, StorageStats, estimate_tokens,
+    ConsolidatorConfig, DecayConfig, EmbeddingProvider, MemoryStore, MemorySynapseRecord,
+    OpenAiCompatConsolidator, OpenAiCompatEmbedder, RuleConsolidator, SleepConsolidator,
+    SqliteMemoryStore, StoragePruneReport, StorageRetentionPolicy, StorageStats,
+    build_consolidation_curator_prompt, estimate_tokens, extract_consolidatable_snippets,
+    parse_distilled_cards_json,
 };
 use khora_proto::{
     ApprovalDecision, ApprovalDecisionPayload, ApprovalPendingPayload, ApprovalTimeoutAction,
@@ -309,6 +311,100 @@ pub const WORLD_SUBTASK_PROGRESS_EXT_NS: &str = "world.subtask_progress";
 /// Neutral ext-store namespace persisting planned graceful-drain state per node
 /// (`world.node_drain/<node_id>` -> [`NodeDrainState`]).
 pub const WORLD_NODE_DRAIN_EXT_NS: &str = "world.node_drain";
+/// Neutral ext-store namespace persisting configurable sleep consolidation & passive recall policy
+/// (`world.memory_policy/default` -> [`MemoryConsolidationPolicy`]).
+pub const WORLD_MEMORY_POLICY_EXT_NS: &str = "world.memory_policy";
+/// Canonical system actor ID used when dispatching internal memory consolidation turns to an agent curator.
+pub const SYSTEM_MEMORY_CONSOLIDATOR_ACTOR_ID: &str = "sys_memory_consolidator";
+
+/// Configurable strategy determining WHO performs sleep-time memory distillation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ConsolidationStrategy {
+    /// Deterministic 0-Token rule extraction (no LLM calls).
+    #[default]
+    RuleOnly,
+    /// OpenAI-compatible external model endpoint (explicit config or fallback to KHORA_CONSOLIDATOR_* / JEV).
+    ModelEndpoint,
+    /// Dispatch lightweight distillation turns to a designated registered Agent node when idle.
+    DesignatedAgent,
+    /// Automatically pick an online idle/sleeping Agent node (preferring lowest cost or candidate list).
+    IdleAgent,
+    /// Each Agent distills its own unconsolidated sleep batch when idle.
+    SelfAgent,
+}
+
+fn default_true_flag() -> bool {
+    true
+}
+
+fn default_passive_recall_max_tokens() -> u32 {
+    256
+}
+
+fn default_passive_recall_max_cards() -> usize {
+    3
+}
+
+/// Configurable engine policy for sleep-time memory consolidation and anti-storm passive recall.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct MemoryConsolidationPolicy {
+    #[serde(default)]
+    pub strategy: ConsolidationStrategy,
+    /// Preferred curator `node_id` when `strategy == DesignatedAgent`.
+    #[serde(default)]
+    pub designated_node_id: Option<String>,
+    /// Optional candidate allowlist when `strategy == IdleAgent` (empty = any online idle/sleeping node).
+    #[serde(default)]
+    pub candidate_node_ids: Vec<String>,
+    /// Optional explicit OpenAI-compatible base URL when `strategy == ModelEndpoint`.
+    #[serde(default)]
+    pub model_base_url: Option<String>,
+    /// Optional explicit model name when `strategy == ModelEndpoint`.
+    #[serde(default)]
+    pub model_name: Option<String>,
+    /// Optional explicit API key when `strategy == ModelEndpoint` (omitted/masked on read).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_api_key: Option<String>,
+    /// When true and an agent curator is currently busy, defer until the next idle window instead of degrading.
+    #[serde(default = "default_true_flag")]
+    pub defer_when_curator_busy: bool,
+    /// Fall back to clean 0-Token rule consolidation if the selected strategy cannot run.
+    #[serde(default = "default_true_flag")]
+    pub fallback_to_rule: bool,
+    /// Hard passive recall token budget per turn (`0` disables passive injection completely; pure MCP on-demand).
+    #[serde(default = "default_passive_recall_max_tokens")]
+    pub passive_recall_max_tokens: u32,
+    /// Hard passive recall card count cap per turn (`0` disables passive injection completely).
+    #[serde(default = "default_passive_recall_max_cards")]
+    pub passive_recall_max_cards: usize,
+}
+
+impl Default for MemoryConsolidationPolicy {
+    fn default() -> Self {
+        Self {
+            strategy: ConsolidationStrategy::RuleOnly,
+            designated_node_id: None,
+            candidate_node_ids: Vec::new(),
+            model_base_url: None,
+            model_name: None,
+            model_api_key: None,
+            defer_when_curator_busy: true,
+            fallback_to_rule: true,
+            passive_recall_max_tokens: default_passive_recall_max_tokens(),
+            passive_recall_max_cards: default_passive_recall_max_cards(),
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingConsolidationJob {
+    target_node_id: String,
+    curator_node_id: String,
+    max_seq: i64,
+    valid_event_ids: Vec<String>,
+    dispatched_at: i64,
+}
 /// Default handover deadline (seconds) before a draining node's remaining running subtasks are
 /// force-rebalanced to available peers even if the node has not yet called `khora_subtask_handoff`.
 pub const DEFAULT_DRAIN_DEADLINE_SEC: i64 = 600;
@@ -481,6 +577,7 @@ type StimulusCooldownKey = (String, Option<String>, u8);
 struct DailyNodeConsumption {
     utc_day: i64,
     in_tokens: u64,
+    uncached_in_tokens: u64,
     cached_in_tokens: u64,
     out_tokens: u64,
     turns: u64,
@@ -489,14 +586,27 @@ struct DailyNodeConsumption {
 
 impl DailyNodeConsumption {
     fn spent_tokens(self) -> u64 {
-        self.in_tokens.saturating_add(self.out_tokens)
+        self.uncached_in_tokens
+            .saturating_add(self.cached_in_tokens)
+            .saturating_add(self.out_tokens)
+    }
+
+    fn cost_usd(self, pricing: &NodePricing) -> f64 {
+        estimate_usage_cost_usd_parts(
+            self.uncached_in_tokens,
+            self.cached_in_tokens,
+            self.out_tokens,
+            pricing,
+        )
     }
 
     fn add_usage(&mut self, day: i64, usage: &UsageStats) {
+        let uncached_in = compute_uncached_in_tokens(usage.in_tokens, usage.cached_in_tokens);
         if self.utc_day != day {
             *self = Self {
                 utc_day: day,
                 in_tokens: usage.in_tokens,
+                uncached_in_tokens: uncached_in,
                 cached_in_tokens: usage.cached_in_tokens,
                 out_tokens: usage.out_tokens,
                 turns: 1,
@@ -504,11 +614,32 @@ impl DailyNodeConsumption {
             };
         } else {
             self.in_tokens = self.in_tokens.saturating_add(usage.in_tokens);
+            self.uncached_in_tokens = self.uncached_in_tokens.saturating_add(uncached_in);
             self.cached_in_tokens = self.cached_in_tokens.saturating_add(usage.cached_in_tokens);
             self.out_tokens = self.out_tokens.saturating_add(usage.out_tokens);
             self.turns = self.turns.saturating_add(1);
             self.total_latency_ms = self.total_latency_ms.saturating_add(usage.latency_ms);
         }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct InflightTurnUsage {
+    node_id: String,
+    usage: UsageStats,
+    updated_at: i64,
+}
+
+fn has_nonzero_usage(usage: &UsageStats) -> bool {
+    usage.in_tokens > 0 || usage.cached_in_tokens > 0 || usage.out_tokens > 0
+}
+
+fn merge_monotonic_usage(prev: &UsageStats, next: &UsageStats) -> UsageStats {
+    UsageStats {
+        in_tokens: prev.in_tokens.max(next.in_tokens),
+        cached_in_tokens: prev.cached_in_tokens.max(next.cached_in_tokens),
+        out_tokens: prev.out_tokens.max(next.out_tokens),
+        latency_ms: prev.latency_ms.max(next.latency_ms),
     }
 }
 
@@ -522,13 +653,18 @@ fn compute_uncached_in_tokens(in_tokens: u64, cached_in_tokens: u64) -> u64 {
     }
 }
 
-fn estimate_usage_cost_usd(
-    in_tokens: u64,
+fn compute_total_usage_tokens(in_tokens: u64, cached_in_tokens: u64, out_tokens: u64) -> u64 {
+    compute_uncached_in_tokens(in_tokens, cached_in_tokens)
+        .saturating_add(cached_in_tokens)
+        .saturating_add(out_tokens)
+}
+
+fn estimate_usage_cost_usd_parts(
+    uncached_in: u64,
     cached_in_tokens: u64,
     out_tokens: u64,
     pricing: &NodePricing,
 ) -> f64 {
-    let uncached_in = compute_uncached_in_tokens(in_tokens, cached_in_tokens);
     let in_rate = pricing.base_in_micros_per_1m as f64;
     let cached_rate = if pricing.base_cached_in_micros_per_1m > 0 {
         pricing.base_cached_in_micros_per_1m as f64
@@ -541,6 +677,16 @@ fn estimate_usage_cost_usd(
         + out_tokens as f64 * out_rate)
         / 1_000_000_000_000.0;
     (usd * 10_000.0).round() / 10_000.0
+}
+
+fn estimate_usage_cost_usd(
+    in_tokens: u64,
+    cached_in_tokens: u64,
+    out_tokens: u64,
+    pricing: &NodePricing,
+) -> f64 {
+    let uncached_in = compute_uncached_in_tokens(in_tokens, cached_in_tokens);
+    estimate_usage_cost_usd_parts(uncached_in, cached_in_tokens, out_tokens, pricing)
 }
 
 fn skill_status_rank(status: &str) -> u8 {
@@ -591,12 +737,14 @@ pub struct HubEngine {
     daily_cost_hard_usd: Mutex<f64>,
     budget_warned_day: Mutex<Option<i64>>,
     budget_capped_day: Mutex<Option<i64>>,
+    inflight_turn_usage: Mutex<HashMap<String, InflightTurnUsage>>,
     dispatch_weights: Mutex<HashMap<String, u16>>,
     recalled_skills_by_turn: Mutex<HashMap<String, Vec<String>>>,
     world_law_last_run: Mutex<HashMap<String, i64>>,
     recent_handoffs: Mutex<VecDeque<RecentHandoffEdge>>,
     handoff_reminder_cooldowns: Mutex<HashMap<String, i64>>,
     alerted_stalled_turns: Mutex<HashSet<String>>,
+    pending_consolidation_jobs: Mutex<HashMap<String, PendingConsolidationJob>>,
     guest_policies: Mutex<HashMap<String, GuestSandboxPolicy>>,
     guest_hourly_turns: Mutex<HashMap<String, (i64, u32)>>,
     idempotent_post_lock: Mutex<()>,
@@ -696,12 +844,14 @@ impl HubEngine {
             daily_cost_hard_usd: Mutex::new(0.0),
             budget_warned_day: Mutex::new(None),
             budget_capped_day: Mutex::new(None),
+            inflight_turn_usage: Mutex::new(HashMap::new()),
             dispatch_weights: Mutex::new(HashMap::new()),
             recalled_skills_by_turn: Mutex::new(HashMap::new()),
             world_law_last_run: Mutex::new(HashMap::new()),
             recent_handoffs: Mutex::new(VecDeque::new()),
             handoff_reminder_cooldowns: Mutex::new(HashMap::new()),
             alerted_stalled_turns: Mutex::new(HashSet::new()),
+            pending_consolidation_jobs: Mutex::new(HashMap::new()),
             guest_policies: Mutex::new(HashMap::new()),
             guest_hourly_turns: Mutex::new(HashMap::new()),
             idempotent_post_lock: Mutex::new(()),
@@ -4917,6 +5067,32 @@ impl HubEngine {
         Ok(self.daily_cost_limits())
     }
 
+    fn active_inflight_usage_by_node(&self) -> HashMap<String, (u64, u64, u64, u64, u64, u64)> {
+        // Returns node_id -> (turns, in_tokens, uncached_in_tokens, cached_in_tokens, out_tokens, latency_ms)
+        let mut out: HashMap<String, (u64, u64, u64, u64, u64, u64)> = HashMap::new();
+        let Ok(guard) = self.inflight_turn_usage.lock() else {
+            return out;
+        };
+        for (turn_id, entry) in guard.iter() {
+            if self.nodes.get_active_turn(&entry.node_id, turn_id).is_err() {
+                continue;
+            }
+            if !has_nonzero_usage(&entry.usage) {
+                continue;
+            }
+            let uncached =
+                compute_uncached_in_tokens(entry.usage.in_tokens, entry.usage.cached_in_tokens);
+            let agg = out.entry(entry.node_id.clone()).or_default();
+            agg.0 = agg.0.saturating_add(1);
+            agg.1 = agg.1.saturating_add(entry.usage.in_tokens);
+            agg.2 = agg.2.saturating_add(uncached);
+            agg.3 = agg.3.saturating_add(entry.usage.cached_in_tokens);
+            agg.4 = agg.4.saturating_add(entry.usage.out_tokens);
+            agg.5 = agg.5.saturating_add(entry.usage.latency_ms);
+        }
+        out
+    }
+
     /// Computes aggregate estimated USD spend across all non-offboarded nodes and active
     /// engine-level infrastructure services (such as the System One decision engine) for the UTC day of `now_ts`.
     #[must_use]
@@ -4925,6 +5101,7 @@ impl HubEngine {
         let Ok(nodes) = self.list_nodes() else {
             return 0.0;
         };
+        let inflight_map = self.active_inflight_usage_by_node();
         let mut total = 0.0;
         let mut accounted: HashSet<String> = HashSet::new();
         for n in nodes {
@@ -4940,8 +5117,12 @@ impl HubEngine {
                 .filter(|c| c.utc_day == day)
                 .unwrap_or_default();
             let pricing = self.get_node_pricing(&n.node_id).unwrap_or_default();
-            total +=
-                estimate_usage_cost_usd(c.in_tokens, c.cached_in_tokens, c.out_tokens, &pricing);
+            total += c.cost_usd(&pricing);
+            if let Some(&(_, _, inf_uncached, inf_cached, inf_out, _)) =
+                inflight_map.get(&n.node_id)
+            {
+                total += estimate_usage_cost_usd_parts(inf_uncached, inf_cached, inf_out, &pricing);
+            }
         }
         let sys_entries: Vec<(String, DailyNodeConsumption)> = self
             .daily_consumption
@@ -4960,7 +5141,7 @@ impl HubEngine {
             .unwrap_or_default();
         for (aid, c) in sys_entries {
             let pricing = self.get_node_pricing(&aid).unwrap_or_default();
-            total += estimate_usage_cost_usd(c.in_tokens, c.cached_in_tokens, c.out_tokens, &pricing);
+            total += c.cost_usd(&pricing);
         }
         (total * 10_000.0).round() / 10_000.0
     }
@@ -5191,16 +5372,25 @@ impl HubEngine {
         Ok(clamped)
     }
 
-    /// Returns total tokens (`in_tokens + out_tokens`) recorded for `node_id` on the UTC day of `now_ts`.
+    /// Returns total tokens (`uncached_in + cached_in + out`) recorded for `node_id` on the UTC day of `now_ts`
+    /// plus any active in-flight turn usage reported via optional stream checkpoints.
     #[must_use]
     pub fn node_daily_tokens_spent(&self, node_id: &str, now_ts: i64) -> u64 {
         let day = now_ts / 86_400;
-        self.daily_consumption
+        let settled = self
+            .daily_consumption
             .lock()
             .ok()
             .and_then(|map| map.get(node_id).copied())
             .filter(|c| c.utc_day == day)
-            .map_or(0, DailyNodeConsumption::spent_tokens)
+            .map_or(0, DailyNodeConsumption::spent_tokens);
+        let inflight = self
+            .active_inflight_usage_by_node()
+            .get(node_id)
+            .map_or(0, |&(_, _, uncached, cached, out, _)| {
+                uncached.saturating_add(cached).saturating_add(out)
+            });
+        settled.saturating_add(inflight)
     }
 
     fn record_daily_node_usage(&self, node_id: &str, usage: &UsageStats, now_ts: i64) {
@@ -5269,8 +5459,10 @@ impl HubEngine {
         let mut total_in: u64 = 0;
         let mut total_cached: u64 = 0;
         let mut total_out: u64 = 0;
+        let mut total_spent: u64 = 0;
         let mut total_turns: u64 = 0;
         let mut total_cost_usd: f64 = 0.0;
+        let inflight_map = self.active_inflight_usage_by_node();
 
         let mut nodes: Vec<Value> = self
             .list_nodes()?
@@ -5284,14 +5476,23 @@ impl HubEngine {
                     .and_then(|m| m.get(&n.node_id).copied())
                     .filter(|c| c.utc_day == day)
                     .unwrap_or_default();
-                let spent = c.spent_tokens();
+                let (inf_turns, _, inf_uncached, inf_cached, inf_out, _) = inflight_map
+                    .get(&n.node_id)
+                    .copied()
+                    .unwrap_or_default();
+                let inf_spent = inf_uncached
+                    .saturating_add(inf_cached)
+                    .saturating_add(inf_out);
+                let spent = c.spent_tokens().saturating_add(inf_spent);
                 let pricing = self.get_node_pricing(&n.node_id).unwrap_or_default();
-                let cost_usd =
-                    estimate_usage_cost_usd(c.in_tokens, c.cached_in_tokens, c.out_tokens, &pricing);
+                let inf_cost =
+                    estimate_usage_cost_usd_parts(inf_uncached, inf_cached, inf_out, &pricing);
+                let cost_usd = ((c.cost_usd(&pricing) + inf_cost) * 10_000.0).round() / 10_000.0;
                 let avg_latency_ms = c.total_latency_ms.checked_div(c.turns).unwrap_or(0);
                 total_in = total_in.saturating_add(c.in_tokens);
                 total_cached = total_cached.saturating_add(c.cached_in_tokens);
                 total_out = total_out.saturating_add(c.out_tokens);
+                total_spent = total_spent.saturating_add(spent);
                 total_turns = total_turns.saturating_add(c.turns);
                 total_cost_usd += cost_usd;
 
@@ -5303,7 +5504,7 @@ impl HubEngine {
                 };
                 let over_cap = cap > 0 && spent >= cap;
                 let overridden = self.is_node_budget_overridden_today(&n.node_id, now_ts);
-                let uncached_in = compute_uncached_in_tokens(c.in_tokens, c.cached_in_tokens);
+                let uncached_in = c.uncached_in_tokens;
                 let live_rec = self.nodes.get_node(&n.node_id).ok().flatten();
                 let active_turn_ids: Vec<String> = live_rec
                     .as_ref()
@@ -5326,6 +5527,9 @@ impl HubEngine {
                     "daily_out_tokens": c.out_tokens,
                     "daily_spent_tokens": spent,
                     "daily_turns": c.turns,
+                    "inflight_turns": inf_turns,
+                    "inflight_spent_tokens": inf_spent,
+                    "inflight_cost_usd": inf_cost,
                     "avg_latency_ms": avg_latency_ms,
                     "estimated_cost_usd": cost_usd,
                     "pricing_configured": pricing.base_in_micros_per_1m > 0 || pricing.base_out_micros_per_1m > 0,
@@ -5356,13 +5560,13 @@ impl HubEngine {
         for (aid, c) in sys_services {
             let spent = c.spent_tokens();
             let pricing = self.get_node_pricing(&aid).unwrap_or_default();
-            let cost_usd =
-                estimate_usage_cost_usd(c.in_tokens, c.cached_in_tokens, c.out_tokens, &pricing);
+            let cost_usd = c.cost_usd(&pricing);
             let avg_latency_ms = c.total_latency_ms.checked_div(c.turns).unwrap_or(0);
-            let uncached_in = compute_uncached_in_tokens(c.in_tokens, c.cached_in_tokens);
+            let uncached_in = c.uncached_in_tokens;
             total_in = total_in.saturating_add(c.in_tokens);
             total_cached = total_cached.saturating_add(c.cached_in_tokens);
             total_out = total_out.saturating_add(c.out_tokens);
+            total_spent = total_spent.saturating_add(spent);
             total_turns = total_turns.saturating_add(c.turns);
             total_cost_usd += cost_usd;
             nodes.push(json!({
@@ -5377,6 +5581,9 @@ impl HubEngine {
                 "daily_out_tokens": c.out_tokens,
                 "daily_spent_tokens": spent,
                 "daily_turns": c.turns,
+                "inflight_turns": 0,
+                "inflight_spent_tokens": 0,
+                "inflight_cost_usd": 0.0,
                 "avg_latency_ms": avg_latency_ms,
                 "estimated_cost_usd": cost_usd,
                 "pricing_configured": pricing.base_in_micros_per_1m > 0 || pricing.base_out_micros_per_1m > 0,
@@ -5404,7 +5611,7 @@ impl HubEngine {
             "total_in_tokens": total_in,
             "total_cached_tokens": total_cached,
             "total_out_tokens": total_out,
-            "total_spent_tokens": total_in.saturating_add(total_out),
+            "total_spent_tokens": total_spent,
             "total_turns": total_turns,
             "total_cost_usd": rounded_total_cost,
             "nodes": nodes,
@@ -5447,7 +5654,9 @@ impl HubEngine {
                     estimate_usage_cost_usd(u.in_tokens, u.cached_in_tokens, u.out_tokens, pricing);
             }
             fn spent_tokens(self) -> u64 {
-                self.in_tokens.saturating_add(self.out_tokens)
+                self.uncached_in_tokens
+                    .saturating_add(self.cached_in_tokens)
+                    .saturating_add(self.out_tokens)
             }
             fn cache_hit_pct(self) -> f64 {
                 let total_prompt = self
@@ -5575,6 +5784,13 @@ impl HubEngine {
                             .or(rc.model_override.as_deref())
                             .map(ToString::to_string)
                     });
+                let spent_tokens = compute_total_usage_tokens(
+                    rec.usage.in_tokens,
+                    rec.usage.cached_in_tokens,
+                    rec.usage.out_tokens,
+                );
+                let unmetered_failure =
+                    rec.status_code != 0 && spent_tokens == 0 && rec.usage.latency_ms >= 30_000;
                 json!({
                     "ts": rec.ts,
                     "node_id": rec.actor_id,
@@ -5587,10 +5803,11 @@ impl HubEngine {
                     "uncached_in_tokens": uncached_in,
                     "cached_in_tokens": rec.usage.cached_in_tokens,
                     "out_tokens": rec.usage.out_tokens,
-                    "spent_tokens": rec.usage.in_tokens.saturating_add(rec.usage.out_tokens),
+                    "spent_tokens": spent_tokens,
                     "latency_ms": rec.usage.latency_ms,
                     "estimated_cost_usd": cost_usd,
                     "status_code": rec.status_code,
+                    "unmetered_failure": unmetered_failure,
                 })
             })
             .collect();
@@ -5615,9 +5832,16 @@ impl HubEngine {
 
         // Combine all active nodes + any historical/system service actors seen in the window.
         let mut latest_model_by_actor: HashMap<String, String> = HashMap::new();
+        let mut observed_models_by_actor: HashMap<String, Vec<String>> = HashMap::new();
         for rec in &usage_records {
             if let Some(ref m) = rec.model {
                 latest_model_by_actor.insert(rec.actor_id.clone(), m.clone());
+                let list = observed_models_by_actor
+                    .entry(rec.actor_id.clone())
+                    .or_default();
+                if !list.iter().any(|x| x == m) && list.len() < 64 {
+                    list.push(m.clone());
+                }
             }
         }
         let mut all_actor_ids: BTreeSet<String> = node_meta_map.keys().cloned().collect();
@@ -5626,6 +5850,10 @@ impl HubEngine {
         }
 
         let today = now_ts / 86_400;
+        let inflight_map = self.active_inflight_usage_by_node();
+        let mut total_inflight_turns: u64 = 0;
+        let mut total_inflight_spent: u64 = 0;
+        let mut total_inflight_cost: f64 = 0.0;
         let mut exhausted_count: u64 = 0;
         let mut overridden_count: u64 = 0;
         let mut nodes_json: Vec<Value> = Vec::new();
@@ -5640,11 +5868,22 @@ impl HubEngine {
                 .and_then(|m| m.get(&nid).copied())
                 .filter(|c| c.utc_day == today)
                 .unwrap_or_default();
-            let daily_spent = c.spent_tokens();
-            let daily_uncached = compute_uncached_in_tokens(c.in_tokens, c.cached_in_tokens);
+            let (inf_turns, inf_in, inf_uncached, inf_cached, inf_out, _) = inflight_map
+                .get(&nid)
+                .copied()
+                .unwrap_or_default();
+            let inf_spent = inf_uncached
+                .saturating_add(inf_cached)
+                .saturating_add(inf_out);
             let pricing = pricing_cache.get(&nid).cloned().unwrap_or_default();
-            let daily_cost =
-                estimate_usage_cost_usd(c.in_tokens, c.cached_in_tokens, c.out_tokens, &pricing);
+            let inf_cost =
+                estimate_usage_cost_usd_parts(inf_uncached, inf_cached, inf_out, &pricing);
+            total_inflight_turns = total_inflight_turns.saturating_add(inf_turns);
+            total_inflight_spent = total_inflight_spent.saturating_add(inf_spent);
+            total_inflight_cost += inf_cost;
+            let daily_spent = c.spent_tokens().saturating_add(inf_spent);
+            let daily_uncached = c.uncached_in_tokens.saturating_add(inf_uncached);
+            let daily_cost = ((c.cost_usd(&pricing) + inf_cost) * 10_000.0).round() / 10_000.0;
             let cap = meta.map_or(0, |m| m.contract.token_budget_daily);
             let pct = if cap > 0 {
                 (((daily_spent as f64 / cap as f64) * 1000.0).round() / 10.0).min(100.0)
@@ -5664,6 +5903,23 @@ impl HubEngine {
                 .and_then(|m| m.runtime_control.as_ref())
                 .and_then(|rc| rc.active_model.clone())
                 .or_else(|| latest_model_by_actor.get(&nid).cloned());
+            let mut available_models: Vec<String> = meta
+                .and_then(|m| m.runtime_control.as_ref())
+                .map(|rc| rc.available_models.clone())
+                .unwrap_or_default();
+            if let Some(ref am) = active_model
+                && !available_models.iter().any(|m| m == am)
+                && available_models.len() < 64
+            {
+                available_models.push(am.clone());
+            }
+            if let Some(observed) = observed_models_by_actor.get(&nid) {
+                for om in observed {
+                    if !available_models.iter().any(|m| m == om) && available_models.len() < 64 {
+                        available_models.push(om.clone());
+                    }
+                }
+            }
             nodes_json.push(json!({
                 "node_id": nid,
                 "is_system_service": is_sys,
@@ -5673,6 +5929,7 @@ impl HubEngine {
                     meta.map_or(LifecycleState::Offline as u8, |m| m.lifecycle_state as u8)
                 },
                 "active_model": active_model,
+                "available_models": available_models,
                 "model_override": meta
                     .and_then(|m| m.runtime_control.as_ref())
                     .and_then(|rc| rc.model_override.clone()),
@@ -5688,14 +5945,21 @@ impl HubEngine {
                 "window_turns": win.turns,
                 "window_avg_latency_ms": win.total_latency_ms.checked_div(win.turns).unwrap_or(0),
                 "window_cost_usd": (win.cost_usd * 10_000.0).round() / 10_000.0,
-                "daily_in_tokens": c.in_tokens,
+                "daily_in_tokens": c.in_tokens.saturating_add(inf_in),
                 "daily_uncached_in_tokens": daily_uncached,
-                "daily_cached_tokens": c.cached_in_tokens,
-                "daily_out_tokens": c.out_tokens,
+                "daily_cached_tokens": c.cached_in_tokens.saturating_add(inf_cached),
+                "daily_out_tokens": c.out_tokens.saturating_add(inf_out),
                 "daily_spent_tokens": daily_spent,
                 "daily_turns": c.turns,
                 "daily_avg_latency_ms": c.total_latency_ms.checked_div(c.turns).unwrap_or(0),
                 "daily_cost_usd": daily_cost,
+                "inflight_turns": inf_turns,
+                "inflight_in_tokens": inf_in,
+                "inflight_uncached_in_tokens": inf_uncached,
+                "inflight_cached_in_tokens": inf_cached,
+                "inflight_out_tokens": inf_out,
+                "inflight_spent_tokens": inf_spent,
+                "inflight_cost_usd": inf_cost,
                 "pricing_configured": pricing.base_in_micros_per_1m > 0 || pricing.base_out_micros_per_1m > 0,
                 "pricing": {
                     "base_in_micros_per_1m": pricing.base_in_micros_per_1m,
@@ -5730,6 +5994,9 @@ impl HubEngine {
                 "turns": window_totals.turns,
                 "avg_latency_ms": window_totals.total_latency_ms.checked_div(window_totals.turns).unwrap_or(0),
                 "estimated_cost_usd": (window_totals.cost_usd * 10_000.0).round() / 10_000.0,
+                "inflight_turns": total_inflight_turns,
+                "inflight_spent_tokens": total_inflight_spent,
+                "inflight_cost_usd": (total_inflight_cost * 10_000.0).round() / 10_000.0,
                 "exhausted_nodes_count": exhausted_count,
                 "overridden_nodes_count": overridden_count,
             },
@@ -5828,7 +6095,8 @@ impl HubEngine {
         }
 
         // Aggregate local consumption over the requested time window from persisted event_log.
-        let mut window_by_node: BTreeMap<String, (u64, u64, u64, u64, u64)> = BTreeMap::new();
+        // Tuple: (in_tokens, uncached_in_tokens, cached_in_tokens, out_tokens, turns, latency_ms)
+        let mut window_by_node: BTreeMap<String, (u64, u64, u64, u64, u64, u64)> = BTreeMap::new();
         let mut highlights: Vec<Value> = Vec::new();
         let mut object_mutations_count: u64 = 0;
         let mut evolutions_count: u64 = 0;
@@ -5843,12 +6111,15 @@ impl HubEngine {
                     if let Some(usage_val) = ev.payload.get("usage")
                         && let Ok(u) = serde_json::from_value::<UsageStats>(usage_val.clone())
                     {
+                        let uncached =
+                            compute_uncached_in_tokens(u.in_tokens, u.cached_in_tokens);
                         let entry = window_by_node.entry(ev.actor_id.clone()).or_default();
                         entry.0 = entry.0.saturating_add(u.in_tokens);
-                        entry.1 = entry.1.saturating_add(u.cached_in_tokens);
-                        entry.2 = entry.2.saturating_add(u.out_tokens);
-                        entry.3 = entry.3.saturating_add(1);
-                        entry.4 = entry.4.saturating_add(u.latency_ms);
+                        entry.1 = entry.1.saturating_add(uncached);
+                        entry.2 = entry.2.saturating_add(u.cached_in_tokens);
+                        entry.3 = entry.3.saturating_add(u.out_tokens);
+                        entry.4 = entry.4.saturating_add(1);
+                        entry.5 = entry.5.saturating_add(u.latency_ms);
                     }
                     if !is_system_service_actor(&ev.actor_id)
                         && ev.payload.get("service_kind").is_none()
@@ -6124,6 +6395,7 @@ impl HubEngine {
         let mut total_in: u64 = 0;
         let mut total_cached: u64 = 0;
         let mut total_out: u64 = 0;
+        let mut total_spent: u64 = 0;
         let mut total_turns: u64 = 0;
         let mut total_cost_usd: f64 = 0.0;
         let mut by_node: Vec<Value> = Vec::new();
@@ -6131,17 +6403,15 @@ impl HubEngine {
             .into_iter()
             .filter(|n| n.lifecycle_state != LifecycleState::Offboarded)
         {
-            let (in_t, cached_t, out_t, turns, lat_sum) =
+            let (in_t, uncached_t, cached_t, out_t, turns, lat_sum) =
                 window_by_node.get(&n.node_id).copied().unwrap_or_default();
-            let spent = in_t.saturating_add(out_t);
+            let spent = uncached_t
+                .saturating_add(cached_t)
+                .saturating_add(out_t);
             let pricing = self.get_node_pricing(&n.node_id).unwrap_or_default();
-            let cost_usd = estimate_usage_cost_usd(in_t, cached_t, out_t, &pricing);
+            let cost_usd = estimate_usage_cost_usd_parts(uncached_t, cached_t, out_t, &pricing);
             let avg_latency_ms = lat_sum.checked_div(turns).unwrap_or(0);
-            let total_prompt = if cached_t > in_t {
-                in_t.saturating_add(cached_t)
-            } else {
-                in_t
-            };
+            let total_prompt = uncached_t.saturating_add(cached_t);
             let cache_hit_pct = if total_prompt > 0 {
                 (((cached_t as f64 / total_prompt as f64) * 1000.0).round() / 10.0).min(100.0)
             } else {
@@ -6150,6 +6420,7 @@ impl HubEngine {
             total_in = total_in.saturating_add(in_t);
             total_cached = total_cached.saturating_add(cached_t);
             total_out = total_out.saturating_add(out_t);
+            total_spent = total_spent.saturating_add(spent);
             total_turns = total_turns.saturating_add(turns);
             total_cost_usd += cost_usd;
             let daily_spent = self.node_daily_tokens_spent(&n.node_id, now_ts);
@@ -6182,20 +6453,19 @@ impl HubEngine {
                 "budget_exhausted": over_cap && !overridden,
             }));
         }
-        for (aid, (in_t, cached_t, out_t, turns, lat_sum)) in &window_by_node {
+        for (aid, (in_t, uncached_t, cached_t, out_t, turns, lat_sum)) in &window_by_node {
             if !is_system_service_actor(aid) {
                 continue;
             }
-            let (in_t, cached_t, out_t, turns, lat_sum) = (*in_t, *cached_t, *out_t, *turns, *lat_sum);
-            let spent = in_t.saturating_add(out_t);
+            let (in_t, uncached_t, cached_t, out_t, turns, lat_sum) =
+                (*in_t, *uncached_t, *cached_t, *out_t, *turns, *lat_sum);
+            let spent = uncached_t
+                .saturating_add(cached_t)
+                .saturating_add(out_t);
             let pricing = self.get_node_pricing(aid).unwrap_or_default();
-            let cost_usd = estimate_usage_cost_usd(in_t, cached_t, out_t, &pricing);
+            let cost_usd = estimate_usage_cost_usd_parts(uncached_t, cached_t, out_t, &pricing);
             let avg_latency_ms = lat_sum.checked_div(turns).unwrap_or(0);
-            let total_prompt = if cached_t > in_t {
-                in_t.saturating_add(cached_t)
-            } else {
-                in_t
-            };
+            let total_prompt = uncached_t.saturating_add(cached_t);
             let cache_hit_pct = if total_prompt > 0 {
                 (((cached_t as f64 / total_prompt as f64) * 1000.0).round() / 10.0).min(100.0)
             } else {
@@ -6204,6 +6474,7 @@ impl HubEngine {
             total_in = total_in.saturating_add(in_t);
             total_cached = total_cached.saturating_add(cached_t);
             total_out = total_out.saturating_add(out_t);
+            total_spent = total_spent.saturating_add(spent);
             total_turns = total_turns.saturating_add(turns);
             total_cost_usd += cost_usd;
             let daily_spent = self.node_daily_tokens_spent(aid, now_ts);
@@ -6278,7 +6549,7 @@ impl HubEngine {
                 "total_in_tokens": total_in,
                 "total_cached_tokens": total_cached,
                 "total_out_tokens": total_out,
-                "total_spent_tokens": total_in.saturating_add(total_out),
+                "total_spent_tokens": total_spent,
                 "total_turns": total_turns,
                 "total_cost_usd": (total_cost_usd * 10_000.0).round() / 10_000.0,
                 "by_node": by_node,
@@ -6335,12 +6606,11 @@ impl HubEngine {
                 node_tokens.insert(trimmed);
             }
         }
-        for tok in rec
-            .meta
-            .node_id
-            .to_ascii_lowercase()
-            .split(|ch: char| !(ch.is_ascii_alphanumeric()))
-        {
+        let node_id_lower = rec.meta.node_id.trim().to_ascii_lowercase();
+        if !node_id_lower.is_empty() {
+            node_tokens.insert(node_id_lower.clone());
+        }
+        for tok in node_id_lower.split(|ch: char| !(ch.is_ascii_alphanumeric())) {
             if !tok.is_empty() {
                 node_tokens.insert(tok.to_string());
             }
@@ -6983,6 +7253,9 @@ impl HubEngine {
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .unwrap_or("admin_cancelled_stuck_turn");
+        for turn in &cancelled {
+            self.settle_cancelled_turn_usage(node_id, turn, note, now_ts);
+        }
         let cancelled_set: HashSet<&str> = cancelled_ids.iter().map(String::as_str).collect();
         if !cancelled_set.is_empty()
             && let Ok(subtasks) = self.lock_memory().and_then(|s| s.list_all_subtasks())
@@ -7662,6 +7935,381 @@ impl HubEngine {
             .map(|s| s.space_id.clone()))
     }
 
+    /// Returns the persisted memory consolidation & passive recall policy (or sensible defaults).
+    #[must_use]
+    pub fn get_memory_policy(&self) -> MemoryConsolidationPolicy {
+        self.get_ext_doc(WORLD_MEMORY_POLICY_EXT_NS, "default")
+            .ok()
+            .and_then(|doc| serde_json::from_value::<MemoryConsolidationPolicy>(doc.data).ok())
+            .unwrap_or_default()
+    }
+
+    /// Persists an updated [`MemoryConsolidationPolicy`] to `world.memory_policy/default`.
+    /// Preserves an existing stored `model_api_key` if the caller submits `None` or `"***"`.
+    pub fn set_memory_policy(
+        &self,
+        mut policy: MemoryConsolidationPolicy,
+        now_ts: i64,
+    ) -> Result<MemoryConsolidationPolicy, ErrCode> {
+        let prev = self.get_memory_policy();
+        policy.designated_node_id = policy
+            .designated_node_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        policy.candidate_node_ids = policy
+            .candidate_node_ids
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect();
+        policy.model_base_url = policy
+            .model_base_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        policy.model_name = policy
+            .model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string);
+        match policy.model_api_key.as_deref().map(str::trim) {
+            None | Some("***") => {
+                policy.model_api_key = prev.model_api_key;
+            }
+            Some("") => {
+                policy.model_api_key = None;
+            }
+            Some(k) => {
+                policy.model_api_key = Some(k.to_string());
+            }
+        }
+        policy.passive_recall_max_tokens = policy.passive_recall_max_tokens.min(2048);
+        policy.passive_recall_max_cards = policy.passive_recall_max_cards.min(12);
+
+        let val = serde_json::to_value(&policy).map_err(|_| ErrCode::InvalidPayload)?;
+        let _ = self.put_ext_doc(WORLD_MEMORY_POLICY_EXT_NS, "default", val, now_ts)?;
+        Ok(policy)
+    }
+
+    fn build_policy_model_consolidator(
+        &self,
+        policy: &MemoryConsolidationPolicy,
+    ) -> Option<OpenAiCompatConsolidator> {
+        let base_url = policy
+            .model_base_url
+            .clone()
+            .or_else(|| std::env::var("KHORA_CONSOLIDATOR_BASE_URL").ok())
+            .or_else(|| std::env::var("KHORA_JEV_BASE_URL").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        let model = policy
+            .model_name
+            .clone()
+            .or_else(|| std::env::var("KHORA_CONSOLIDATOR_MODEL").ok())
+            .or_else(|| std::env::var("KHORA_JEV_MODEL").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())?;
+        let api_key = policy
+            .model_api_key
+            .clone()
+            .or_else(|| std::env::var("KHORA_CONSOLIDATOR_API_KEY").ok())
+            .or_else(|| std::env::var("KHORA_JEV_API_KEY").ok())
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty());
+        let mut cfg = ConsolidatorConfig::new(base_url, model, api_key);
+        cfg.fallback_to_rule = policy.fallback_to_rule;
+        OpenAiCompatConsolidator::new(cfg).ok()
+    }
+
+    fn pick_curator_agent(
+        &self,
+        policy: &MemoryConsolidationPolicy,
+        target_node_id: &str,
+        busy_curators: &HashSet<String>,
+        now_ts: i64,
+    ) -> Option<String> {
+        let all_nodes = self.nodes.list_nodes().ok()?;
+        let is_eligible = |n: &NodeMeta| -> bool {
+            if busy_curators.contains(&n.node_id) {
+                return false;
+            }
+            if !matches!(
+                n.lifecycle_state,
+                LifecycleState::Idle | LifecycleState::Sleeping
+            ) {
+                return false;
+            }
+            if self.is_node_draining(&n.node_id)
+                || self.is_autonomous_budget_exhausted(&n.node_id, now_ts)
+            {
+                return false;
+            }
+            !is_system_service_actor(&n.node_id)
+        };
+
+        match policy.strategy {
+            ConsolidationStrategy::DesignatedAgent => {
+                let designated = policy.designated_node_id.as_deref()?;
+                all_nodes
+                    .iter()
+                    .find(|n| n.node_id == designated && is_eligible(n))
+                    .map(|n| n.node_id.clone())
+            }
+            ConsolidationStrategy::SelfAgent => all_nodes
+                .iter()
+                .find(|n| n.node_id == target_node_id && is_eligible(n))
+                .map(|n| n.node_id.clone()),
+            ConsolidationStrategy::IdleAgent => {
+                let mut candidates: Vec<&NodeMeta> = all_nodes
+                    .iter()
+                    .filter(|n| {
+                        is_eligible(n)
+                            && (policy.candidate_node_ids.is_empty()
+                                || policy.candidate_node_ids.iter().any(|c| c == &n.node_id))
+                    })
+                    .collect();
+                candidates.sort_by(|a, b| {
+                    let cost_a = self
+                        .get_node_pricing(&a.node_id)
+                        .map(|p| p.base_in_micros_per_1m)
+                        .unwrap_or(u64::MAX);
+                    let cost_b = self
+                        .get_node_pricing(&b.node_id)
+                        .map(|p| p.base_in_micros_per_1m)
+                        .unwrap_or(u64::MAX);
+                    let idle_rank_a = u8::from(a.lifecycle_state != LifecycleState::Idle);
+                    let idle_rank_b = u8::from(b.lifecycle_state != LifecycleState::Idle);
+                    cost_a
+                        .cmp(&cost_b)
+                        .then_with(|| idle_rank_a.cmp(&idle_rank_b))
+                        .then_with(|| a.node_id.cmp(&b.node_id))
+                });
+                candidates.first().map(|n| n.node_id.clone())
+            }
+            _ => None,
+        }
+    }
+
+    /// Sweeps unconsolidated sleep event batches for Agent-based consolidation strategies
+    /// (`DesignatedAgent`, `IdleAgent`, `SelfAgent`) and dispatches lightweight curation turns
+    /// ONLY when an eligible curator agent is currently idle/sleeping.
+    pub fn sweep_pending_memory_consolidations(
+        &self,
+        now_ts: i64,
+    ) -> Result<Vec<DispatchInstruction>, ErrCode> {
+        let policy = self.get_memory_policy();
+        if !matches!(
+            policy.strategy,
+            ConsolidationStrategy::DesignatedAgent
+                | ConsolidationStrategy::IdleAgent
+                | ConsolidationStrategy::SelfAgent
+        ) {
+            return Ok(Vec::new());
+        }
+        if self.is_autonomy_paused() {
+            return Ok(Vec::new());
+        }
+
+        let (in_flight_targets, mut busy_curators) = {
+            let mut jobs = self
+                .pending_consolidation_jobs
+                .lock()
+                .map_err(|_| ErrCode::InternalError)?;
+            jobs.retain(|_, j| now_ts.saturating_sub(j.dispatched_at) < 600);
+            let targets: HashSet<String> = jobs.values().map(|j| j.target_node_id.clone()).collect();
+            let curators: HashSet<String> =
+                jobs.values().map(|j| j.curator_node_id.clone()).collect();
+            (targets, curators)
+        };
+
+        let all_nodes = self.nodes.list_nodes()?;
+        let mut dispatches = Vec::new();
+
+        for node in all_nodes {
+            if dispatches.len() >= 2 {
+                break;
+            }
+            if node.lifecycle_state == LifecycleState::Offboarded
+                || !node
+                    .feature_flags
+                    .contains(FeatureFlags::SLEEP_CONSOLIDATION)
+                || in_flight_targets.contains(&node.node_id)
+                || node.lifecycle_state == LifecycleState::Busy
+            {
+                continue;
+            }
+
+            let (events, max_seq) = {
+                let store = self.lock_memory()?;
+                let cursor = store.get_consolidation_cursor(&node.node_id)?;
+                let batch = store.poll_node_events_after_seq(
+                    &node.node_id,
+                    cursor,
+                    DEFAULT_CONSOLIDATION_BATCH_LIMIT,
+                )?;
+                if batch.is_empty() {
+                    continue;
+                }
+                let max_seq = batch.last().map_or(cursor, |(seq, _)| *seq);
+                let existing_cards = store
+                    .list_cards_admin(Some(MemScope::Private), Some(&node.node_id), true)
+                    .unwrap_or_default();
+                let covered_event_ids: HashSet<String> = existing_cards
+                    .into_iter()
+                    .flat_map(|c| c.source_event_ids)
+                    .collect();
+                let events: Vec<EventLogRecord> = batch
+                    .into_iter()
+                    .map(|(_, ev)| ev)
+                    .filter(|ev| !covered_event_ids.contains(&ev.event_id))
+                    .collect();
+                (events, max_seq)
+            };
+
+            let relevant = extract_consolidatable_snippets(&events);
+            if relevant.is_empty() {
+                if let Ok(mut store) = self.lock_memory() {
+                    let _ = store.set_consolidation_cursor(&node.node_id, max_seq);
+                }
+                continue;
+            }
+
+            let Some(curator_id) =
+                self.pick_curator_agent(&policy, &node.node_id, &busy_curators, now_ts)
+            else {
+                if !policy.defer_when_curator_busy && policy.fallback_to_rule {
+                    let _ = self.persist_rule_consolidated_cards(
+                        &node.node_id,
+                        &events,
+                        max_seq,
+                        now_ts,
+                    );
+                }
+                continue;
+            };
+
+            let prompt = build_consolidation_curator_prompt(&node.node_id, &relevant, 240);
+            let valid_event_ids: Vec<String> =
+                relevant.iter().map(|(ev, _)| ev.event_id.clone()).collect();
+
+            if let Ok(dispatch) =
+                self.dispatch_internal_consolidation_turn(&curator_id, &prompt, now_ts)
+            {
+                busy_curators.insert(curator_id.clone());
+                if let Ok(mut jobs) = self.pending_consolidation_jobs.lock() {
+                    jobs.insert(
+                        dispatch.payload.turn_id.clone(),
+                        PendingConsolidationJob {
+                            target_node_id: node.node_id.clone(),
+                            curator_node_id: curator_id,
+                            max_seq,
+                            valid_event_ids,
+                            dispatched_at: now_ts,
+                        },
+                    );
+                }
+                dispatches.push(dispatch);
+            }
+        }
+
+        Ok(dispatches)
+    }
+
+    fn dispatch_internal_consolidation_turn(
+        &self,
+        curator_node_id: &str,
+        prompt: &str,
+        now_ts: i64,
+    ) -> Result<DispatchInstruction, ErrCode> {
+        let curator_rec = self
+            .nodes
+            .get_node(curator_node_id)?
+            .ok_or(ErrCode::NodeNotFound)?;
+        if curator_rec.meta.lifecycle_state == LifecycleState::Sleeping {
+            let _ = self.wake_sleeping_node(curator_node_id, now_ts);
+        }
+        let event_id = self.next_event_id();
+        let turn_id = format!("t_mem_{event_id}");
+        let space_id = "sp_global".to_string();
+        let input = TurnInputRef {
+            from_id: SYSTEM_MEMORY_CONSOLIDATOR_ACTOR_ID.to_string(),
+            content: prompt.to_string(),
+        };
+        let mut rc = curator_rec.meta.runtime_control.clone().unwrap_or_default();
+        rc.reasoning_effort = ReasoningEffort::Low;
+        let pending = PendingTurn {
+            turn_id: turn_id.clone(),
+            event_id: event_id.clone(),
+            space_id: space_id.clone(),
+            assigned_node_id: curator_node_id.to_string(),
+            input: input.clone(),
+            turn_token_budget: 2_048,
+            created_at: now_ts,
+            phase_traces: Vec::new(),
+            runtime_control: Some(rc.clone()),
+        };
+        self.nodes.assign_turn(curator_node_id, pending)?;
+        self.execution
+            .on_turn_dispatched(curator_node_id, &turn_id, now_ts);
+        self.persist_node_by_id(curator_node_id, now_ts)?;
+        Ok(DispatchInstruction {
+            target_node_id: curator_node_id.to_string(),
+            payload: TurnDispatchPayload {
+                turn_id,
+                event_id,
+                space_id,
+                gov_policy: GovPolicy::Autonomous,
+                meta_version: curator_rec.meta.meta_version,
+                stage_hint: Some("memory_consolidation_curator".to_string()),
+                ephemeral_hints: Vec::new(),
+                relation_hints: Vec::new(),
+                recalled_cards: Vec::new(),
+                recent_history: Vec::new(),
+                input,
+                turn_token_budget: 2_048,
+                security_policy: None,
+                runtime_control: Some(rc),
+            },
+        })
+    }
+
+    fn persist_rule_consolidated_cards(
+        &self,
+        node_id: &str,
+        events: &[EventLogRecord],
+        max_seq: i64,
+        now_ts: i64,
+    ) -> Result<(Vec<String>, bool), ErrCode> {
+        let distilled = self.consolidator.consolidate(node_id, events, now_ts)?;
+        self.persist_distilled_cards_and_cursor(node_id, distilled, max_seq)
+    }
+
+    fn persist_distilled_cards_and_cursor(
+        &self,
+        node_id: &str,
+        distilled: Vec<MemoryCard>,
+        max_seq: i64,
+    ) -> Result<(Vec<String>, bool), ErrCode> {
+        let mut store = self.lock_memory()?;
+        let mut created_ids = Vec::with_capacity(distilled.len());
+        let mut created_hot = false;
+        for mut card in distilled {
+            card.mem_scope = MemScope::Private;
+            card.owner_id = node_id.to_string();
+            let (card_id, was_created) = store.write_or_reinforce_card(card)?;
+            if was_created {
+                created_hot = true;
+            }
+            created_ids.push(card_id);
+        }
+        store.set_consolidation_cursor(node_id, max_seq)?;
+        Ok((created_ids, created_hot))
+    }
+
     /// Runs batched sleep consolidation for `node_id` if `FeatureFlags::SLEEP_CONSOLIDATION` (Bit 4)
     /// is enabled, distilling un-consolidated events after the node's persistent cursor into
     /// traceable `Private` `MemoryCard`s and advancing the cursor.
@@ -7710,22 +8358,33 @@ impl HubEngine {
             (events, max_seq)
         };
 
-        let distilled = self.consolidator.consolidate(node_id, &events, now_ts)?;
-        let (created_ids, created_hot) = {
+        let relevant = extract_consolidatable_snippets(&events);
+        if relevant.is_empty() {
             let mut store = self.lock_memory()?;
-            let mut created_ids = Vec::with_capacity(distilled.len());
-            let mut created_hot = false;
-            for mut card in distilled {
-                card.mem_scope = MemScope::Private;
-                card.owner_id = node_id.to_string();
-                if card.mem_tier == MemTier::Hot {
-                    created_hot = true;
-                }
-                let card_id = store.write_card(card)?;
-                created_ids.push(card_id);
-            }
             store.set_consolidation_cursor(node_id, max_seq)?;
-            (created_ids, created_hot)
+            return Ok(Vec::new());
+        }
+
+        let policy = self.get_memory_policy();
+        let (created_ids, created_hot) = match policy.strategy {
+            ConsolidationStrategy::RuleOnly => {
+                self.persist_rule_consolidated_cards(node_id, &events, max_seq, now_ts)?
+            }
+            ConsolidationStrategy::ModelEndpoint => {
+                if let Some(model_consolidator) = self.build_policy_model_consolidator(&policy) {
+                    let distilled = model_consolidator.consolidate(node_id, &events, now_ts)?;
+                    self.persist_distilled_cards_and_cursor(node_id, distilled, max_seq)?
+                } else if policy.fallback_to_rule {
+                    self.persist_rule_consolidated_cards(node_id, &events, max_seq, now_ts)?
+                } else {
+                    return Ok(Vec::new());
+                }
+            }
+            ConsolidationStrategy::DesignatedAgent
+            | ConsolidationStrategy::IdleAgent
+            | ConsolidationStrategy::SelfAgent => {
+                return Ok(Vec::new());
+            }
         };
 
         if created_hot
@@ -9244,7 +9903,110 @@ impl HubEngine {
         })
     }
 
+    fn settle_cancelled_turn_usage(
+        &self,
+        node_id: &str,
+        turn: &PendingTurn,
+        reason: &str,
+        now_ts: i64,
+    ) {
+        let inflight = self
+            .inflight_turn_usage
+            .lock()
+            .ok()
+            .and_then(|mut m| m.remove(&turn.turn_id));
+        let Some(entry) = inflight else {
+            return;
+        };
+        if !has_nonzero_usage(&entry.usage) {
+            return;
+        }
+        let mut settled_usage = entry.usage;
+        if settled_usage.latency_ms == 0 {
+            settled_usage.latency_ms =
+                u64::try_from(now_ts.saturating_sub(turn.created_at).max(0))
+                    .unwrap_or(0)
+                    .saturating_mul(1_000);
+        }
+        let output = format!("[turn_cancelled_partial_usage] {reason}");
+        let done = TurnDonePayload {
+            turn_id: turn.turn_id.clone(),
+            status_code: 130,
+            output: output.clone(),
+            usage: settled_usage.clone(),
+            phases: Vec::new(),
+        };
+        if let Ok((all_receipts, remaining_in_flight, dispatch_keys)) =
+            self.reliability.commit_turn_receipt(TurnReceipt {
+                turn_id: turn.turn_id.clone(),
+                node_id: node_id.to_string(),
+                space_id: turn.space_id.clone(),
+                status_code: 130,
+                output_hash: compute_stable_hash_hex(&output),
+                usage: settled_usage.clone(),
+                committed_at: now_ts,
+                duplicate_replay_count: 0,
+            })
+        {
+            let receipts_doc = json!({ "receipts": all_receipts, "updated_at": now_ts });
+            let in_flight_doc = json!({ "turns": remaining_in_flight, "updated_at": now_ts });
+            let keys_doc = json!({ "keys": dispatch_keys, "updated_at": now_ts });
+            let _ = self.put_internal_ext_docs_batch(
+                &[
+                    (RELIABILITY_EXT_NS, TURN_RECEIPTS_EXT_KEY, &receipts_doc),
+                    (RELIABILITY_EXT_NS, IN_FLIGHT_TURNS_EXT_KEY, &in_flight_doc),
+                    (RELIABILITY_EXT_NS, DISPATCH_KEYS_EXT_KEY, &keys_doc),
+                ],
+                now_ts,
+            );
+        }
+        let _ = self.spaces.record_turn_usage(&turn.space_id, &settled_usage);
+        self.record_daily_node_usage(node_id, &settled_usage, now_ts);
+        if let Ok(input_val) = serde_json::from_str::<Value>(&turn.input.content)
+            && let Some(gid) = input_val.get("goal_id").and_then(Value::as_str)
+            && !gid.trim().is_empty()
+        {
+            self.record_goal_turn_cost(gid, node_id, &settled_usage, now_ts);
+        }
+        if let Ok(mut log_payload) = serde_json::to_value(&done) {
+            if let Some(obj) = log_payload.as_object_mut() {
+                let live_rc = self
+                    .nodes
+                    .get_node(node_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|rec| rec.meta.runtime_control);
+                let turn_rc = turn.runtime_control.as_ref();
+                let effective_model = turn_rc
+                    .and_then(|rc| rc.model_override.as_deref())
+                    .or_else(|| live_rc.as_ref().and_then(|rc| rc.active_model.as_deref()))
+                    .or_else(|| turn_rc.and_then(|rc| rc.active_model.as_deref()))
+                    .or_else(|| live_rc.as_ref().and_then(|rc| rc.model_override.as_deref()))
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty());
+                if let Some(m) = effective_model {
+                    obj.insert("model".to_string(), json!(m));
+                }
+                let effective_effort = turn_rc
+                    .map(|rc| rc.reasoning_effort as u8)
+                    .or_else(|| live_rc.as_ref().map(|rc| rc.reasoning_effort as u8))
+                    .unwrap_or(0);
+                obj.insert("reasoning_effort".to_string(), json!(effective_effort));
+                obj.insert("partial_settled_on_cancel".to_string(), json!(true));
+            }
+            let _ = self.append_event_log(&EventLogRecord {
+                event_id: self.next_event_id(),
+                space_id: Some(turn.space_id.clone()),
+                actor_id: node_id.to_string(),
+                op: OpCode::TurnDone,
+                payload: log_payload,
+                ts: now_ts,
+            });
+        }
+    }
+
     /// Handles `op=203` chunk from a node, coalesces non-output phase traces on the active turn,
+    /// optionally records monotonically-increasing in-flight usage checkpoints,
     /// and broadcasts `op=403` to subscribed clients.
     pub fn handle_turn_chunk(&self, node_id: &str, chunk: TurnChunkPayload) -> Result<(), ErrCode> {
         let turn = self.nodes.record_turn_chunk_phase(
@@ -9258,6 +10020,22 @@ impl HubEngine {
             .map(|d| d.as_secs() as i64)
             .unwrap_or(0);
         let _ = self.nodes.touch_activity(node_id, now_ts);
+        if let Some(ref u) = chunk.usage
+            && has_nonzero_usage(u)
+            && let Ok(mut guard) = self.inflight_turn_usage.lock()
+        {
+            guard
+                .entry(chunk.turn_id.clone())
+                .and_modify(|e| {
+                    e.usage = merge_monotonic_usage(&e.usage, u);
+                    e.updated_at = now_ts;
+                })
+                .or_insert_with(|| InflightTurnUsage {
+                    node_id: node_id.to_string(),
+                    usage: u.clone(),
+                    updated_at: now_ts,
+                });
+        }
         self.execution.on_turn_chunk(
             node_id,
             &chunk.turn_id,
@@ -9284,7 +10062,7 @@ impl HubEngine {
             phase_code: chunk.phase_code,
             status_code: None,
             delta: broadcast_delta,
-            usage: None,
+            usage: chunk.usage,
         });
         Ok(())
     }
@@ -9371,6 +10149,14 @@ impl HubEngine {
                 },
                 now_ts,
             );
+        }
+
+        // Preserve any monotonically higher usage checkpoint captured during streaming
+        // so failed/aborted turns never lose already-consumed tokens.
+        if let Ok(mut guard) = self.inflight_turn_usage.lock()
+            && let Some(inflight) = guard.remove(&done.turn_id)
+        {
+            done.usage = merge_monotonic_usage(&inflight.usage, &done.usage);
         }
 
         let turn = self.nodes.complete_turn(
@@ -9493,6 +10279,35 @@ impl HubEngine {
             delta: done.output,
             usage: Some(done.usage),
         });
+
+        if let Ok(mut jobs) = self.pending_consolidation_jobs.lock()
+            && let Some(job) = jobs.remove(&done_turn_id)
+        {
+            drop(jobs);
+            if status_code == 0 {
+                let valid_set: HashSet<&str> =
+                    job.valid_event_ids.iter().map(String::as_str).collect();
+                if let Ok(cards) = parse_distilled_cards_json(
+                    &job.target_node_id,
+                    &output_for_flows,
+                    &valid_set,
+                    &job.valid_event_ids,
+                    240,
+                    now_ts,
+                ) {
+                    let _ = self.persist_distilled_cards_and_cursor(
+                        &job.target_node_id,
+                        cards,
+                        job.max_seq,
+                    );
+                } else if self.get_memory_policy().fallback_to_rule
+                    && let Ok(mut store) = self.lock_memory()
+                {
+                    let _ = store.set_consolidation_cursor(&job.target_node_id, job.max_seq);
+                }
+            }
+            return Ok(Vec::new());
+        }
 
         self.auto_capture_inner_thought_after_turn(
             node_id,
@@ -10014,6 +10829,20 @@ impl HubEngine {
             self.persist_node_by_id(node_id, now_ts)?;
         }
         Ok(updated)
+    }
+
+    /// Updates and persists the agent-reported `available_models` catalog for a connected node.
+    pub fn report_node_available_models(
+        &self,
+        node_id: &str,
+        models: Vec<String>,
+        now_ts: i64,
+    ) -> Result<bool, ErrCode> {
+        let changed = self.nodes.set_node_available_models(node_id, models)?;
+        if changed {
+            self.persist_node_by_id(node_id, now_ts)?;
+        }
+        Ok(changed)
     }
 
     /// Directly executes a Hub-native `khora.*` world tool (used by `/v1/mcp` external CLI adapters
@@ -13964,6 +14793,16 @@ impl HubEngine {
         store.list_cards_admin(scope, owner_id, include_cold)
     }
 
+    /// Lists persisted Hebbian memory synapses for graph/audit endpoints (`GET /v1/memory/synapses`).
+    pub fn list_memory_synapses(
+        &self,
+        owner_node_id: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<MemorySynapseRecord>, ErrCode> {
+        let store = self.lock_memory()?;
+        store.list_synapses(owner_node_id, limit)
+    }
+
     /// Admin update of card `mem_tier` / `pinned` (`PATCH /v1/memory/cards/{card_id}`).
     pub fn admin_update_card(
         &self,
@@ -14136,11 +14975,21 @@ impl HubEngine {
         if from_id.starts_with("world_stimulus")
             || from_id == "world_pulse"
             || from_id.starts_with("world_pulse")
+            || from_id == SYSTEM_MEMORY_CONSOLIDATOR_ACTOR_ID
+            || from_id.starts_with("sys_")
             || in_trim.starts_with("[sensory")
             || in_trim.starts_with("[world_stimulus")
+            || in_trim.starts_with("[Memory Consolidation Task]")
             || in_trim.starts_with("event:")
+            || in_trim.starts_with('{')
+            || in_trim.contains("\"acceptance_criteria\"")
+            || in_trim.contains("\"subtask_id\"")
             || in_trim.contains("\"pulse\":true")
+            || out_trim.starts_with("[CLI error")
         {
+            return;
+        }
+        if self.get_memory_policy().strategy != ConsolidationStrategy::RuleOnly {
             return;
         }
         let in_chars = in_trim.chars().count();
@@ -14227,7 +15076,7 @@ impl HubEngine {
             last_recalled_at: now_ts,
         };
         if let Ok(mut store) = self.lock_memory() {
-            let _ = store.write_card(card);
+            let _ = store.write_or_reinforce_card(card);
         }
     }
 
@@ -14260,7 +15109,29 @@ impl HubEngine {
         query: &str,
         now_ts: i64,
     ) -> Result<(Vec<RecalledCardSlice>, Vec<String>), ErrCode> {
-        let budget = self.recall_token_budget();
+        let policy = self.get_memory_policy();
+        let max_cards = policy.passive_recall_max_cards;
+        let policy_budget = policy.passive_recall_max_tokens;
+        let budget = self.recall_token_budget().min(policy_budget);
+        if budget == 0 || max_cards == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        // Anti-storm guard: short casual queries (e.g., asking the time or a quick greeting) with
+        // no explicit entity/repo/issue/node/goal reference must NOT inject passive memories or skills.
+        let trimmed_q = query.trim();
+        let q_chars = trimmed_q.chars().count();
+        let has_explicit_ref = trimmed_q.contains('@')
+            || trimmed_q.contains('/')
+            || trimmed_q.contains('#')
+            || trimmed_q.contains("goal_")
+            || trimmed_q.contains("art_")
+            || trimmed_q.contains("n_")
+            || trimmed_q.contains("sp_")
+            || trimmed_q.contains("skill");
+        if q_chars > 0 && q_chars <= 14 && !has_explicit_ref {
+            return Ok((Vec::new(), Vec::new()));
+        }
+
         let mut participants: Vec<String> = space_members
             .iter()
             .filter(|m| m.as_str() != node_id)
@@ -14274,7 +15145,7 @@ impl HubEngine {
         }
         let cards = {
             let mut store = self.lock_memory()?;
-            store.recall_hippocampal(
+            store.recall_hippocampal_with_limits(
                 node_id,
                 Some(space_id),
                 &participants,
@@ -14285,6 +15156,7 @@ impl HubEngine {
                     MemScope::GlobalShared,
                 ],
                 budget,
+                max_cards,
                 false,
                 now_ts,
             )?
@@ -14292,6 +15164,7 @@ impl HubEngine {
         let mut recalled_skill_ids: Vec<String> = Vec::new();
         let mut slices = Vec::with_capacity(cards.len());
         for c in cards {
+            let mut slice_summary = c.summary;
             if c.entity_ids.iter().any(|e| e == SKILL_CARD_TAG) {
                 let resolved_sid = c
                     .entity_ids
@@ -14306,16 +15179,30 @@ impl HubEngine {
                             })
                             .cloned()
                     });
-                if let Some(sid) = resolved_sid
-                    && !recalled_skill_ids.contains(&sid)
-                {
-                    recalled_skill_ids.push(sid);
+                if let Some(sid) = resolved_sid {
+                    if !recalled_skill_ids.contains(&sid) {
+                        recalled_skill_ids.push(sid.clone());
+                    }
+                    // Progressive disclosure: inject ONLY a 1-line index for skills; agent pulls full steps via khora_skill_search.
+                    let short_title = self
+                        .get_ext_doc(WORLD_SKILLS_EXT_NS, &sid)
+                        .ok()
+                        .and_then(|doc| {
+                            doc.data
+                                .get("title")
+                                .and_then(Value::as_str)
+                                .map(str::to_string)
+                        })
+                        .unwrap_or_else(|| sanitize_excerpt(&slice_summary, 48));
+                    slice_summary = format!(
+                        "[Skill Index: {sid}] {short_title} (use khora_skill_search for steps)"
+                    );
                 }
             }
             slices.push(RecalledCardSlice {
                 card_id: c.card_id,
                 mem_scope: c.mem_scope,
-                summary: c.summary,
+                summary: slice_summary,
             });
         }
         Ok((slices, recalled_skill_ids))
@@ -14901,15 +15788,14 @@ Immediate handover checklist:\n\
         if status_code != 0 || output.trim().is_empty() {
             return;
         }
-        let is_sensory = from_id == WORLD_STIMULUS_ACTOR_ID;
-        let is_work_turn = !is_sensory
-            && (input_content.contains("\"kind\":\"goal_subtask\"")
-                || input_content.contains("\"kind\": \"goal_subtask\"")
-                || input_content.contains("\"kind\":\"goal_subtask_verify\"")
-                || input_content.contains("\"kind\": \"goal_subtask_verify\""));
-        if !is_sensory && !is_work_turn {
+        // Only auto-capture reflexive sensory reactions when the agent replied directly to a
+        // world stimulus without calling `khora_inner_thought`. Never copy dry engineering
+        // `goal_subtask` delivery reports into fake inner thoughts—real thoughts should come
+        // organically from the agent calling `khora_inner_thought`.
+        if from_id != WORLD_STIMULUS_ACTOR_ID {
             return;
         }
+        let _ = input_content;
 
         // Skip if this node already recorded an explicit `inner_thought` during this turn.
         let already_recorded = self
@@ -14928,11 +15814,7 @@ Immediate handover checklist:\n\
             return;
         }
 
-        let (mood, max_chars) = if is_sensory {
-            ("reflex", 320usize)
-        } else {
-            ("work_reflection", 220usize)
-        };
+        let (mood, max_chars) = ("reflex", 320usize);
         let thought = extract_concise_reflection(output, max_chars);
         if thought.chars().count() < 6 {
             return;
@@ -15464,6 +16346,7 @@ fn adaptive_runtime_control_for_turn(
         || lower.contains("refactor")
         || lower.contains("debug")
         || lower.contains("audit")
+        || lower.contains("analyze")
         || lower.contains("architecture")
         || lower.contains("implement")
         || lower.contains("schema")
@@ -17308,6 +18191,7 @@ mod tests {
             thinking_budget_tokens: 8192,
             model_override: Some("pro-model".to_string()),
             active_model: None,
+            available_models: vec![],
             cli_extra_args: vec![],
         };
 
@@ -18261,6 +19145,7 @@ mod tests {
                 turn_id: turn_id.clone(),
                 phase_code: PhaseCode::Reasoning,
                 delta: "step 1: ".to_string(),
+                usage: None,
             },
         )?;
         hub.handle_turn_chunk(
@@ -18269,6 +19154,7 @@ mod tests {
                 turn_id: turn_id.clone(),
                 phase_code: PhaseCode::Reasoning,
                 delta: "inspect pool".to_string(),
+                usage: None,
             },
         )?;
         // ToolExec chunk starts a new trace entry.
@@ -18278,6 +19164,7 @@ mod tests {
                 turn_id: turn_id.clone(),
                 phase_code: PhaseCode::ToolExec,
                 delta: r#"{"tool_id":"fs.read","args":{"path":"db.toml"}}"#.to_string(),
+                usage: None,
             },
         )?;
         // Verification chunk starts another trace entry.
@@ -18287,6 +19174,7 @@ mod tests {
                 turn_id: turn_id.clone(),
                 phase_code: PhaseCode::Verification,
                 delta: "checks passed".to_string(),
+                usage: None,
             },
         )?;
         // OutputDelta must NOT be stored inside phases.
@@ -18296,6 +19184,7 @@ mod tests {
                 turn_id: turn_id.clone(),
                 phase_code: PhaseCode::OutputDelta,
                 delta: "final answer".to_string(),
+                usage: None,
             },
         )?;
 
@@ -20271,14 +21160,9 @@ mod tests {
                 r.payload.get("trajectory_kind").and_then(Value::as_str) == Some("inner_thought")
             })
             .collect();
-        assert_eq!(b_thoughts.len(), 1);
-        assert_eq!(b_thoughts[0].payload["mood"], json!("work_reflection"));
-        assert!(
-            b_thoughts[0].payload["thought"]
-                .as_str()
-                .unwrap_or("")
-                .contains("Implemented feature X cleanly")
-        );
+        // Work turns must NOT auto-copy dry engineering reports into fake inner thoughts;
+        // real reflections come organically from `khora_inner_thought`.
+        assert_eq!(b_thoughts.len(), 0);
         Ok(())
     }
 
@@ -20311,6 +21195,7 @@ mod tests {
                     turn_id: turn_id.clone(),
                     phase_code: PhaseCode::ToolExec,
                     delta: "read_file".to_string(),
+                    usage: None,
                 },
             )?;
         }
@@ -20324,6 +21209,7 @@ mod tests {
                 turn_id: turn_id.clone(),
                 phase_code: PhaseCode::ToolExec,
                 delta: giant_shell,
+                usage: None,
             },
         )?;
         hub.handle_turn_done(
@@ -20792,6 +21678,120 @@ mod tests {
         )?;
         assert_eq!(st1_done.status, SubtaskStatus::InReview);
         assert_eq!(st1_done.verifier_node_id.as_deref(), Some("n_mac"));
+        Ok(())
+    }
+
+    #[test]
+    fn split_usage_spent_tokens_inflight_and_cancel_settlement()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let hub = HubEngine::new()?;
+        let base_ts: i64 = 1_798_000_000;
+        hub.handle_node_register(make_reg("n_split"), base_ts)?;
+        hub.handle_node_register(make_reg("n_incl"), base_ts)?;
+        hub.set_node_pricing(
+            "n_split",
+            NodePricing {
+                base_in_micros_per_1m: 1_000_000,
+                base_cached_in_micros_per_1m: 250_000,
+                base_out_micros_per_1m: 4_000_000,
+                windows: Vec::new(),
+            },
+            base_ts,
+        )?;
+        hub.create_space(make_space("sp_meter", vec!["n_split", "n_incl"]))?;
+
+        // 1. Inclusive-style turn (OpenAI/Codex): in=1000 includes cached=800 -> spent = 1000 + 50 = 1050.
+        let d_incl = hub.submit_client_input(
+            "admin",
+            ClientInputPayload {
+                space_id: "sp_meter".to_string(),
+                target_node_id: Some("n_incl".to_string()),
+                input_type: 0,
+                content: "inclusive turn".to_string(),
+            },
+            base_ts + 1,
+        )?;
+        hub.handle_turn_done(
+            "n_incl",
+            TurnDonePayload {
+                turn_id: d_incl.payload.turn_id,
+                status_code: 0,
+                output: "ok".to_string(),
+                usage: UsageStats {
+                    in_tokens: 1_000,
+                    cached_in_tokens: 800,
+                    out_tokens: 50,
+                    latency_ms: 1_000,
+                },
+                phases: Vec::new(),
+            },
+            base_ts + 2,
+        )?;
+        assert_eq!(hub.node_daily_tokens_spent("n_incl", base_ts + 2), 1_050);
+
+        // 2. Split-style turn (Antigravity/Anthropic/DeepSeek): in=200 (uncached), cached=2000, out=100
+        //    -> spent MUST be 200 + 2000 + 100 = 2300 (never drop cached_in_tokens!).
+        let d_split = hub.submit_client_input(
+            "admin",
+            ClientInputPayload {
+                space_id: "sp_meter".to_string(),
+                target_node_id: Some("n_split".to_string()),
+                input_type: 0,
+                content: "split turn".to_string(),
+            },
+            base_ts + 3,
+        )?;
+        // Optional inflight checkpoint via TurnChunk must be visible before TurnDone!
+        hub.handle_turn_chunk(
+            "n_split",
+            TurnChunkPayload {
+                turn_id: d_split.payload.turn_id.clone(),
+                phase_code: PhaseCode::Reasoning,
+                delta: String::new(),
+                usage: Some(UsageStats {
+                    in_tokens: 200,
+                    cached_in_tokens: 2_000,
+                    out_tokens: 100,
+                    latency_ms: 5_000,
+                }),
+            },
+        )?;
+        assert_eq!(hub.node_daily_tokens_spent("n_split", base_ts + 4), 2_300);
+        let usage_mid = hub.world_usage_timeseries("hour", 4, 0, base_ts + 4)?;
+        assert_eq!(usage_mid["totals"]["inflight_turns"], 1);
+        assert_eq!(usage_mid["totals"]["inflight_spent_tokens"], 2_300);
+
+        // 3. Cancel active turn -> Hub MUST settle inflight usage into event_log + daily_consumption!
+        let (cancelled_ids, _) = hub.cancel_active_turns(
+            "n_split",
+            Some("operator_abort"),
+            false,
+            base_ts + 10,
+        )?;
+        assert_eq!(cancelled_ids, vec![d_split.payload.turn_id.clone()]);
+        assert_eq!(hub.node_daily_tokens_spent("n_split", base_ts + 11), 2_300);
+        let usage_after = hub.world_usage_timeseries("hour", 4, 0, base_ts + 11)?;
+        assert_eq!(usage_after["totals"]["inflight_turns"], 0);
+        assert_eq!(usage_after["totals"]["spent_tokens"], 1_050 + 2_300);
+
+        // Late duplicate TurnDone after cancel settlement must NOT double-count!
+        hub.handle_turn_done(
+            "n_split",
+            TurnDonePayload {
+                turn_id: d_split.payload.turn_id,
+                status_code: 130,
+                output: "late".to_string(),
+                usage: UsageStats {
+                    in_tokens: 200,
+                    cached_in_tokens: 2_000,
+                    out_tokens: 100,
+                    latency_ms: 10_000,
+                },
+                phases: Vec::new(),
+            },
+            base_ts + 12,
+        )?;
+        assert_eq!(hub.node_daily_tokens_spent("n_split", base_ts + 12), 2_300);
         Ok(())
     }
 }

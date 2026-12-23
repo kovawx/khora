@@ -3002,6 +3002,7 @@ mod tests {
             thinking_budget_tokens: 0,
             model_override: Some("claude-opus-4-20250514".to_string()),
             active_model: None,
+            available_models: Vec::new(),
             cli_extra_args: Vec::new(),
         };
         let high_req = build_anthropic_messages_request(
@@ -3028,6 +3029,7 @@ mod tests {
             thinking_budget_tokens: 16_000,
             model_override: None,
             active_model: None,
+            available_models: Vec::new(),
             cli_extra_args: Vec::new(),
         };
         let off_req = build_anthropic_messages_request(
@@ -3060,6 +3062,7 @@ mod tests {
             thinking_budget_tokens: 0,
             model_override: Some("o3-mini".to_string()),
             active_model: None,
+            available_models: Vec::new(),
             cli_extra_args: Vec::new(),
         };
         let req = build_openai_chat_request(

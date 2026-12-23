@@ -2436,7 +2436,24 @@ pub fn build_status_markdown(state: &HubState, now_ts: i64) -> String {
                         .filter(|s| s.status == khora_proto::SubtaskStatus::Done)
                         .count();
                     let total = detail.subtasks.len();
-                    let title: String = g.objective.chars().take(60).collect();
+                    let clean_obj = g
+                        .objective
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    let title = if clean_obj.chars().count() > 120 {
+                        let clipped: String = clean_obj.chars().take(120).collect();
+                        let trimmed = clipped.trim_end_matches(|c: char| {
+                            c.is_whitespace()
+                                || matches!(
+                                    c,
+                                    '(' | '[' | '{' | ',' | '\u{ff08}' | '\u{3010}' | '\u{3001}' | '\u{ff0c}'
+                                )
+                        });
+                        format!("{trimmed}...")
+                    } else {
+                        clean_obj
+                    };
                     lines.push(format!(
                         "- Goal `{}` ({done}/{total} Done): {title}",
                         g.goal_id

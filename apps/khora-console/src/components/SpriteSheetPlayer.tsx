@@ -372,17 +372,33 @@ export const SpriteSheetPlayer = memo(function SpriteSheetPlayer({
     }
   };
 
-  // Single long-lived rAF loop — never torn down across action or variant transitions
+  // Lightweight frame-rate-aligned scheduler — sleeps cleanly when idle/paused/hidden instead of spinning 60fps rAF
   useEffect(() => {
     let cancelled = false;
     let rafId: number | null = null;
+    let timerId: number | null = null;
     lastTickRef.current = performance.now();
 
+    const scheduleNext = (delayMs: number) => {
+      if (cancelled) return;
+      if (delayMs <= 20) {
+        rafId = window.requestAnimationFrame(step);
+      } else {
+        timerId = window.setTimeout(() => {
+          timerId = null;
+          if (!cancelled) {
+            rafId = window.requestAnimationFrame(step);
+          }
+        }, delayMs);
+      }
+    };
+
     const step = (now: number) => {
+      rafId = null;
       if (cancelled) return;
       if (typeof document !== 'undefined' && document.hidden) {
         lastTickRef.current = now;
-        rafId = window.requestAnimationFrame(step);
+        scheduleNext(400);
         return;
       }
       const active = activeRenderRef.current;
@@ -390,7 +406,7 @@ export const SpriteSheetPlayer = memo(function SpriteSheetPlayer({
 
       if (!active) {
         lastTickRef.current = now;
-        rafId = window.requestAnimationFrame(step);
+        scheduleNext(220);
         return;
       }
 
@@ -421,7 +437,7 @@ export const SpriteSheetPlayer = memo(function SpriteSheetPlayer({
           drawActiveRef.current(clamped);
         }
         lastTickRef.current = now;
-        rafId = window.requestAnimationFrame(step);
+        scheduleNext(220);
         return;
       }
 
@@ -431,7 +447,7 @@ export const SpriteSheetPlayer = memo(function SpriteSheetPlayer({
           drawActiveRef.current(frameRef.current);
         }
         lastTickRef.current = now;
-        rafId = window.requestAnimationFrame(step);
+        scheduleNext(250);
         return;
       }
 
@@ -456,7 +472,7 @@ export const SpriteSheetPlayer = memo(function SpriteSheetPlayer({
               completedRef.current = true;
               onCompleteRef.current?.();
             }
-            rafId = window.requestAnimationFrame(step);
+            scheduleNext(250);
             return;
           }
           frameRef.current = nextIdx;
@@ -491,7 +507,8 @@ export const SpriteSheetPlayer = memo(function SpriteSheetPlayer({
         drawActiveRef.current(frameRef.current);
       }
 
-      rafId = window.requestAnimationFrame(step);
+      const remaining = Math.max(16, Math.round(intervalMs - (now - lastTickRef.current)));
+      scheduleNext(Math.min(remaining, 120));
     };
 
     rafId = window.requestAnimationFrame(step);
@@ -499,6 +516,9 @@ export const SpriteSheetPlayer = memo(function SpriteSheetPlayer({
       cancelled = true;
       if (rafId !== null) {
         window.cancelAnimationFrame(rafId);
+      }
+      if (timerId !== null) {
+        window.clearTimeout(timerId);
       }
     };
   }, []);

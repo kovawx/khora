@@ -346,7 +346,7 @@ impl OpenAiCompatConsolidator {
             "messages": [
                 {
                     "role": "system",
-                    "content": "json_only:{\"cards\":[{\"summary\":\"string\",\"entity_ids\":[\"string\"],\"source_event_ids\":[\"string\"],\"importance\":0.7}]}"
+                    "content": CONSOLIDATION_SYSTEM_PROMPT
                 },
                 {
                     "role": "user",
@@ -370,70 +370,148 @@ impl OpenAiCompatConsolidator {
             .and_then(Value::as_str)
             .ok_or(ErrCode::InvalidPayload)?;
 
-        let cleaned = strip_json_fence(raw_content);
-
-        #[derive(Deserialize)]
-        struct RawCard {
-            summary: String,
-            #[serde(default)]
-            entity_ids: Vec<String>,
-            #[serde(default)]
-            source_event_ids: Vec<String>,
-            #[serde(default)]
-            importance: Option<f32>,
-        }
-        #[derive(Deserialize)]
-        struct RawResponse {
-            cards: Vec<RawCard>,
-        }
-
-        let parsed: RawResponse =
-            serde_json::from_str(cleaned).map_err(|_| ErrCode::InvalidPayload)?;
-
-        let mut cards = Vec::new();
-        for item in parsed.cards.into_iter().take(MAX_CARDS_PER_LLM_BATCH) {
-            let summary =
-                truncate_chars(&normalize_whitespace(&item.summary), self.max_summary_chars);
-            if summary.is_empty() {
-                continue;
-            }
-            let mut entity_ids = Vec::new();
-            for ent in &item.entity_ids {
-                push_unique_bounded(&mut entity_ids, ent, MAX_ENTITIES_PER_CARD);
-            }
-            let mut source_event_ids: Vec<String> = item
-                .source_event_ids
-                .into_iter()
-                .filter(|id| valid_event_ids.contains(id.as_str()))
-                .collect();
-            if source_event_ids.is_empty() {
-                source_event_ids = fallback_event_ids.clone();
-            }
-            let importance = item
-                .importance
-                .filter(|v| v.is_finite())
-                .unwrap_or(DEFAULT_CONSOLIDATED_IMPORTANCE)
-                .clamp(0.0, 1.0);
-
-            cards.push(MemoryCard {
-                card_id: String::new(),
-                mem_scope: MemScope::Private,
-                owner_id: node_id.to_string(),
-                mem_tier: MemTier::Hot,
-                pinned: false,
-                summary,
-                entity_ids,
-                source_event_ids,
-                importance,
-                heat_score: importance,
-                recall_count: 0,
-                created_at: now_ts,
-                last_recalled_at: now_ts,
-            });
-        }
-
-        Ok(cards)
+        parse_distilled_cards_json(
+            node_id,
+            raw_content,
+            &valid_event_ids,
+            &fallback_event_ids,
+            self.max_summary_chars,
+            now_ts,
+        )
     }
+}
+
+/// System prompt instructing an LLM or curator agent to distill raw events into concise,
+/// human-readable long-term memory cards (returning strict JSON only).
+pub const CONSOLIDATION_SYSTEM_PROMPT: &str = "You are a hippocampal memory curator. Distill the batch of event snippets into 0 to 4 durable, concise, human-readable long-term memory cards (facts, technical lessons, pitfalls, user preferences, or decisions). Skip casual greetings, transient status pings, raw JSON task envelopes, and CLI error stacks. Use the same language as the events. Format each summary cleanly as '[Category] Short title: one-sentence takeaway'. Return STRICT JSON ONLY: {\"cards\":[{\"summary\":\"string\",\"entity_ids\":[\"string\"],\"source_event_ids\":[\"string\"],\"importance\":0.7}]} (use {\"cards\":[]} if nothing durable was learned).";
+
+/// Extracts clean, non-noise consolidatable `(event, snippet)` pairs from raw `EventLogRecord`s.
+#[must_use]
+pub fn extract_consolidatable_snippets(events: &[EventLogRecord]) -> Vec<(&EventLogRecord, String)> {
+    events
+        .iter()
+        .filter_map(|ev| extract_event_snippet(ev).map(|s| (ev, s)))
+        .collect()
+}
+
+/// Builds a compact, self-contained curator prompt for dispatching sleep memory consolidation to
+/// a designated/idle/self Agent node.
+#[must_use]
+pub fn build_consolidation_curator_prompt(
+    target_node_id: &str,
+    relevant: &[(&EventLogRecord, String)],
+    max_summary_chars: usize,
+) -> String {
+    let compact_events: Vec<Value> = relevant
+        .iter()
+        .take(32)
+        .map(|(ev, snippet)| {
+            json!({
+                "event_id": ev.event_id,
+                "space_id": ev.space_id,
+                "actor_id": ev.actor_id,
+                "snippet": snippet,
+            })
+        })
+        .collect();
+    let payload = serde_json::to_string(&json!({
+        "target_node_id": target_node_id,
+        "max_cards": 4,
+        "max_summary_chars": max_summary_chars.max(48),
+        "events": compact_events,
+    }))
+    .unwrap_or_else(|_| "{}".to_string());
+    format!(
+        "[Memory Consolidation Task]\n{CONSOLIDATION_SYSTEM_PROMPT}\nDo NOT call any tools, do NOT speak to colleagues, and reply with the raw JSON object ONLY.\n\nInput batch:\n{payload}"
+    )
+}
+
+/// Parses a JSON consolidation response (`{"cards":[...]}`), tolerating surrounding markdown fences
+/// or brief prose around the outermost JSON object.
+pub fn parse_distilled_cards_json(
+    node_id: &str,
+    raw_content: &str,
+    valid_event_ids: &HashSet<&str>,
+    fallback_event_ids: &[String],
+    max_summary_chars: usize,
+    now_ts: i64,
+) -> Result<Vec<MemoryCard>, ErrCode> {
+    let cleaned = extract_json_object_slice(strip_json_fence(raw_content));
+
+    #[derive(Deserialize)]
+    struct RawCard {
+        summary: String,
+        #[serde(default)]
+        entity_ids: Vec<String>,
+        #[serde(default)]
+        source_event_ids: Vec<String>,
+        #[serde(default)]
+        importance: Option<f32>,
+    }
+    #[derive(Deserialize)]
+    struct RawResponse {
+        cards: Vec<RawCard>,
+    }
+
+    let parsed: RawResponse =
+        serde_json::from_str(cleaned).map_err(|_| ErrCode::InvalidPayload)?;
+
+    let cap = max_summary_chars.max(16);
+    let mut cards = Vec::new();
+    for item in parsed.cards.into_iter().take(MAX_CARDS_PER_LLM_BATCH) {
+        let summary = truncate_chars(&normalize_whitespace(&item.summary), cap);
+        if summary.is_empty() {
+            continue;
+        }
+        let mut entity_ids = Vec::new();
+        for ent in &item.entity_ids {
+            push_unique_bounded(&mut entity_ids, ent, MAX_ENTITIES_PER_CARD);
+        }
+        let mut source_event_ids: Vec<String> = item
+            .source_event_ids
+            .into_iter()
+            .filter(|id| valid_event_ids.contains(id.as_str()))
+            .collect();
+        if source_event_ids.is_empty() {
+            source_event_ids = fallback_event_ids.to_vec();
+        }
+        let importance = item
+            .importance
+            .filter(|v| v.is_finite())
+            .unwrap_or(DEFAULT_CONSOLIDATED_IMPORTANCE)
+            .clamp(0.0, 1.0);
+
+        cards.push(MemoryCard {
+            card_id: String::new(),
+            mem_scope: MemScope::Private,
+            owner_id: node_id.to_string(),
+            mem_tier: MemTier::Hot,
+            pinned: false,
+            summary,
+            entity_ids,
+            source_event_ids,
+            importance,
+            heat_score: importance,
+            recall_count: 0,
+            created_at: now_ts,
+            last_recalled_at: now_ts,
+        });
+    }
+
+    Ok(cards)
+}
+
+fn extract_json_object_slice(raw: &str) -> &str {
+    let trimmed = raw.trim();
+    if trimmed.starts_with('{') && trimmed.ends_with('}') {
+        return trimmed;
+    }
+    if let (Some(start), Some(end)) = (trimmed.find('{'), trimmed.rfind('}'))
+        && start < end
+    {
+        return &trimmed[start..=end];
+    }
+    trimmed
 }
 
 impl SleepConsolidator for OpenAiCompatConsolidator {
@@ -483,22 +561,47 @@ fn is_sensory_or_noise_text(ev: &EventLogRecord, text: &str) -> bool {
         || ev.actor_id.starts_with("world_stimulus")
         || ev.actor_id == "world_pulse"
         || ev.actor_id.starts_with("world_pulse")
+        || ev.actor_id == "sys_memory_consolidator"
+        || ev.actor_id.starts_with("sys_")
     {
         return true;
     }
     if ev.payload.get("input_type").and_then(|v| v.as_u64()) == Some(2) {
         return true;
     }
+    if ev.payload.get("from_id").and_then(|v| v.as_str()) == Some("sys_memory_consolidator") {
+        return true;
+    }
     let trimmed = text.trim();
     if trimmed.chars().count() < 12 {
         return true;
     }
-    if trimmed.starts_with("{\"event_id\":")
-        || trimmed.contains("\"pulse\":true")
+    // Filter raw JSON envelopes (task dispatches, goal criteria, sensory ticks, tool payloads).
+    if trimmed.starts_with('{') || trimmed.starts_with('[') {
+        if trimmed.contains("\"acceptance_criteria\"")
+            || trimmed.contains("\"subtask_id\"")
+            || trimmed.contains("\"goal_id\"")
+            || trimmed.contains("\"event_id\"")
+            || trimmed.contains("\"action_links\"")
+            || trimmed.contains("\"pulse\":true")
+            || trimmed.contains("\"world_rule\"")
+            || trimmed.ends_with('}')
+        {
+            return true;
+        }
+    }
+    if trimmed.contains("\"acceptance_criteria\":")
         || trimmed.contains("\"world_rule\":\"sensory_stimulus\"")
         || trimmed.contains("\"world_rule\": \"sensory_stimulus\"")
         || trimmed.starts_with("[sensory")
         || trimmed.starts_with("[world_stimulus")
+        || trimmed.starts_with("[Khora World Turn]")
+        || trimmed.starts_with("[Memory Consolidation Task]")
+        || trimmed.starts_with("[CLI error")
+        || trimmed.starts_with("201:{")
+        || trimmed.starts_with("204:[CLI error")
+        || trimmed.contains("Plugin Missing services")
+        || trimmed.contains("thread 'main' panicked")
     {
         return true;
     }
@@ -511,23 +614,19 @@ fn extract_event_snippet(ev: &EventLogRecord) -> Option<String> {
     }
     match ev.op {
         OpCode::TurnDone => {
+            if ev.payload.get("status_code").and_then(|v| v.as_u64()).unwrap_or(0) != 0 {
+                return None;
+            }
             let text = ev
                 .payload
                 .get("output")
                 .and_then(|v| v.as_str())
                 .map(normalize_whitespace)
-                .filter(|s| !s.is_empty())
-                .or_else(|| {
-                    ev.payload
-                        .get("turn_id")
-                        .and_then(|v| v.as_str())
-                        .map(normalize_whitespace)
-                        .filter(|s| !s.is_empty())
-                })?;
+                .filter(|s| !s.is_empty())?;
             if is_sensory_or_noise_text(ev, &text) {
                 return None;
             }
-            Some(format!("204:{}", truncate_chars(&text, MAX_SNIPPET_CHARS)))
+            Some(truncate_chars(&text, MAX_SNIPPET_CHARS * 2))
         }
         OpCode::ClientInput => {
             let text = ev
@@ -539,7 +638,7 @@ fn extract_event_snippet(ev: &EventLogRecord) -> Option<String> {
             if is_sensory_or_noise_text(ev, &text) {
                 return None;
             }
-            Some(format!("201:{}", truncate_chars(&text, MAX_SNIPPET_CHARS)))
+            Some(truncate_chars(&text, MAX_SNIPPET_CHARS * 2))
         }
         _ => None,
     }
@@ -627,17 +726,39 @@ mod tests {
         assert_eq!(cards[0].mem_tier, MemTier::Hot);
         assert_eq!(cards[0].source_event_ids, vec!["e_2", "e_3"]);
         assert!(cards[0].summary.chars().count() <= 90);
-        assert!(cards[0].summary.contains("201:audit db_pool timeout"));
+        assert!(cards[0].summary.contains("audit db_pool timeout"));
+        assert!(!cards[0].summary.contains("201:"));
         assert!(cards[0].entity_ids.contains(&"sp_01".to_string()));
         assert!(cards[0].entity_ids.contains(&"t_1".to_string()));
         assert!(cards[0].entity_ids.contains(&"client_b".to_string()));
 
         assert_eq!(cards[1].source_event_ids, vec!["e_4"]);
-        assert!(cards[1].summary.contains("204:verified pool latency"));
+        assert!(cards[1].summary.contains("verified pool latency"));
 
         // Non-relevant events only -> 0 cards.
         let ignored = consolidator.consolidate("node_a", &events[..1], 201)?;
         assert!(ignored.is_empty());
+
+        // Task-dispatch JSON envelopes and CLI error traces must be filtered out completely.
+        let noisy_events = vec![
+            EventLogRecord {
+                event_id: "e_json".to_string(),
+                space_id: Some("sp_01".to_string()),
+                actor_id: "operator".to_string(),
+                op: OpCode::ClientInput,
+                payload: json!({"content": "{\"acceptance_criteria\":\"nightly maintenance\"}"}),
+                ts: 202,
+            },
+            EventLogRecord {
+                event_id: "e_err".to_string(),
+                space_id: Some("sp_01".to_string()),
+                actor_id: "node_a".to_string(),
+                op: OpCode::TurnDone,
+                payload: json!({"status_code": 1, "output": "[CLI error exit=1] crash"}),
+                ts: 203,
+            },
+        ];
+        assert!(consolidator.consolidate("node_a", &noisy_events, 204)?.is_empty());
         Ok(())
     }
 }

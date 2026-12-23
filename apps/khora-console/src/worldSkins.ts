@@ -111,6 +111,7 @@ export interface WorldUsageNodeSummary {
   is_system_service?: boolean;
   lifecycle_state: number;
   active_model?: string | null;
+  available_models?: string[];
   model_override?: string | null;
   reasoning_effort?: number;
   window_in_tokens: number;
@@ -130,6 +131,13 @@ export interface WorldUsageNodeSummary {
   daily_turns: number;
   daily_avg_latency_ms: number;
   daily_cost_usd: number;
+  inflight_turns?: number;
+  inflight_in_tokens?: number;
+  inflight_uncached_in_tokens?: number;
+  inflight_cached_in_tokens?: number;
+  inflight_out_tokens?: number;
+  inflight_spent_tokens?: number;
+  inflight_cost_usd?: number;
   pricing_configured: boolean;
   pricing?: {
     base_in_micros_per_1m: number;
@@ -160,6 +168,7 @@ export interface WorldUsageTurnRecord {
   latency_ms: number;
   estimated_cost_usd: number;
   status_code: number;
+  unmetered_failure?: boolean;
 }
 
 export interface WorldUsageTimeseries {
@@ -172,6 +181,9 @@ export interface WorldUsageTimeseries {
   window_start_ts: number;
   window_end_ts: number;
   totals: UsageBucketMetrics & {
+    inflight_turns?: number;
+    inflight_spent_tokens?: number;
+    inflight_cost_usd?: number;
     exhausted_nodes_count: number;
     overridden_nodes_count: number;
   };

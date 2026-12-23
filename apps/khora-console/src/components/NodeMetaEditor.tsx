@@ -735,36 +735,48 @@ export function NodeMetaEditor(props: NodeMetaEditorProps) {
           </label>
 
           <label className="field-label runtime-field">
-            <span>指定模型覆盖（可选，点击下方快捷切换）</span>
+            <span>指定模型覆盖（可选，点击 Agent 上报的模型快捷切换）</span>
             <input
               type="text"
               className="input mono"
               value={modelOverride}
               onChange={(e) => setModelOverride(e.target.value)}
-              placeholder="留空沿用节点默认，如 gpt-6.3-astra / gemini-4-neon-high / deepseek-flash"
+              placeholder="留空沿用节点默认，或输入该 Agent 支持的模型 ID"
             />
-            <div className="runtime-hint-chips">
-              <span className="runtime-hint-prefix">常用模型：</span>
-              {[
-                'gpt-6.3-astra',
-                'gemini-4-neon-high',
-                'gemini-4-neon-xhigh',
-                'gemini-4-neon-medium',
-                'claude-opus-5-5-high',
-                'deepseek-flash',
-                'deepseek-chat',
-                'deepseek-reasoner',
-              ].map((m) => (
-                <button
-                  key={m}
-                  type="button"
-                  className={`runtime-hint-chip mono ${modelOverride.trim() === m ? 'active' : ''}`}
-                  onClick={() => setModelOverride(modelOverride.trim() === m ? '' : m)}
-                >
-                  {m}
-                </button>
-              ))}
-            </div>
+            {(() => {
+              const reported = Array.from(
+                new Set(
+                  [
+                    ...(node.runtime_control?.available_models ?? []),
+                    ...(node.runtime_control?.active_model ? [node.runtime_control.active_model] : []),
+                  ]
+                    .map((s) => s.trim())
+                    .filter(Boolean),
+                ),
+              );
+              if (reported.length === 0) {
+                return (
+                  <span className="runtime-field-hint">
+                    该节点暂未上报可用模型列表，可直接输入模型 ID（支持由 Agent 通过 runtime-info 上报 available_models）。
+                  </span>
+                );
+              }
+              return (
+                <div className="runtime-hint-chips">
+                  <span className="runtime-hint-prefix">Agent 上报模型（{reported.length}）：</span>
+                  {reported.map((m) => (
+                    <button
+                      key={m}
+                      type="button"
+                      className={`runtime-hint-chip mono ${modelOverride.trim() === m ? 'active' : ''}`}
+                      onClick={() => setModelOverride(modelOverride.trim() === m ? '' : m)}
+                    >
+                      {m}
+                    </button>
+                  ))}
+                </div>
+              );
+            })()}
           </label>
 
           <label className="field-label runtime-field">

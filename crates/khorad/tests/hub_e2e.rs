@@ -342,6 +342,7 @@ async fn loop_a_three_machine_flow_end_to_end() -> TestResult {
             turn_id: dispatched_turn_id.clone(),
             phase_code: PhaseCode::Reasoning,
             delta: "step_1".to_string(),
+            usage: None,
         },
     )
     .await?;

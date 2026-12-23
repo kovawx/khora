@@ -138,6 +138,8 @@ pub struct TurnChunkPayload {
     pub turn_id: String,
     pub phase_code: PhaseCode,
     pub delta: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub usage: Option<UsageStats>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

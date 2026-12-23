@@ -1092,6 +1092,7 @@ where
                                                 turn_id,
                                                 phase_code,
                                                 delta,
+                                                usage: None,
                                             },
                                         )
                                         .await?;
@@ -1404,6 +1405,7 @@ where
                         turn_id,
                         phase_code,
                         delta,
+                        usage: None,
                     },
                 )
                 .await?;

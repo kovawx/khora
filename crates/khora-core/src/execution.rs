@@ -313,7 +313,7 @@ impl Default for StallPolicyConfig {
     fn default() -> Self {
         Self {
             post_command_stall_sec: 180,
-            generic_stall_alert_sec: 1_800,
+            generic_stall_alert_sec: 600,
             telemetry_stale_sec: 120,
             wake_grace_sec: 120,
             max_recovery_attempts_per_turn: 2,
@@ -2667,7 +2667,18 @@ fn classify_turn_inner(
             || cmd_label
                 .as_deref()
                 .is_some_and(|l| classify_command_label(l) == ExecutionActivityKind::BuildTesting);
-        if is_build {
+        let child_silence_cap = if is_build {
+            generic_stall_i64.saturating_mul(6).max(3_600)
+        } else {
+            generic_stall_i64.saturating_mul(2).max(1_200)
+        };
+        if silence_sec >= child_silence_cap {
+            (
+                ExecutionActivityKind::TrulyStalled,
+                false,
+                ExecutionRuleCode::LongSilenceInsufficientEvidence,
+            )
+        } else if is_build {
             (
                 ExecutionActivityKind::BuildTesting,
                 false,
@@ -2680,7 +2691,14 @@ fn classify_turn_inner(
                 ExecutionRuleCode::ActiveCommandChildProcess,
             )
         }
-    } else if active_report_supersedes_zero_children {
+    } else if active_report_supersedes_zero_children
+        && silence_sec
+            < if matches!(reported_activity, Some(ExecutionActivityKind::BuildTesting)) {
+                generic_stall_i64.saturating_mul(3).max(1_800)
+            } else {
+                generic_stall_i64
+            }
+    {
         // A newer (or concurrent) partial active-execution report supersedes an older 0-child
         // observation; wait for a strictly newer unambiguous process snapshot.
         match reported_activity {

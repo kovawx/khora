@@ -266,6 +266,7 @@ async fn khora_client_sdk_handles_turn_stream_metric_delta_and_approval_e2e() ->
             turn_id: turn_id_1.clone(),
             phase_code: PhaseCode::OutputDelta,
             delta: "sdk_chunk".to_string(),
+            usage: None,
         },
     )
     .await?;

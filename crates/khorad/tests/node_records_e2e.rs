@@ -234,6 +234,7 @@ async fn get_node_records_returns_persisted_turn_done_phases_with_ops_filter_and
                 turn_id: turn_id.clone(),
                 phase_code,
                 delta: delta.to_string(),
+                usage: None,
             },
         )
         .await?;

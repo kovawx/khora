@@ -1404,6 +1404,17 @@ impl HubState {
         Ok(outcome)
     }
 
+    /// Sweeps unconsolidated memory batches for Agent-based consolidation strategies
+    /// (`DesignatedAgent`, `IdleAgent`, `SelfAgent`) and dispatches turns to idle curators.
+    pub fn sweep_pending_memory_consolidations(&self, now_ts: i64) -> Result<usize, ErrCode> {
+        let dispatches = self.engine.sweep_pending_memory_consolidations(now_ts)?;
+        let count = dispatches.len();
+        if count > 0 {
+            self.forward_handoffs(&dispatches);
+        }
+        Ok(count)
+    }
+
     /// Returns the shared wake handle for hot-reloading pluggable channel drivers.
     #[must_use]
     pub fn channels_reload_notify(&self) -> Arc<tokio::sync::Notify> {

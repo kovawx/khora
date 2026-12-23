@@ -7,8 +7,10 @@ pub mod recall;
 pub mod sqlite;
 
 pub use consolidation::{
-    ConsolidatorConfig, DEFAULT_CONSOLIDATOR_TIMEOUT_MS, OpenAiCompatConsolidator,
-    RuleConsolidator, SleepConsolidator, normalize_consolidator_url,
+    CONSOLIDATION_SYSTEM_PROMPT, ConsolidatorConfig, DEFAULT_CONSOLIDATOR_TIMEOUT_MS,
+    OpenAiCompatConsolidator, RuleConsolidator, SleepConsolidator,
+    build_consolidation_curator_prompt, extract_consolidatable_snippets,
+    normalize_consolidator_url, parse_distilled_cards_json,
 };
 pub use embeddings::{
     DEFAULT_EMBEDDING_TIMEOUT_MS, EmbedderConfig, EmbeddingProvider, OpenAiCompatEmbedder,
@@ -17,11 +19,11 @@ pub use embeddings::{
 pub use recall::{
     RecallContext, cosine_similarity, estimate_card_tokens, estimate_tokens,
     rank_and_truncate_associative, rank_and_truncate_associative_with_vectors,
-    rank_and_truncate_hippocampal,
+    rank_and_truncate_hippocampal, rank_and_truncate_hippocampal_with_limits,
 };
 pub use sqlite::{
-    NamespaceStorageStat, SqliteMemoryStore, StoragePruneReport, StorageRetentionPolicy,
-    StorageStats, TurnUsageRecord,
+    MemorySynapseRecord, NamespaceStorageStat, SqliteMemoryStore, StoragePruneReport,
+    StorageRetentionPolicy, StorageStats, TurnUsageRecord,
 };
 
 use khora_proto::{ErrCode, MemScope, MemTier, MemoryCard, OffboardMemPolicy};

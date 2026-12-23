@@ -94,6 +94,8 @@ pub struct RuntimeControl {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_model: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cli_extra_args: Vec<String>,
 }
 

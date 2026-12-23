@@ -2283,18 +2283,37 @@ export function ShelterSanctuary({
     }
   }, [activeNodes, actorAssignments, bounds]);
 
-  // 60 FPS requestAnimationFrame loop: updates DOM transforms ONLY when coordinates change
-  // and suspends automatically when the browser tab is hidden (eliminates idle GPU/CPU burn).
+  // Adaptive 60 FPS / idle-sleep motion loop: runs at 60fps ONLY when an actor or elevator is
+  // actively moving/dragging, and throttles to ~6Hz when everyone is stationary (eliminates idle GPU/CPU burn).
   useEffect(() => {
     let rafId = 0;
+    let idleTimerId: number | null = null;
+    let cancelled = false;
     let prevTs = performance.now();
     const lastActorTransform = new Map<string, string>();
     let lastCabinTransform = '';
 
+    const scheduleStep = (active: boolean) => {
+      if (cancelled) return;
+      if (active) {
+        rafId = window.requestAnimationFrame(step);
+      } else {
+        idleTimerId = window.setTimeout(() => {
+          idleTimerId = null;
+          if (!cancelled) {
+            prevTs = performance.now();
+            rafId = window.requestAnimationFrame(step);
+          }
+        }, 160);
+      }
+    };
+
     const step = (now: number) => {
+      rafId = 0;
+      if (cancelled) return;
       if (typeof document !== 'undefined' && document.hidden) {
         prevTs = now;
-        rafId = window.requestAnimationFrame(step);
+        scheduleStep(false);
         return;
       }
       const dtMs = Math.min(48, Math.max(0, now - prevTs));
@@ -2302,12 +2321,14 @@ export function ShelterSanctuary({
       prevTs = now;
 
       let displayChanged = false;
+      let anyActiveMotion = Boolean(dragRef.current?.isDragging);
       const changedSnapshots: Record<string, ActorMotionDisplay> = {};
 
       let elevatorTargetGroundY: number | null = null;
       let elevatorRiderFloorLabel: string | null = null;
 
       for (const [nodeId, m] of motionMapRef.current.entries()) {
+        if (m.waypoints.length > 0) anyActiveMotion = true;
         const isBeingDragged =
           dragRef.current?.isDragging && dragRef.current.nodeId === nodeId;
 
@@ -2426,6 +2447,7 @@ export function ShelterSanctuary({
       let nextCabinY = curCabinY;
       let dirSymbol = '●';
       if (Math.abs(cabinDiff) > 0.6) {
+        anyActiveMotion = true;
         const cabinStep = Math.min(Math.abs(cabinDiff), ELEVATOR_SPEED_PX * 1.15 * dtSec);
         nextCabinY = curCabinY + Math.sign(cabinDiff) * cabinStep;
         dirSymbol = cabinDiff < 0 ? '▲' : '▼';
@@ -2467,12 +2489,14 @@ export function ShelterSanctuary({
         setMotionDisplayMap((prev) => ({ ...prev, ...changedSnapshots }));
       }
 
-      rafId = window.requestAnimationFrame(step);
+      scheduleStep(anyActiveMotion || displayChanged);
     };
 
     rafId = window.requestAnimationFrame(step);
     return () => {
-      window.cancelAnimationFrame(rafId);
+      cancelled = true;
+      if (rafId) window.cancelAnimationFrame(rafId);
+      if (idleTimerId !== null) window.clearTimeout(idleTimerId);
     };
   }, [bounds, checkSpatialOcclusionForMover]);
 

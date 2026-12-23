@@ -282,7 +282,7 @@ async fn mcp_six_tool_live_loop_and_auth_isolation() -> TestResult {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .ok_or("tools_not_array")?;
-    assert_eq!(tools.len(), 37);
+    assert_eq!(tools.len(), 38);
     let tool_names: Vec<&str> = tools
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str))
@@ -298,6 +298,7 @@ async fn mcp_six_tool_live_loop_and_auth_isolation() -> TestResult {
         "khora_skill_search",
         "khora_subtask_claim",
         "khora_subtask_progress",
+        "khora_subtask_handoff",
         "khora_artifact_put",
         "khora_artifact_get",
         "khora_artifact_list",
