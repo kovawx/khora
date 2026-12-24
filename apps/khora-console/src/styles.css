@@ -1142,7 +1142,9 @@ textarea {
 .drawer-body {
   flex: 1;
   min-height: 0;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   padding: 14px;
   display: flex;
   flex-direction: column;
@@ -1154,34 +1156,33 @@ textarea {
   flex-direction: column;
   height: 100%;
   min-height: 0;
+  min-width: 0;
+  max-width: 100%;
   gap: 10px;
 }
 
 .node-switcher-row {
   display: flex;
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: none;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 5px;
   flex-shrink: 0;
-  padding-bottom: 2px;
-}
-.node-switcher-row::-webkit-scrollbar {
-  display: none;
+  max-width: 100%;
 }
 
 .node-chip {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  padding: 4px 10px;
+  gap: 5px;
+  padding: 3px 9px;
   border-radius: 999px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   color: var(--text-secondary);
   font-size: 11.5px;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: all 0.14s ease;
 }
@@ -1268,6 +1269,7 @@ textarea {
 
 .chat-bubble {
   max-width: 92%;
+  min-width: 0;
   padding: 9px 12px;
   border-radius: 11px;
   border: 1px solid var(--border-subtle);
@@ -1275,6 +1277,7 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 6px;
+  overflow-wrap: anywhere;
 }
 
 .chat-bubble.user {
@@ -1722,6 +1725,9 @@ textarea {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
 }
 
 .card-header {
@@ -1869,6 +1875,10 @@ textarea {
   font-size: 11px;
   font-weight: 600;
   white-space: nowrap;
+  max-width: 100%;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .tone-neutral,
@@ -3268,6 +3278,9 @@ textarea {
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
   flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow: hidden;
 }
 
 .chat-node-hero-head {
@@ -3275,6 +3288,7 @@ textarea {
   align-items: center;
   gap: 10px;
   min-width: 0;
+  max-width: 100%;
 }
 
 .chat-node-hero-actions {
@@ -3314,11 +3328,12 @@ textarea {
   display: flex;
   align-items: center;
   gap: 5px;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   font-size: 10.5px;
   color: var(--text-muted);
   min-width: 0;
   max-width: 100%;
+  overflow: hidden;
 }
 
 .chat-node-hero-id {
@@ -3326,7 +3341,7 @@ textarea {
 }
 
 .chat-node-hero-pack {
-  flex: 1;
+  flex: 1 1 0;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -5879,6 +5894,9 @@ textarea {
   flex-direction: column;
   flex: 1;
   min-height: 0;
+  min-width: 0;
+  max-width: 100%;
+  overflow-x: hidden;
   gap: 10px;
 }
 
@@ -6026,35 +6044,31 @@ textarea {
   flex-direction: column;
   gap: 7px;
   flex-shrink: 0;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .records-filter-row {
   display: flex;
-  flex-wrap: nowrap;
-  overflow-x: auto;
-  scrollbar-width: none;
+  flex-wrap: wrap;
+  align-items: center;
   gap: 5px;
-  padding-bottom: 2px;
-}
-.records-filter-row::-webkit-scrollbar {
-  display: none;
-}
-.records-filter-pill {
-  flex-shrink: 0;
-  white-space: nowrap;
+  max-width: 100%;
 }
 
 .records-filter-pill {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
-  padding: 4px 8px;
+  gap: 4px;
+  padding: 3px 7px;
   border-radius: 999px;
   border: 1px solid var(--border-subtle);
   background: var(--bg-surface);
   color: var(--text-secondary);
-  font-size: 11px;
+  font-size: 10.5px;
   font-weight: 600;
+  white-space: nowrap;
+  flex-shrink: 0;
   cursor: pointer;
   transition: all 0.14s ease;
 }
@@ -6082,6 +6096,8 @@ textarea {
   display: flex;
   align-items: center;
   gap: 6px;
+  min-width: 0;
+  max-width: 100%;
 }
 
 .records-search-wrap {
@@ -6153,7 +6169,9 @@ textarea {
 .records-feed {
   flex: 1;
   min-height: 180px;
+  min-width: 0;
   overflow-y: auto;
+  overflow-x: hidden;
   display: flex;
   flex-direction: column;
   gap: 9px;
@@ -6237,6 +6255,10 @@ textarea {
   border-radius: 12px;
   background: var(--bg-surface);
   border: 1px solid var(--border-subtle);
+  min-width: 0;
+  max-width: 100%;
+  overflow-wrap: anywhere;
+  word-break: break-word;
   transition: border-color 0.15s ease;
 }
 
@@ -6563,6 +6585,10 @@ textarea {
   padding: 1px 7px;
   border-radius: 999px;
   background: var(--bg-input);
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   border: 1px solid var(--border-subtle);
   color: var(--text-secondary);
 }

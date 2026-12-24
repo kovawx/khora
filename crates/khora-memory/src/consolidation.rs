@@ -383,7 +383,7 @@ impl OpenAiCompatConsolidator {
 
 /// System prompt instructing an LLM or curator agent to distill raw events into concise,
 /// human-readable long-term memory cards (returning strict JSON only).
-pub const CONSOLIDATION_SYSTEM_PROMPT: &str = "You are a hippocampal memory curator. Distill the batch of event snippets into 0 to 4 durable, concise, human-readable long-term memory cards (facts, technical lessons, pitfalls, user preferences, or decisions). Skip casual greetings, transient status pings, raw JSON task envelopes, and CLI error stacks. Use the same language as the events. Format each summary cleanly as '[Category] Short title: one-sentence takeaway'. Return STRICT JSON ONLY: {\"cards\":[{\"summary\":\"string\",\"entity_ids\":[\"string\"],\"source_event_ids\":[\"string\"],\"importance\":0.7}]} (use {\"cards\":[]} if nothing durable was learned).";
+pub const CONSOLIDATION_SYSTEM_PROMPT: &str = "You are a strict hippocampal long-term memory curator. Distill the batch of event snippets into 0 to 3 durable, high-signal, human-readable long-term memory cards: ONLY lasting user preferences, environment/host facts, architectural principles, stable collaboration/ops rules, or reusable technical lessons/pitfalls. STRICTLY SKIP and NEVER store: ephemeral task/ticket progress, single-round verification/review checklists, one-off commit SHAs or temporary branch/tag snapshots, node version upgrade logs, transient status pings, casual greetings, raw JSON envelopes, or CLI error stacks. Compare carefully against `existing_memories`: if the same rule, workflow, preference, or lesson is already captured (even with different wording or category prefix), DO NOT emit a duplicate card — skip it! Prefer returning {\"cards\":[]} when nothing genuinely new and durable was learned. Use the same language as the events. Format each summary cleanly as '[Category] Short title: one-sentence takeaway'. Return STRICT JSON ONLY: {\"cards\":[{\"summary\":\"string\",\"entity_ids\":[\"string\"],\"source_event_ids\":[\"string\"],\"importance\":0.7}]}.";
 
 /// Extracts clean, non-noise consolidatable `(event, snippet)` pairs from raw `EventLogRecord`s.
 #[must_use]
@@ -395,11 +395,13 @@ pub fn extract_consolidatable_snippets(events: &[EventLogRecord]) -> Vec<(&Event
 }
 
 /// Builds a compact, self-contained curator prompt for dispatching sleep memory consolidation to
-/// a designated/idle/self Agent node.
+/// a designated/idle/self Agent node, including concise `existing_summaries` so the curator never
+/// re-emits semantically duplicate cards.
 #[must_use]
 pub fn build_consolidation_curator_prompt(
     target_node_id: &str,
     relevant: &[(&EventLogRecord, String)],
+    existing_summaries: &[String],
     max_summary_chars: usize,
 ) -> String {
     let compact_events: Vec<Value> = relevant
@@ -414,10 +416,17 @@ pub fn build_consolidation_curator_prompt(
             })
         })
         .collect();
+    let compact_existing: Vec<String> = existing_summaries
+        .iter()
+        .map(|s| truncate_chars(s.trim(), 100))
+        .filter(|s| !s.is_empty())
+        .take(24)
+        .collect();
     let payload = serde_json::to_string(&json!({
         "target_node_id": target_node_id,
-        "max_cards": 4,
+        "max_cards": 3,
         "max_summary_chars": max_summary_chars.max(48),
+        "existing_memories": compact_existing,
         "events": compact_events,
     }))
     .unwrap_or_else(|_| "{}".to_string());
@@ -577,20 +586,19 @@ fn is_sensory_or_noise_text(ev: &EventLogRecord, text: &str) -> bool {
         return true;
     }
     // Filter raw JSON envelopes (task dispatches, goal criteria, sensory ticks, tool payloads).
-    if trimmed.starts_with('{') || trimmed.starts_with('[') {
-        if trimmed.contains("\"acceptance_criteria\"")
+    if (trimmed.starts_with('{') || trimmed.starts_with('['))
+        && (trimmed.contains("\"acceptance_criteria\"")
             || trimmed.contains("\"subtask_id\"")
             || trimmed.contains("\"goal_id\"")
             || trimmed.contains("\"event_id\"")
             || trimmed.contains("\"action_links\"")
             || trimmed.contains("\"pulse\":true")
             || trimmed.contains("\"world_rule\"")
-            || trimmed.ends_with('}')
-        {
-            return true;
-        }
+            || trimmed.ends_with('}'))
+    {
+        return true;
     }
-    if trimmed.contains("\"acceptance_criteria\":")
+    trimmed.contains("\"acceptance_criteria\":")
         || trimmed.contains("\"world_rule\":\"sensory_stimulus\"")
         || trimmed.contains("\"world_rule\": \"sensory_stimulus\"")
         || trimmed.starts_with("[sensory")
@@ -602,10 +610,6 @@ fn is_sensory_or_noise_text(ev: &EventLogRecord, text: &str) -> bool {
         || trimmed.starts_with("204:[CLI error")
         || trimmed.contains("Plugin Missing services")
         || trimmed.contains("thread 'main' panicked")
-    {
-        return true;
-    }
-    false
 }
 
 fn extract_event_snippet(ev: &EventLogRecord) -> Option<String> {
@@ -760,5 +764,26 @@ mod tests {
         ];
         assert!(consolidator.consolidate("node_a", &noisy_events, 204)?.is_empty());
         Ok(())
+    }
+
+    #[test]
+    fn curator_prompt_embeds_existing_memories_and_forbids_ephemeral_logs() {
+        let ev = EventLogRecord {
+            event_id: "e_10".to_string(),
+            space_id: Some("sp_dev".to_string()),
+            actor_id: "n_codex".to_string(),
+            op: OpCode::TurnDone,
+            payload: json!({"output": "Always reuse existing target/ cache before running cargo test."}),
+            ts: 300,
+        };
+        let relevant = vec![(&ev, "Always reuse existing target/ cache".to_string())];
+        let existing = vec![
+            "[Ops] Observer check: run read-only 6h analysis on ~/.znet-observer/".to_string(),
+        ];
+        let prompt = build_consolidation_curator_prompt("n_codex", &relevant, &existing, 240);
+        assert!(prompt.contains("\"existing_memories\""));
+        assert!(prompt.contains("~/.znet-observer/"));
+        assert!(prompt.contains("one-off commit SHAs"));
+        assert!(prompt.contains("DO NOT emit a duplicate card"));
     }
 }

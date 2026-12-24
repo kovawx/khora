@@ -1371,6 +1371,9 @@ pub async fn send_dingtalk_proactive_markdown(
         let snippet: String = resp_text.trim().chars().take(180).collect();
         return make_err(Some(code), format!("dingtalk_api_{code}: {snippet}"));
     }
+    if let Err(err) = check_dingtalk_send_response_body(&resp_text) {
+        return make_err(Some(code), err);
+    }
     crate::webhooks::WebhookDeliveryResult {
         id: endpoint.id.clone(),
         label: endpoint.label.clone(),
@@ -1379,6 +1382,59 @@ pub async fn send_dingtalk_proactive_markdown(
         latency_ms: u64::try_from(started.elapsed().as_millis()).unwrap_or(0),
         error: None,
     }
+}
+
+/// Inspects DingTalk OpenAPI send response bodies (which return HTTP 200 even when
+/// recipients are rate-limited, invalid, or filtered) so silent drops surface as errors.
+fn check_dingtalk_send_response_body(resp_text: &str) -> Result<(), String> {
+    let trimmed = resp_text.trim();
+    if trimmed.is_empty() {
+        return Ok(());
+    }
+    let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
+        return Ok(());
+    };
+    if let Some(errcode) = val.get("errcode").and_then(Value::as_i64)
+        && errcode != 0
+    {
+        let errmsg = val
+            .get("errmsg")
+            .and_then(Value::as_str)
+            .unwrap_or("unknown");
+        return Err(format!("dingtalk_errcode_{errcode}: {errmsg}"));
+    }
+    let collect_ids = |field: &str| -> Vec<String> {
+        val.get(field)
+            .and_then(Value::as_array)
+            .map(|arr| {
+                arr.iter()
+                    .filter_map(|item| {
+                        item.as_str()
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(str::to_string)
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let flow_controlled = collect_ids("flowControlledStaffIdList");
+    let invalid_staff = collect_ids("invalidStaffIdList");
+    let filtered_staff = collect_ids("filteredStaffIdList");
+    if !flow_controlled.is_empty() || !invalid_staff.is_empty() || !filtered_staff.is_empty() {
+        let mut reasons = Vec::new();
+        if !flow_controlled.is_empty() {
+            reasons.push(format!("flowControlled=[{}]", flow_controlled.join(",")));
+        }
+        if !invalid_staff.is_empty() {
+            reasons.push(format!("invalid=[{}]", invalid_staff.join(",")));
+        }
+        if !filtered_staff.is_empty() {
+            reasons.push(format!("filtered=[{}]", filtered_staff.join(",")));
+        }
+        return Err(format!("dingtalk_delivery_rejected: {}", reasons.join("; ")));
+    }
+    Ok(())
 }
 
 async fn send_dingtalk_openapi_markdown(
@@ -1430,6 +1486,7 @@ async fn send_dingtalk_openapi_markdown(
         let snippet: String = text.trim().chars().take(160).collect();
         return Err(format!("openapi_send_http_{code}: {snippet}"));
     }
+    check_dingtalk_send_response_body(&text)?;
     let key = serde_json::from_str::<Value>(&text).ok().and_then(|v| {
         v.get("processQueryKey")
             .and_then(Value::as_str)
@@ -1542,5 +1599,32 @@ mod tests {
             Some("Service upgraded to v0.2.0 on host-a")
         );
         assert_eq!(ex.text, "please check nginx too");
+    }
+
+    #[test]
+    fn check_dingtalk_send_response_body_flags_flow_control_and_invalid_staff() {
+        assert!(
+            check_dingtalk_send_response_body(
+                r#"{"processQueryKey":"pqk_123","invalidStaffIdList":[],"flowControlledStaffIdList":[]}"#
+            )
+            .is_ok()
+        );
+        let flow_err = check_dingtalk_send_response_body(
+            r#"{"processQueryKey":"pqk_124","flowControlledStaffIdList":["staff_1"]}"#,
+        );
+        assert!(flow_err.is_err());
+        assert!(
+            flow_err
+                .err()
+                .unwrap_or_default()
+                .contains("flowControlled=[staff_1]")
+        );
+        let invalid_err = check_dingtalk_send_response_body(
+            r#"{"invalidStaffIdList":["bad_u"],"filteredStaffIdList":["muted_u"]}"#,
+        );
+        assert!(invalid_err.is_err());
+        let msg = invalid_err.err().unwrap_or_default();
+        assert!(msg.contains("invalid=[bad_u]"));
+        assert!(msg.contains("filtered=[muted_u]"));
     }
 }

@@ -6,7 +6,7 @@
 pub mod sync;
 pub mod upgrade;
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::env;
 use std::fmt;
 use std::future::Future;
@@ -32,7 +32,7 @@ use serde::Serialize;
 use serde_json::{Map, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::process::Command;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::mpsc;
 use tokio::time::{Interval, MissedTickBehavior, timeout};
 use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest;
@@ -1124,7 +1124,6 @@ pub fn parse_available_models_output(raw: &str) -> Vec<String> {
             .split('\t')
             .next()
             .unwrap_or(cleaned)
-            .trim()
             .split_whitespace()
             .next()
             .unwrap_or("");
@@ -1915,6 +1914,127 @@ fn terminate_process_tree(pid: u32) {
         .status();
 }
 
+/// Counts all descendant processes (children, grandchildren, ...) of `root_pid`
+/// from a flat list of `(pid, ppid)` pairs, safely guarding against cycles.
+fn count_descendants_from_pid_ppid_pairs(root_pid: u32, pairs: &[(u32, u32)]) -> usize {
+    let mut children_by_ppid: HashMap<u32, Vec<u32>> = HashMap::new();
+    for &(pid, ppid) in pairs {
+        if pid != 0 && pid != ppid {
+            children_by_ppid.entry(ppid).or_default().push(pid);
+        }
+    }
+    let mut visited: HashSet<u32> = HashSet::new();
+    visited.insert(root_pid);
+    let mut queue: VecDeque<u32> = VecDeque::new();
+    queue.push_back(root_pid);
+    let mut count = 0usize;
+    while let Some(cur) = queue.pop_front() {
+        if let Some(children) = children_by_ppid.get(&cur) {
+            for &child_pid in children {
+                if visited.insert(child_pid) {
+                    count = count.saturating_add(1);
+                    queue.push_back(child_pid);
+                }
+            }
+        }
+    }
+    count
+}
+
+#[cfg(target_os = "linux")]
+async fn count_descendant_processes(root_pid: u32) -> usize {
+    tokio::task::spawn_blocking(move || {
+        let Ok(entries) = std::fs::read_dir("/proc") else {
+            return 0;
+        };
+        let mut pairs: Vec<(u32, u32)> = Vec::new();
+        for entry in entries.flatten() {
+            let Some(name) = entry.file_name().to_str().map(str::to_string) else {
+                continue;
+            };
+            let Ok(pid) = name.parse::<u32>() else {
+                continue;
+            };
+            let stat_path = entry.path().join("stat");
+            let Ok(stat) = std::fs::read_to_string(stat_path) else {
+                continue;
+            };
+            let Some(rparen) = stat.rfind(')') else {
+                continue;
+            };
+            let after = stat.get(rparen.saturating_add(1)..).unwrap_or("");
+            let mut fields = after.split_whitespace();
+            let _state = fields.next();
+            if let Some(ppid_str) = fields.next()
+                && let Ok(ppid) = ppid_str.parse::<u32>()
+            {
+                pairs.push((pid, ppid));
+            }
+        }
+        count_descendants_from_pid_ppid_pairs(root_pid, &pairs)
+    })
+    .await
+    .unwrap_or(0)
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+async fn count_descendant_processes(root_pid: u32) -> usize {
+    let output = match timeout(
+        Duration::from_secs(5),
+        Command::new("ps")
+            .args(["-axo", "pid=,ppid="])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await
+    {
+        Ok(Ok(out)) if out.status.success() => out,
+        _ => return 0,
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut pairs = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(p), Some(pp)) = (parts.next(), parts.next())
+            && let (Ok(pid), Ok(ppid)) = (p.parse::<u32>(), pp.parse::<u32>())
+        {
+            pairs.push((pid, ppid));
+        }
+    }
+    count_descendants_from_pid_ppid_pairs(root_pid, &pairs)
+}
+
+#[cfg(windows)]
+async fn count_descendant_processes(root_pid: u32) -> usize {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    let mut cmd = Command::new("powershell");
+    cmd.args([
+        "-NoProfile",
+        "-NonInteractive",
+        "-Command",
+        "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId)\" }",
+    ])
+    .creation_flags(CREATE_NO_WINDOW)
+    .stdin(Stdio::null())
+    .stderr(Stdio::null());
+    let output = match timeout(Duration::from_secs(5), cmd.output()).await {
+        Ok(Ok(out)) if out.status.success() => out,
+        _ => return 0,
+    };
+    let text = String::from_utf8_lossy(&output.stdout);
+    let mut pairs = Vec::new();
+    for line in text.lines() {
+        let mut parts = line.split_whitespace();
+        if let (Some(p), Some(pp)) = (parts.next(), parts.next())
+            && let (Ok(pid), Ok(ppid)) = (p.parse::<u32>(), pp.parse::<u32>())
+        {
+            pairs.push((pid, ppid));
+        }
+    }
+    count_descendants_from_pid_ppid_pairs(root_pid, &pairs)
+}
+
 #[cfg(not(any(unix, windows)))]
 fn terminate_process_tree(_pid: u32) {}
 
@@ -2123,25 +2243,65 @@ impl ExternalBackend for SubprocessBackend {
             let mut usage_acc = StreamUsageAccumulator::default();
             let mut reported_model: Option<String> = None;
             let mut stream_idle_timed_out_sec: Option<u64> = None;
+            let mut timed_out_with_active_children = false;
             let idle_timeout_sec: u64 = env::var("KHORA_STREAM_IDLE_TIMEOUT_SEC")
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .unwrap_or(600);
+            let build_max_silent_sec: u64 = env::var("KHORA_BUILD_MAX_SILENT_SEC")
+                .ok()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(3600)
+                .max(idle_timeout_sec);
+            let child_pid = child.id();
             if let Some(stdout) = child.stdout.take() {
                 let mut lines = BufReader::new(stdout).lines();
-                loop {
+                let probe_step_sec = idle_timeout_sec.clamp(1, 60);
+                'stdout_loop: loop {
                     let next_res = if idle_timeout_sec > 0 {
-                        match tokio::time::timeout(
-                            Duration::from_secs(idle_timeout_sec),
-                            lines.next_line(),
-                        )
-                        .await
-                        {
-                            Ok(r) => r?,
-                            Err(_) => {
-                                stream_idle_timed_out_sec = Some(idle_timeout_sec);
-                                let _ = child.start_kill();
-                                break;
+                        let mut no_child_silent_sec: u64 = 0;
+                        let mut total_silent_sec: u64 = 0;
+                        loop {
+                            match tokio::time::timeout(
+                                Duration::from_secs(probe_step_sec),
+                                lines.next_line(),
+                            )
+                            .await
+                            {
+                                Ok(r) => break r?,
+                                Err(_) => {
+                                    total_silent_sec =
+                                        total_silent_sec.saturating_add(probe_step_sec);
+                                    let descendants = match child_pid {
+                                        Some(pid) => count_descendant_processes(pid).await,
+                                        None => 0,
+                                    };
+                                    if descendants > 0 && total_silent_sec < build_max_silent_sec {
+                                        // Child build/test subprocesses (cargo/rustc/go/npm/etc.)
+                                        // are actively running: keep the turn alive and refresh
+                                        // Hub activity without spamming output text.
+                                        no_child_silent_sec = 0;
+                                        let _ = chunk_tx.send(BackendChunk {
+                                            phase_code: PhaseCode::ToolExec,
+                                            delta: String::new(),
+                                            usage: None,
+                                        });
+                                        continue;
+                                    }
+                                    no_child_silent_sec =
+                                        no_child_silent_sec.saturating_add(probe_step_sec);
+                                    if total_silent_sec >= build_max_silent_sec
+                                        || no_child_silent_sec >= idle_timeout_sec
+                                    {
+                                        stream_idle_timed_out_sec = Some(total_silent_sec);
+                                        timed_out_with_active_children = descendants > 0;
+                                        if let Some(pid) = child_pid {
+                                            terminate_process_tree(pid);
+                                        }
+                                        let _ = child.start_kill();
+                                        break 'stdout_loop;
+                                    }
+                                }
                             }
                         }
                     } else {
@@ -2234,9 +2394,15 @@ impl ExternalBackend for SubprocessBackend {
                 output_lines.concat()
             };
             if let Some(timeout_s) = stream_idle_timed_out_sec {
-                let note = format!(
-                    "[stream_idle_timeout] Subprocess produced no output for {timeout_s}s (possible network hang); terminated cleanly for recovery."
-                );
+                let note = if timed_out_with_active_children {
+                    format!(
+                        "[stream_idle_timeout] Subprocess exceeded silent build ceiling ({timeout_s}s) while child processes remained active; terminated cleanly for recovery."
+                    )
+                } else {
+                    format!(
+                        "[stream_idle_timeout] Subprocess produced no output for {timeout_s}s with no active child processes (possible network hang); terminated cleanly for recovery."
+                    )
+                };
                 if output.trim().is_empty() {
                     output = note.clone();
                 } else {
@@ -2377,6 +2543,16 @@ impl SubprocessBackend {
                     prompt_text.push('\n');
                 }
                 prompt_text.push('\n');
+            }
+            if let Some(hint) = dispatch
+                .stage_hint
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                prompt_text.push_str("[Runtime Context] ");
+                prompt_text.push_str(hint);
+                prompt_text.push_str("\n\n");
             }
             prompt_text.push_str(&format!(
                 "[Space: {} | From: {}]\n{}",
@@ -2647,16 +2823,88 @@ impl SubprocessBackend {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TurnLane {
+    Interactive,
+    BackgroundWorker,
+}
+
+fn classify_turn_lane(dispatch: &TurnDispatchPayload) -> TurnLane {
+    let trimmed = dispatch.input.content.trim();
+    if trimmed.starts_with('{')
+        && let Ok(v) = serde_json::from_str::<Value>(trimmed)
+        && matches!(
+            v.get("kind").and_then(Value::as_str),
+            Some("goal_subtask" | "goal_subtask_verify")
+        )
+    {
+        return TurnLane::BackgroundWorker;
+    }
+    TurnLane::Interactive
+}
+
+fn extract_worker_summary_label(dispatch: &TurnDispatchPayload) -> String {
+    let trimmed = dispatch.input.content.trim();
+    if trimmed.starts_with('{')
+        && let Ok(v) = serde_json::from_str::<Value>(trimmed)
+        && let Some(st) = v
+            .get("subtask_id")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    {
+        return st.chars().take(48).collect();
+    }
+    dispatch.turn_id.clone()
+}
+
+fn max_background_workers() -> usize {
+    env::var("KHORA_MAX_BG_WORKERS")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .unwrap_or(2)
+        .clamp(1, 8)
+}
+
+fn format_active_bg_workers_hint(active_turns: &HashMap<String, ActiveTurnMeta>) -> Option<String> {
+    let mut entries: Vec<(&str, &str, u64)> = active_turns
+        .values()
+        .filter(|m| m.lane == TurnLane::BackgroundWorker)
+        .map(|m| {
+            (
+                m.turn_id.as_str(),
+                m.summary_label.as_str(),
+                m.started_at.elapsed().as_secs(),
+            )
+        })
+        .collect();
+    if entries.is_empty() {
+        return None;
+    }
+    entries.sort_by(|a, b| a.0.cmp(b.0));
+    let list: Vec<String> = entries
+        .into_iter()
+        .map(|(tid, label, secs)| {
+            if label == tid {
+                format!("{tid}({secs}s)")
+            } else {
+                format!("{label}[{tid}, {secs}s]")
+            }
+        })
+        .collect();
+    Some(format!(
+        "bg_workers_active: {} (running concurrently in isolated worker lane; interactive replies will not interrupt them)",
+        list.join(", ")
+    ))
+}
+
 struct ActiveTurnMeta {
     turn_id: String,
     space_id: String,
+    lane: TurnLane,
+    started_at: Instant,
+    summary_label: String,
     handle: tokio::task::JoinHandle<()>,
-}
-
-struct ActiveTurnParts {
-    meta: ActiveTurnMeta,
-    chunk_rx: mpsc::UnboundedReceiver<BackendChunk>,
-    done_rx: oneshot::Receiver<Result<BackendOutput, AdapterError>>,
 }
 
 enum AdapterSessionEnd {
@@ -2774,15 +3022,34 @@ where
     }
 }
 
-#[derive(Default)]
 struct Work {
     ledger: khora_client::recovery::Ledger,
-    active_meta: Option<ActiveTurnMeta>,
-    active_chunk_rx: Option<mpsc::UnboundedReceiver<BackendChunk>>,
-    active_done_rx: Option<oneshot::Receiver<Result<BackendOutput, AdapterError>>>,
+    active_turns: HashMap<String, ActiveTurnMeta>,
+    chunk_tx: mpsc::UnboundedSender<(String, BackendChunk)>,
+    chunk_rx: mpsc::UnboundedReceiver<(String, BackendChunk)>,
+    done_tx: mpsc::UnboundedSender<(String, Result<BackendOutput, AdapterError>)>,
+    done_rx: mpsc::UnboundedReceiver<(String, Result<BackendOutput, AdapterError>)>,
     pending_dispatches: VecDeque<TurnDispatchPayload>,
     pending_upgrade: Option<upgrade::UpgradePlan>,
     probation_done: bool,
+}
+
+impl Default for Work {
+    fn default() -> Self {
+        let (chunk_tx, chunk_rx) = mpsc::unbounded_channel();
+        let (done_tx, done_rx) = mpsc::unbounded_channel();
+        Self {
+            ledger: khora_client::recovery::Ledger::default(),
+            active_turns: HashMap::new(),
+            chunk_tx,
+            chunk_rx,
+            done_tx,
+            done_rx,
+            pending_dispatches: VecDeque::new(),
+            pending_upgrade: None,
+            probation_done: false,
+        }
+    }
 }
 
 async fn run_adapter_session<B, S>(
@@ -2799,13 +3066,16 @@ where
 {
     let Work {
         ledger,
-        active_meta,
-        active_chunk_rx,
-        active_done_rx,
+        active_turns,
+        chunk_tx,
+        chunk_rx,
+        done_tx,
+        done_rx,
         pending_dispatches,
         pending_upgrade,
         probation_done,
     } = work;
+    let max_bg_workers = max_background_workers();
     let mut req = config
         .hub_ws_url
         .as_str()
@@ -2831,9 +3101,9 @@ where
         OpCode::NodeRegister,
         None,
         &khora_client::recovery::Registration {
-            in_flight_turn_ids: active_meta
-                .iter()
-                .map(|t| t.turn_id.as_str())
+            in_flight_turn_ids: active_turns
+                .keys()
+                .map(String::as_str)
                 .chain(pending_dispatches.iter().map(|t| t.turn_id.as_str()))
                 .collect(),
             base: RegisterPayload {
@@ -2986,19 +3256,62 @@ where
         let id = send_frame(&mut ws_tx, &mut seq, OpCode::TurnDone, None, done).await?;
         link.receipts.insert(id, done.turn_id.clone());
     }
-    if active_meta.is_some() {
+    if !active_turns.is_empty() {
         current_state = LifecycleState::Busy;
     }
 
     let mut preparing: Option<BackendFuture<'_, Result<upgrade::PreparedHandover, String>>> = None;
     let mut staged = None;
     loop {
-        if active_meta.is_none()
-            && let Some(next_dispatch) = pending_dispatches.front().cloned()
-        {
-            let mut next_dispatch = next_dispatch;
+        // Dual-lane non-blocking scheduler:
+        // - Interactive lane (max 1 concurrent): human chat, peer Q&A, status checks, memory ops.
+        //   Never blocked by long-running local builds/tests in background worker lanes.
+        // - BackgroundWorker lane (max `KHORA_MAX_BG_WORKERS`, default 2): goal subtasks & reviews.
+        loop {
+            let active_interactive = active_turns
+                .values()
+                .filter(|m| m.lane == TurnLane::Interactive)
+                .count();
+            let active_bg = active_turns
+                .values()
+                .filter(|m| m.lane == TurnLane::BackgroundWorker)
+                .count();
+            let next_idx = if active_interactive == 0 {
+                pending_dispatches
+                    .iter()
+                    .position(|d| classify_turn_lane(d) == TurnLane::Interactive)
+            } else {
+                None
+            }
+            .or_else(|| {
+                if active_bg < max_bg_workers {
+                    pending_dispatches
+                        .iter()
+                        .position(|d| classify_turn_lane(d) == TurnLane::BackgroundWorker)
+                } else {
+                    None
+                }
+            });
+            let Some(idx) = next_idx else {
+                break;
+            };
+            let Some(mut next_dispatch) = pending_dispatches.get(idx).cloned() else {
+                break;
+            };
+            let lane = classify_turn_lane(&next_dispatch);
             if next_dispatch.security_policy.is_none() {
                 next_dispatch.security_policy = cached_meta.security_policy.clone();
+            }
+            if lane == TurnLane::Interactive
+                && next_dispatch.stage_hint.as_deref() != Some("memory_consolidation_curator")
+                && let Some(bg_hint) = format_active_bg_workers_hint(active_turns)
+            {
+                next_dispatch.stage_hint = match next_dispatch.stage_hint.take() {
+                    Some(existing) if !existing.trim().is_empty() => {
+                        Some(format!("{existing} | {bg_hint}"))
+                    }
+                    _ => Some(bg_hint),
+                };
             }
             let started = start_turn(
                 &mut ws_tx,
@@ -3008,14 +3321,15 @@ where
                 cached_meta,
                 Arc::clone(&backend),
                 next_dispatch,
+                lane,
+                chunk_tx.clone(),
+                done_tx.clone(),
             )
             .await?;
-            *active_meta = Some(started.meta);
-            *active_chunk_rx = Some(started.chunk_rx);
-            *active_done_rx = Some(started.done_rx);
-            pending_dispatches.pop_front();
+            active_turns.insert(started.turn_id.clone(), started);
+            let _ = pending_dispatches.remove(idx);
         }
-        let idle = active_meta.is_none()
+        let idle = active_turns.is_empty()
             && current_state == LifecycleState::Idle
             && ledger.pending.is_empty()
             && pending_dispatches.is_empty();
@@ -3033,18 +3347,15 @@ where
                     .await
             }));
         }
-        let poll_chunks = active_chunk_rx.is_some();
-        let has_active_turn = active_done_rx.is_some();
+        let has_active_turns = !active_turns.is_empty();
 
         tokio::select! {
             biased;
 
             _ = shutdown.as_mut() => {
-                if let Some(meta) = active_meta.take() {
+                for (_, meta) in active_turns.drain() {
                     meta.handle.abort();
                 }
-                drop(active_chunk_rx.take());
-                drop(active_done_rx.take());
                 if let Ok(offline_seq) = send_frame(
                     &mut ws_tx,
                     &mut seq,
@@ -3068,37 +3379,34 @@ where
                 return Ok(AdapterSessionEnd::Shutdown);
             }
 
-            maybe_chunk = recv_opt_chunk(active_chunk_rx), if poll_chunks => {
-                match maybe_chunk {
-                    Some(chunk) => {
-                        if let Some(meta) = active_meta.as_ref() {
-                            send_frame(
-                                &mut ws_tx,
-                                &mut seq,
-                                OpCode::TurnChunk,
-                                None,
-                                &TurnChunkPayload {
-                                    turn_id: meta.turn_id.clone(),
-                                    phase_code: chunk.phase_code,
-                                    delta: chunk.delta,
-                                    usage: chunk.usage,
-                                },
-                            )
-                            .await?;
-                        }
-                    }
-                    None => {
-                        *active_chunk_rx = None;
-                    }
+            maybe_chunk = chunk_rx.recv(), if has_active_turns => {
+                if let Some((turn_id, chunk)) = maybe_chunk
+                    && active_turns.contains_key(&turn_id)
+                {
+                    send_frame(
+                        &mut ws_tx,
+                        &mut seq,
+                        OpCode::TurnChunk,
+                        None,
+                        &TurnChunkPayload {
+                            turn_id,
+                            phase_code: chunk.phase_code,
+                            delta: chunk.delta,
+                            usage: chunk.usage,
+                        },
+                    )
+                    .await?;
                 }
             }
 
-            done_res = recv_opt_done(active_done_rx), if has_active_turn => {
-                *active_done_rx = None;
-                if let Some(finished) = active_meta.take() {
+            maybe_done = done_rx.recv(), if has_active_turns => {
+                let Some((done_turn_id, done_res)) = maybe_done else {
+                    continue;
+                };
+                if let Some(finished) = active_turns.remove(&done_turn_id) {
                     let outcome = match done_res {
-                        Ok(Ok(out)) => out,
-                        Ok(Err(_)) | Err(_) => BackendOutput {
+                        Ok(out) => out,
+                        Err(_) => BackendOutput {
                             status_code: ErrCode::InternalError as u16,
                             output: String::new(),
                             usage: UsageStats::default(),
@@ -3118,15 +3426,15 @@ where
                     };
                     ledger.pending.insert(done.turn_id.clone(), done.clone());
                     // Drain any remaining buffered chunks strictly before sending op=204.
-                    if let Some(mut chunk_rx) = active_chunk_rx.take() {
-                        while let Ok(chunk) = chunk_rx.try_recv() {
+                    while let Ok((cid, chunk)) = chunk_rx.try_recv() {
+                        if cid == finished.turn_id || active_turns.contains_key(&cid) {
                             send_frame(
                                 &mut ws_tx,
                                 &mut seq,
                                 OpCode::TurnChunk,
                                 None,
                                 &TurnChunkPayload {
-                                    turn_id: finished.turn_id.clone(),
+                                    turn_id: cid,
                                     phase_code: chunk.phase_code,
                                     delta: chunk.delta,
                                     usage: chunk.usage,
@@ -3139,29 +3447,43 @@ where
                     let sent = send_frame(&mut ws_tx, &mut seq, OpCode::TurnDone, None, &done).await?;
                     link.receipts.insert(sent, done.turn_id);
 
-                    // 4. Transition Busy(3) -> Blocked(4, QuotaExhausted) on 402/billing exhaustion,
-                    // otherwise Busy(3) -> Idle(2) via op=104 (reason_code=Normal(0)).
-                    let (next_state, reason_code) = if quota_blocked {
-                        (LifecycleState::Blocked, ReasonCode::QuotaExhausted)
-                    } else {
-                        (LifecycleState::Idle, ReasonCode::Normal)
-                    };
-                    send_frame(
-                        &mut ws_tx,
-                        &mut seq,
-                        OpCode::NodeStateChange,
-                        None,
-                        &StateChangePayload {
-                            node_id: config.node_id.clone(),
-                            space_id: Some(finished.space_id),
-                            prev_state: current_state,
-                            next_state,
-                            reason_code,
-                            turn_id: Some(finished.turn_id),
-                        },
-                    )
-                    .await?;
-                    current_state = next_state;
+                    // 4. Transition Busy(3) -> Blocked(4, QuotaExhausted) on 402/billing exhaustion;
+                    // otherwise transition Busy(3) -> Idle(2) ONLY when all concurrent slots are idle.
+                    if quota_blocked {
+                        send_frame(
+                            &mut ws_tx,
+                            &mut seq,
+                            OpCode::NodeStateChange,
+                            None,
+                            &StateChangePayload {
+                                node_id: config.node_id.clone(),
+                                space_id: Some(finished.space_id),
+                                prev_state: current_state,
+                                next_state: LifecycleState::Blocked,
+                                reason_code: ReasonCode::QuotaExhausted,
+                                turn_id: Some(finished.turn_id),
+                            },
+                        )
+                        .await?;
+                        current_state = LifecycleState::Blocked;
+                    } else if active_turns.is_empty() {
+                        send_frame(
+                            &mut ws_tx,
+                            &mut seq,
+                            OpCode::NodeStateChange,
+                            None,
+                            &StateChangePayload {
+                                node_id: config.node_id.clone(),
+                                space_id: Some(finished.space_id),
+                                prev_state: current_state,
+                                next_state: LifecycleState::Idle,
+                                reason_code: ReasonCode::Normal,
+                                turn_id: Some(finished.turn_id),
+                            },
+                        )
+                        .await?;
+                        current_state = LifecycleState::Idle;
+                    }
 
                     if let Some(ref bridge) = sync_bridge {
                         let _ = bridge.sync_once(&config.node_id, &config.token).await;
@@ -3348,41 +3670,44 @@ where
                                             .as_deref()
                                             .map(str::trim)
                                             .filter(|s| !s.is_empty());
+                                        let mut aborted_meta: Option<(String, String)> = None;
                                         if let Some(tid) = target_tid {
                                             pending_dispatches.retain(|d| d.turn_id != tid);
                                             ledger.pending.remove(tid);
+                                            if let Some(meta) = active_turns.remove(tid) {
+                                                meta.handle.abort();
+                                                aborted_meta = Some((meta.space_id, meta.turn_id));
+                                            }
+                                        } else if ctrl.force {
+                                            for (tid, meta) in active_turns.drain() {
+                                                meta.handle.abort();
+                                                ledger.pending.remove(&tid);
+                                                if aborted_meta.is_none() {
+                                                    aborted_meta =
+                                                        Some((meta.space_id, meta.turn_id));
+                                                }
+                                            }
                                         }
-                                        let should_abort = active_meta.as_ref().is_some_and(|m| {
-                                            match target_tid {
-                                                Some(tid) => m.turn_id == tid,
-                                                None => ctrl.force,
-                                            }
-                                        });
-                                        if should_abort
-                                            && let Some(meta) = active_meta.take()
+                                        if let Some((space_id, turn_id)) = aborted_meta
+                                            && active_turns.is_empty()
+                                            && current_state != LifecycleState::Idle
                                         {
-                                            meta.handle.abort();
-                                            drop(active_chunk_rx.take());
-                                            drop(active_done_rx.take());
-                                            ledger.pending.remove(&meta.turn_id);
-                                            if current_state != LifecycleState::Idle {
-                                                let _ = send_frame(
-                                                    &mut ws_tx,
-                                                    &mut seq,
-                                                    OpCode::NodeStateChange,
-                                                    None,
-                                                    &StateChangePayload {
-                                                        node_id: config.node_id.clone(),
-                                                        space_id: Some(meta.space_id),
-                                                        prev_state: current_state,
-                                                        next_state: LifecycleState::Idle,
-                                                        reason_code: ReasonCode::Normal,
-                                                        turn_id: Some(meta.turn_id),
-                                                    },
-                                                )
-                                                .await;
-                                                current_state = LifecycleState::Idle;
-                                            }
+                                            let _ = send_frame(
+                                                &mut ws_tx,
+                                                &mut seq,
+                                                OpCode::NodeStateChange,
+                                                None,
+                                                &StateChangePayload {
+                                                    node_id: config.node_id.clone(),
+                                                    space_id: Some(space_id),
+                                                    prev_state: current_state,
+                                                    next_state: LifecycleState::Idle,
+                                                    reason_code: ReasonCode::Normal,
+                                                    turn_id: Some(turn_id),
+                                                },
+                                            )
+                                            .await;
+                                            current_state = LifecycleState::Idle;
                                         }
                                     }
                                     _ => {}
@@ -3560,6 +3885,7 @@ fn map_ws_connect_error(err: tokio_tungstenite::tungstenite::Error) -> AdapterEr
     AdapterError::WebSocket(err.to_string())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_turn<S, B>(
     ws_tx: &mut S,
     seq: &mut u64,
@@ -3568,7 +3894,10 @@ async fn start_turn<S, B>(
     cached_meta: &CachedNodeMeta,
     backend: Arc<B>,
     dispatch: TurnDispatchPayload,
-) -> Result<ActiveTurnParts, AdapterError>
+    lane: TurnLane,
+    mux_chunk_tx: mpsc::UnboundedSender<(String, BackendChunk)>,
+    mux_done_tx: mpsc::UnboundedSender<(String, Result<BackendOutput, AdapterError>)>,
+) -> Result<ActiveTurnMeta, AdapterError>
 where
     S: SinkExt<Message, Error = tokio_tungstenite::tungstenite::Error> + Unpin,
     B: ExternalBackend + 'static,
@@ -3579,8 +3908,9 @@ where
     }
     let turn_id = dispatch.turn_id.clone();
     let space_id = dispatch.space_id.clone();
+    let summary_label = extract_worker_summary_label(&dispatch);
 
-    // 1. Immediately report Idle(2) -> Busy(3) with reason_code=EventWake(102).
+    // 1. Report state -> Busy(3) with reason_code=EventWake(102) and turn_id.
     send_frame(
         ws_tx,
         seq,
@@ -3598,42 +3928,33 @@ where
     .await?;
     *current_state = LifecycleState::Busy;
 
-    let (chunk_tx, chunk_rx) = mpsc::unbounded_channel();
-    let (done_tx, done_rx) = oneshot::channel();
     let core_payload = cached_meta.core_payload.clone();
+    let task_turn_id = turn_id.clone();
 
     let handle = tokio::spawn(async move {
-        let res = backend.execute_turn(dispatch, core_payload, chunk_tx).await;
-        let _ = done_tx.send(res);
+        let (local_chunk_tx, mut local_chunk_rx) = mpsc::unbounded_channel();
+        let fwd_turn_id = task_turn_id.clone();
+        let (res, ()) = tokio::join!(
+            backend.execute_turn(dispatch, core_payload, local_chunk_tx),
+            async move {
+                while let Some(chunk) = local_chunk_rx.recv().await {
+                    if mux_chunk_tx.send((fwd_turn_id.clone(), chunk)).is_err() {
+                        break;
+                    }
+                }
+            }
+        );
+        let _ = mux_done_tx.send((task_turn_id, res));
     });
 
-    Ok(ActiveTurnParts {
-        meta: ActiveTurnMeta {
-            turn_id,
-            space_id,
-            handle,
-        },
-        chunk_rx,
-        done_rx,
+    Ok(ActiveTurnMeta {
+        turn_id,
+        space_id,
+        lane,
+        started_at: Instant::now(),
+        summary_label,
+        handle,
     })
-}
-
-async fn recv_opt_chunk(
-    chunk_rx: &mut Option<mpsc::UnboundedReceiver<BackendChunk>>,
-) -> Option<BackendChunk> {
-    match chunk_rx.as_mut() {
-        Some(rx) => rx.recv().await,
-        None => std::future::pending().await,
-    }
-}
-
-async fn recv_opt_done(
-    done_rx: &mut Option<oneshot::Receiver<Result<BackendOutput, AdapterError>>>,
-) -> Result<Result<BackendOutput, AdapterError>, oneshot::error::RecvError> {
-    match done_rx.as_mut() {
-        Some(rx) => rx.await,
-        None => std::future::pending().await,
-    }
 }
 
 async fn await_welcome<Tx, Rx>(
@@ -3740,6 +4061,7 @@ fn now_ts() -> i64 {
 #[cfg(test)]
 mod tests {
     use khora_proto::{GovPolicy, TurnInputRef};
+    use tokio::sync::oneshot;
 
     use super::*;
 
@@ -4538,5 +4860,354 @@ mod tests {
             parse_available_models_output(cache_json),
             vec!["m-visible".to_string(), "m-plain".to_string()]
         );
+    }
+
+    #[test]
+    fn count_descendants_handles_trees_and_cycles() {
+        let pairs = vec![
+            (100, 1),
+            (101, 100), // direct shell child
+            (102, 101), // cargo
+            (103, 102), // rustc #1
+            (104, 102), // rustc #2
+            (200, 1),   // unrelated sibling
+            (201, 200),
+            (300, 301), // disconnected cycle
+            (301, 300),
+        ];
+        assert_eq!(count_descendants_from_pid_ppid_pairs(100, &pairs), 4);
+        assert_eq!(count_descendants_from_pid_ppid_pairs(102, &pairs), 2);
+        assert_eq!(count_descendants_from_pid_ppid_pairs(103, &pairs), 0);
+        assert_eq!(count_descendants_from_pid_ppid_pairs(999, &pairs), 0);
+        // Self-loop and cycle back to root never infinite-loop or double-count.
+        let cyclic = vec![(10, 10), (11, 10), (10, 11), (12, 11)];
+        assert_eq!(count_descendants_from_pid_ppid_pairs(10, &cyclic), 2);
+    }
+
+    #[test]
+    fn classify_turn_lane_separates_background_subtasks_from_interactive() {
+        let make_dispatch = |content: &str| TurnDispatchPayload {
+            turn_id: "t_1".to_string(),
+            event_id: "e_1".to_string(),
+            space_id: "sp_1".to_string(),
+            meta_version: 1,
+            input: TurnInputRef {
+                from_id: "u_1".to_string(),
+                content: content.to_string(),
+            },
+            recalled_cards: Vec::new(),
+            ephemeral_hints: Vec::new(),
+            stage_hint: None,
+            gov_policy: GovPolicy::Autonomous,
+            turn_token_budget: 0,
+            security_policy: None,
+            runtime_control: None,
+            recent_history: Vec::new(),
+            relation_hints: Vec::new(),
+        };
+
+        let bg_exec = make_dispatch(r#"{"kind":"goal_subtask","subtask_id":"core_p0_149"}"#);
+        assert_eq!(classify_turn_lane(&bg_exec), TurnLane::BackgroundWorker);
+        assert_eq!(extract_worker_summary_label(&bg_exec), "core_p0_149");
+
+        let bg_verify = make_dispatch(r#"{"kind":"goal_subtask_verify","subtask_id":"core_p0_149"}"#);
+        assert_eq!(classify_turn_lane(&bg_verify), TurnLane::BackgroundWorker);
+
+        let human_chat = make_dispatch("How is the build going?");
+        assert_eq!(classify_turn_lane(&human_chat), TurnLane::Interactive);
+
+        let other_json = make_dispatch(r#"{"kind":"peer_chat","text":"ping"}"#);
+        assert_eq!(classify_turn_lane(&other_json), TurnLane::Interactive);
+    }
+
+    #[tokio::test]
+    async fn dual_lane_interactive_turn_completes_while_background_worker_is_blocked()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use axum::Router;
+        use axum::extract::ws::{Message as AxumMsg, WebSocketUpgrade};
+        use axum::routing::get;
+        use std::sync::Mutex;
+        use tokio::net::TcpListener;
+        use tokio::sync::Notify;
+
+        struct DualLaneBackend {
+            bg_started: Arc<Notify>,
+            release_bg: Arc<Notify>,
+            seen_interactive_hint: Arc<Mutex<Option<String>>>,
+        }
+
+        impl ExternalBackend for DualLaneBackend {
+            fn execute_turn(
+                &self,
+                dispatch: TurnDispatchPayload,
+                _core_payload: Option<CorePayload>,
+                chunk_tx: mpsc::UnboundedSender<BackendChunk>,
+            ) -> BackendFuture<'_, Result<BackendOutput, AdapterError>> {
+                let bg_started = Arc::clone(&self.bg_started);
+                let release_bg = Arc::clone(&self.release_bg);
+                let seen_hint = Arc::clone(&self.seen_interactive_hint);
+                Box::pin(async move {
+                    if dispatch.turn_id == "t_bg" {
+                        let _ = chunk_tx.send(BackendChunk {
+                            phase_code: PhaseCode::ToolExec,
+                            delta: "compiling".to_string(),
+                            usage: None,
+                        });
+                        bg_started.notify_one();
+                        release_bg.notified().await;
+                        Ok(BackendOutput {
+                            status_code: 0,
+                            output: "bg_done".to_string(),
+                            usage: UsageStats::default(),
+                        })
+                    } else {
+                        if let Ok(mut guard) = seen_hint.lock() {
+                            *guard = dispatch.stage_hint.clone();
+                        }
+                        Ok(BackendOutput {
+                            status_code: 0,
+                            output: "interactive_fast_reply".to_string(),
+                            usage: UsageStats::default(),
+                        })
+                    }
+                })
+            }
+        }
+
+        let bg_started = Arc::new(Notify::new());
+        let release_bg = Arc::new(Notify::new());
+        let seen_interactive_hint = Arc::new(Mutex::new(None::<String>));
+        let done_order: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+        let idle_transitions: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+        let (all_done_tx, all_done_rx) = oneshot::channel::<()>();
+        let all_done_tx = Arc::new(Mutex::new(Some(all_done_tx)));
+
+        let bs = Arc::clone(&bg_started);
+        let rb = Arc::clone(&release_bg);
+        let do_log = Arc::clone(&done_order);
+        let it_log = Arc::clone(&idle_transitions);
+        let adt = Arc::clone(&all_done_tx);
+
+        let app = Router::new().route(
+            "/v1/ws/node",
+            get(move |ws: WebSocketUpgrade| {
+                let bs = Arc::clone(&bs);
+                let rb = Arc::clone(&rb);
+                let do_log = Arc::clone(&do_log);
+                let it_log = Arc::clone(&it_log);
+                let adt = Arc::clone(&adt);
+                async move {
+                    ws.on_upgrade(move |mut socket| async move {
+                        let Some(Ok(AxumMsg::Text(first))) = socket.recv().await else {
+                            return;
+                        };
+                        let Ok(env) = serde_json::from_str::<Envelope>(first.as_str()) else {
+                            return;
+                        };
+                        let welcome = khora_proto::WelcomePayload {
+                            node_id: "n_dual".to_string(),
+                            lifecycle_state: LifecycleState::Idle,
+                            meta_version: 1,
+                            feature_flags: FeatureFlags::empty(),
+                            core_payload: None,
+                            tool_stubs: vec![],
+                            heartbeat_interval_sec: 30,
+                            security_policy: None,
+                            runtime_control: None,
+                            capability_note: None,
+                        };
+                        if let Ok(p) = serde_json::to_value(&welcome)
+                            && let Ok(wire) = serde_json::to_string(&Envelope {
+                                v: PROTOCOL_VERSION,
+                                op: OpCode::NodeWelcome,
+                                seq: 1,
+                                ref_seq: Some(env.seq),
+                                ts: 1,
+                                p,
+                            })
+                        {
+                            let _ = socket.send(AxumMsg::Text(wire.into())).await;
+                        }
+
+                        // 1. Dispatch a slow background compile subtask.
+                        let bg_dispatch = TurnDispatchPayload {
+                            turn_id: "t_bg".to_string(),
+                            event_id: "e_bg".to_string(),
+                            space_id: "sp_dual".to_string(),
+                            meta_version: 1,
+                            input: TurnInputRef {
+                                from_id: "u_boss".to_string(),
+                                content: r#"{"kind":"goal_subtask","subtask_id":"core_build_149"}"#
+                                    .to_string(),
+                            },
+                            recalled_cards: Vec::new(),
+                            ephemeral_hints: Vec::new(),
+                            stage_hint: None,
+                            gov_policy: GovPolicy::Autonomous,
+                            turn_token_budget: 0,
+                            security_policy: None,
+                            runtime_control: None,
+                            recent_history: Vec::new(),
+                            relation_hints: Vec::new(),
+                        };
+                        if let Ok(p) = serde_json::to_value(&bg_dispatch)
+                            && let Ok(wire) = serde_json::to_string(&Envelope {
+                                v: PROTOCOL_VERSION,
+                                op: OpCode::TurnDispatch,
+                                seq: 2,
+                                ref_seq: None,
+                                ts: 2,
+                                p,
+                            })
+                        {
+                            let _ = socket.send(AxumMsg::Text(wire.into())).await;
+                        }
+                        bs.notified().await;
+
+                        // 2. While `t_bg` is blocked, send an interactive human message!
+                        let chat_dispatch = TurnDispatchPayload {
+                            turn_id: "t_chat".to_string(),
+                            event_id: "e_chat".to_string(),
+                            space_id: "sp_dual".to_string(),
+                            meta_version: 1,
+                            input: TurnInputRef {
+                                from_id: "u_boss".to_string(),
+                                content: "Status check?".to_string(),
+                            },
+                            recalled_cards: Vec::new(),
+                            ephemeral_hints: Vec::new(),
+                            stage_hint: None,
+                            gov_policy: GovPolicy::Autonomous,
+                            turn_token_budget: 0,
+                            security_policy: None,
+                            runtime_control: None,
+                            recent_history: Vec::new(),
+                            relation_hints: Vec::new(),
+                        };
+                        if let Ok(p) = serde_json::to_value(&chat_dispatch)
+                            && let Ok(wire) = serde_json::to_string(&Envelope {
+                                v: PROTOCOL_VERSION,
+                                op: OpCode::TurnDispatch,
+                                seq: 3,
+                                ref_seq: None,
+                                ts: 3,
+                                p,
+                            })
+                        {
+                            let _ = socket.send(AxumMsg::Text(wire.into())).await;
+                        }
+
+                        let mut ack_seq = 10u64;
+                        while let Some(Ok(AxumMsg::Text(msg))) = socket.recv().await {
+                            let Ok(in_env) = serde_json::from_str::<Envelope>(msg.as_str()) else {
+                                continue;
+                            };
+                            match in_env.op {
+                                OpCode::TurnDone => {
+                                    if let Ok(done) =
+                                        serde_json::from_value::<TurnDonePayload>(in_env.p)
+                                    {
+                                        ack_seq = ack_seq.saturating_add(1);
+                                        if let Ok(p) = serde_json::to_value(&AckPayload {
+                                            turn_id: Some(done.turn_id.clone()),
+                                            node_id: Some("n_dual".to_string()),
+                                            space_id: None,
+                                            status_code: 0,
+                                        }) && let Ok(wire) = serde_json::to_string(&Envelope {
+                                            v: PROTOCOL_VERSION,
+                                            op: OpCode::Ack,
+                                            seq: ack_seq,
+                                            ref_seq: Some(in_env.seq),
+                                            ts: 4,
+                                            p,
+                                        }) {
+                                            let _ = socket.send(AxumMsg::Text(wire.into())).await;
+                                        }
+                                        let mut count = 0usize;
+                                        if let Ok(mut g) = do_log.lock() {
+                                            g.push(done.turn_id.clone());
+                                            count = g.len();
+                                        }
+                                        if done.turn_id == "t_chat" {
+                                            // Release the background worker ONLY AFTER interactive turn finished!
+                                            rb.notify_one();
+                                        }
+                                        if count >= 2
+                                            && let Ok(mut g) = adt.lock()
+                                            && let Some(tx) = g.take()
+                                        {
+                                            let _ = tx.send(());
+                                        }
+                                    }
+                                }
+                                OpCode::NodeStateChange => {
+                                    if let Ok(sc) =
+                                        serde_json::from_value::<StateChangePayload>(in_env.p)
+                                        && sc.next_state == LifecycleState::Idle
+                                        && let Ok(mut g) = it_log.lock()
+                                    {
+                                        g.push(sc.turn_id);
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                    })
+                }
+            }),
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").await?;
+        let addr = listener.local_addr()?;
+        let server = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let (shutdown_tx, shutdown_rx) = oneshot::channel::<()>();
+        let cfg = AdapterConfig::new(format!("ws://{addr}/v1/ws/node"), "n_dual", "tok");
+        let backend = Arc::new(DualLaneBackend {
+            bg_started,
+            release_bg,
+            seen_interactive_hint: Arc::clone(&seen_interactive_hint),
+        });
+        let handle = tokio::spawn(async move {
+            run_adapter(cfg, backend, async {
+                let _ = shutdown_rx.await;
+            })
+            .await
+        });
+
+        timeout(Duration::from_secs(5), all_done_rx).await??;
+        // Brief yield so the final Idle NodeStateChange frame is processed.
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let _ = shutdown_tx.send(());
+        let _ = handle.await??;
+        server.abort();
+
+        let order = done_order.lock().map_err(|_| "lock_poisoned")?.clone();
+        assert_eq!(
+            order,
+            vec!["t_chat".to_string(), "t_bg".to_string()],
+            "interactive turn MUST complete while background worker is still running"
+        );
+        let hint = seen_interactive_hint
+            .lock()
+            .map_err(|_| "lock_poisoned")?
+            .clone()
+            .unwrap_or_default();
+        assert!(
+            hint.contains("bg_workers_active: core_build_149[t_bg,"),
+            "interactive turn must receive active background worker status hint, got: {hint}"
+        );
+        let idles = idle_transitions
+            .lock()
+            .map_err(|_| "lock_poisoned")?
+            .clone();
+        assert_eq!(
+            idles,
+            vec![Some("t_bg".to_string())],
+            "node must remain Busy until the last concurrent turn finishes"
+        );
+        Ok(())
     }
 }

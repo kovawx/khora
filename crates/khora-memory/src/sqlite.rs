@@ -978,19 +978,25 @@ impl SqliteMemoryStore {
         Ok(card)
     }
 
-    fn normalized_card_fingerprint(summary: &str) -> String {
+    fn strip_leading_bracket_tag(summary: &str) -> &str {
         let mut s = summary.trim();
-        // Strip leading "[sp_xxx] " prefix if present so space-prefixed duplicates match cleanly.
-        if let Some(rest) = s.strip_prefix('[')
-            && let Some(idx) = rest.find(']')
-            && idx <= 32
-        {
-            let tag = &rest[..idx];
-            if tag.starts_with("sp_") || tag.starts_with("goal:") {
+        for _ in 0..2 {
+            if let Some(rest) = s.strip_prefix('[')
+                && let Some(idx) = rest.find(']')
+                && idx > 0
+                && rest[..idx].chars().count() <= 24
+            {
                 s = rest[idx + 1..].trim();
+            } else {
+                break;
             }
         }
-        s.split_whitespace()
+        s
+    }
+
+    fn normalized_card_fingerprint(summary: &str) -> String {
+        Self::strip_leading_bracket_tag(summary)
+            .split_whitespace()
             .collect::<Vec<_>>()
             .join(" ")
             .to_lowercase()
@@ -999,25 +1005,86 @@ impl SqliteMemoryStore {
             .collect()
     }
 
+    fn summary_shingles(summary: &str) -> HashSet<String> {
+        let cleaned = Self::strip_leading_bracket_tag(summary).to_lowercase();
+        let mut shingles: HashSet<String> = HashSet::new();
+        for tok in cleaned.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+            if tok.len() >= 2 {
+                shingles.insert(tok.to_string());
+            }
+        }
+        let mut cjk_run: Vec<char> = Vec::new();
+        for ch in cleaned.chars().chain(std::iter::once(' ')) {
+            if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+                cjk_run.push(ch);
+            } else {
+                if cjk_run.len() >= 2 {
+                    for win in cjk_run.windows(2) {
+                        let mut gram = String::with_capacity(6);
+                        gram.push(win[0]);
+                        gram.push(win[1]);
+                        shingles.insert(gram);
+                    }
+                }
+                cjk_run.clear();
+            }
+        }
+        shingles
+    }
+
+    fn summary_similarity(a: &str, b: &str) -> f64 {
+        let sa = Self::summary_shingles(a);
+        let sb = Self::summary_shingles(b);
+        if sa.is_empty() || sb.is_empty() {
+            return 0.0;
+        }
+        let inter = sa.intersection(&sb).count();
+        if inter == 0 {
+            return 0.0;
+        }
+        let union = sa.len() + sb.len() - inter;
+        let min_len = sa.len().min(sb.len());
+        let jaccard = inter as f64 / union as f64;
+        let containment = if min_len >= 6 {
+            (inter as f64 / min_len as f64) * 0.85
+        } else {
+            0.0
+        };
+        jaccard.max(containment)
+    }
+
     /// Writes `card`, or if an active card in the same `(mem_scope, owner_id)` already has the
-    /// same normalized summary fingerprint, reinforces that existing card (`recall_count += 1`,
-    /// heat/timestamp refresh, entity merge) instead of inserting a duplicate.
+    /// same normalized summary fingerprint or high semantic/lexical shingle overlap (`>= 0.55`),
+    /// reinforces that existing card (`recall_count += 1`, heat/timestamp refresh, entity merge)
+    /// instead of inserting a near-duplicate.
     /// Returns `(card_id, was_created)`.
     pub fn write_or_reinforce_card(&mut self, card: MemoryCard) -> Result<(String, bool), ErrCode> {
+        const NEAR_DUP_SIMILARITY_THRESHOLD: f64 = 0.55;
         let target_fp = Self::normalized_card_fingerprint(&card.summary);
         if !target_fp.is_empty() {
             let existing =
                 self.list_cards_admin(Some(card.mem_scope), Some(&card.owner_id), false)?;
-            if let Some(matched) = existing
-                .into_iter()
+            let matched = existing
+                .iter()
                 .find(|c| Self::normalized_card_fingerprint(&c.summary) == target_fp)
-            {
+                .cloned()
+                .or_else(|| {
+                    existing
+                        .into_iter()
+                        .map(|c| {
+                            let sim = Self::summary_similarity(&c.summary, &card.summary);
+                            (sim, c)
+                        })
+                        .filter(|(sim, _)| *sim >= NEAR_DUP_SIMILARITY_THRESHOLD)
+                        .max_by(|a, b| a.0.total_cmp(&b.0))
+                        .map(|(_, c)| c)
+                });
+            if let Some(matched) = matched {
                 let next_recall = matched.recall_count.saturating_add(1);
                 let next_heat = matched
                     .heat_score
                     .max(card.importance.clamp(0.0, 1.0))
-                    .max(0.65)
-                    .min(1.0);
+                    .clamp(0.65, 1.0);
                 let now_ts = card.created_at.max(matched.last_recalled_at);
                 let _ = self.conn.execute(
                     "UPDATE memory_cards
@@ -5113,6 +5180,58 @@ mod tests {
         assert_eq!(store.poll_events(Some("sp_ops"), None, 50)?.len(), 2);
         // Only 2 rows in event_log (seq_id=1..2), yet event_id reached "e_7" -> max_event_seq MUST return 7!
         assert_eq!(store.max_event_seq()?, 7);
+        Ok(())
+    }
+
+    #[test]
+    fn write_or_reinforce_card_merges_near_duplicates_across_category_prefixes()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut store = SqliteMemoryStore::open_in_memory()?;
+        let make_card = |summary: &str, ts: i64| MemoryCard {
+            card_id: String::new(),
+            mem_scope: MemScope::Private,
+            owner_id: "n_codex".to_string(),
+            mem_tier: MemTier::Hot,
+            pinned: false,
+            summary: summary.to_string(),
+            entity_ids: vec!["znet-observer".to_string()],
+            source_event_ids: Vec::new(),
+            importance: 0.75,
+            heat_score: 0.75,
+            recall_count: 0,
+            created_at: ts,
+            last_recalled_at: ts,
+        };
+
+        let (id1, created1) = store.write_or_reinforce_card(make_card(
+            "[Ops] Read-only 6h observer check: analyze ~/.znet-observer/ daily jsonl for dropouts, DNS, proxy, and Mac sleep gaps.",
+            1_000,
+        ))?;
+        assert!(created1);
+
+        // Rephrased version with a different [Category] prefix must reinforce id1, NOT create a 2nd card!
+        let (id2, created2) = store.write_or_reinforce_card(make_card(
+            "[Workflow] 6h read-only observer check: inspect ~/.znet-observer/ daily jsonl for dropouts, DNS, proxy, and Mac sleep gaps.",
+            1_100,
+        ))?;
+        assert!(!created2);
+        assert_eq!(id2, id1);
+
+        // Distinct durable topic must create a separate card.
+        let (id3, created3) = store.write_or_reinforce_card(make_card(
+            "[Build] Cargo disk hygiene: check free disk space before compiling and always reuse existing target/ cache.",
+            1_200,
+        ))?;
+        assert!(created3);
+        assert_ne!(id3, id1);
+
+        let cards = store.list_cards_admin(Some(MemScope::Private), Some("n_codex"), false)?;
+        assert_eq!(cards.len(), 2);
+        let reinforced = cards
+            .iter()
+            .find(|c| c.card_id == id1)
+            .ok_or("missing reinforced card")?;
+        assert_eq!(reinforced.recall_count, 1);
         Ok(())
     }
 }

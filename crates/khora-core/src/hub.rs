@@ -3645,15 +3645,23 @@ impl HubEngine {
                         }
                     }
                 } else {
-                    // Auto-route fallback: only dispatch if at least one eligible non-draining
-                    // space member is free, NEVER falling back onto lightweight/passive teammates
-                    // (`dispatch_weight <= PASSIVE_DISPATCH_WEIGHT_MAX`) when primary workers exist.
-                    let any_free = self
-                        .spaces
-                        .get_space(&st.space_id)
-                        .ok()
-                        .flatten()
-                        .is_some_and(|sp| {
+                    // Auto-route fallback: explicitly assign an eligible non-draining space member
+                    // before dispatching so `submit_client_input_with_effort` can NEVER leak a heavy
+                    // subtask onto a lightweight/passive teammate (`dispatch_weight <= PASSIVE_DISPATCH_WEIGHT_MAX`)
+                    // when primary workers exist.
+                    let chosen_owner: Option<(String, Option<String>)> = self
+                        .select_best_owner_and_verifier_with_caps(
+                            &st.space_id,
+                            &st.content,
+                            None,
+                            &st.required_caps,
+                            now_ts,
+                        )
+                        .filter(|(owner, _)| {
+                            self.nodes.is_node_free_for_goal_turn(owner, allow_wake)
+                        })
+                        .or_else(|| {
+                            let sp = self.spaces.get_space(&st.space_id).ok().flatten()?;
                             let members: Vec<String> = if sp.space_type == SpaceType::GlobalPublic
                                 && sp.member_ids.is_empty()
                             {
@@ -3670,18 +3678,49 @@ impl HubEngine {
                                 self.node_dispatch_weight(m) > PASSIVE_DISPATCH_WEIGHT_MAX
                                     && self.nodes.get_node(m).ok().flatten().is_some_and(|rec| {
                                         rec.meta.lifecycle_state != LifecycleState::Offboarded
+                                            && Self::node_satisfies_required_caps(
+                                                &rec,
+                                                &st.required_caps,
+                                            )
                                     })
                             });
-                            members.iter().any(|m| {
-                                !self.is_node_draining(m)
-                                    && (!has_primary
-                                        || self.node_dispatch_weight(m)
-                                            > PASSIVE_DISPATCH_WEIGHT_MAX)
-                                    && self.nodes.is_node_free_for_goal_turn(m, allow_wake)
-                            })
+                            let mut eligible: Vec<(String, u16, bool)> = Vec::new();
+                            for m in members {
+                                if self.is_node_draining(&m) {
+                                    continue;
+                                }
+                                let weight = self.node_dispatch_weight(&m);
+                                if has_primary && weight <= PASSIVE_DISPATCH_WEIGHT_MAX {
+                                    continue;
+                                }
+                                if !self.nodes.is_node_free_for_goal_turn(&m, allow_wake) {
+                                    continue;
+                                }
+                                let Ok(Some(rec)) = self.nodes.get_node(&m) else {
+                                    continue;
+                                };
+                                if !Self::node_satisfies_required_caps(&rec, &st.required_caps) {
+                                    continue;
+                                }
+                                let is_idle = rec.meta.lifecycle_state == LifecycleState::Idle;
+                                eligible.push((m, weight, is_idle));
+                            }
+                            eligible.sort_by(|a, b| {
+                                b.1.cmp(&a.1)
+                                    .then_with(|| b.2.cmp(&a.2))
+                                    .then_with(|| a.0.cmp(&b.0))
+                            });
+                            eligible.into_iter().next().map(|(m, _, _)| (m, None))
                         });
-                    if !any_free {
+                    let Some((owner_id, maybe_verifier)) = chosen_owner else {
                         continue;
+                    };
+                    st.owner_node_id = Some(owner_id.clone());
+                    if st.verifier_node_id.is_none()
+                        || st.verifier_node_id.as_deref() == Some(owner_id.as_str())
+                        && maybe_verifier.is_some()
+                    {
+                        st.verifier_node_id = maybe_verifier;
                     }
                 }
                 let prompt = json!({
@@ -6693,8 +6732,7 @@ impl HubEngine {
         // matching `required_caps` — even if all primary workers are currently Busy/Draining/Offline.
         // Subtasks will wait cleanly in `Ready` until a primary worker becomes free.
         let space_has_primary_worker = candidates_ids.iter().any(|nid| {
-            exclude_node_id != Some(nid.as_str())
-                && self.node_dispatch_weight(nid) > PASSIVE_DISPATCH_WEIGHT_MAX
+            self.node_dispatch_weight(nid) > PASSIVE_DISPATCH_WEIGHT_MAX
                 && self.nodes.get_node(nid).ok().flatten().is_some_and(|rec| {
                     rec.meta.lifecycle_state != LifecycleState::Offboarded
                         && Self::node_satisfies_required_caps(&rec, required_caps)
@@ -8192,7 +8230,30 @@ impl HubEngine {
                 continue;
             };
 
-            let prompt = build_consolidation_curator_prompt(&node.node_id, &relevant, 240);
+            let existing_summaries: Vec<String> = self
+                .lock_memory()
+                .ok()
+                .and_then(|store| {
+                    store
+                        .list_cards_admin(Some(MemScope::Private), Some(&node.node_id), false)
+                        .ok()
+                })
+                .map(|mut cards| {
+                    cards.sort_by(|a, b| {
+                        b.pinned
+                            .cmp(&a.pinned)
+                            .then_with(|| b.heat_score.total_cmp(&a.heat_score))
+                            .then_with(|| b.last_recalled_at.cmp(&a.last_recalled_at))
+                    });
+                    cards
+                        .into_iter()
+                        .take(24)
+                        .map(|c| c.summary)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let prompt =
+                build_consolidation_curator_prompt(&node.node_id, &relevant, &existing_summaries, 240);
             let valid_event_ids: Vec<String> =
                 relevant.iter().map(|(ev, _)| ev.event_id.clone()).collect();
 
@@ -17914,6 +17975,40 @@ impl HubEngine {
             }
         }
 
+        if authoritative_in_flight_snapshot
+            && let Ok(Some(live_rec)) = self.nodes.get_node(node_id)
+        {
+            let zombie_turn_ids: Vec<String> = live_rec
+                .active_turns
+                .iter()
+                .map(|t| t.turn_id.clone())
+                .filter(|tid| !reported_in_flight.contains(tid))
+                .collect();
+            for zombie_tid in zombie_turn_ids {
+                if let Ok((_, maybe_change)) =
+                    self.nodes
+                        .force_cancel_single_turn(node_id, &zombie_tid, now_ts)
+                {
+                    if let Some(change) = maybe_change {
+                        self.events.publish_node_state(change);
+                    }
+                    if !report.reconciled_missing_requeueable.contains(&zombie_tid)
+                        && !report.reconciled_frozen_unknown.contains(&zombie_tid)
+                    {
+                        report.reconciled_missing_requeueable.push(zombie_tid);
+                    }
+                }
+            }
+            if reported_in_flight.is_empty()
+                && let Ok(Some(after_rec)) = self.nodes.get_node(node_id)
+                && after_rec.active_turns.is_empty()
+                && after_rec.meta.lifecycle_state == LifecycleState::Busy
+                && let Ok((_, Some(change))) = self.nodes.force_cancel_turns(node_id, now_ts)
+            {
+                self.events.publish_node_state(change);
+            }
+        }
+
         let mut stale: Vec<String> = reported_in_flight
             .into_iter()
             .filter(|tid| !hub_ids.contains(tid))
@@ -21792,6 +21887,171 @@ mod tests {
             base_ts + 12,
         )?;
         assert_eq!(hub.node_daily_tokens_spent("n_split", base_ts + 12), 2_300);
+        Ok(())
+    }
+
+    #[test]
+    fn sweep_goal_boards_never_leaks_unowned_subtask_to_passive_node_when_primary_exists()
+    -> Result<(), ErrCode> {
+        let hub = HubEngine::new()?;
+        let base_ts = 1_798_050_000;
+        let mut sp = make_space("sp_dev_failover", vec!["n_primary", "n_passive"]);
+        sp.gov_policy = GovPolicy::Autonomous;
+        hub.create_space(sp)?;
+        hub.handle_node_register(make_reg("n_primary"), base_ts)?;
+        hub.handle_node_register(make_reg("n_passive"), base_ts)?;
+        hub.set_node_dispatch_weight("n_passive", 15, base_ts)?;
+        hub.set_node_dispatch_weight("n_primary", 100, base_ts)?;
+        // Make `n_passive` dramatically cheaper than `n_primary` to verify cost-based generic
+        // routing can NEVER hijack an unowned failover subtask onto `n_passive`!
+        let _ = hub.set_node_pricing(
+            "n_passive",
+            NodePricing {
+                base_in_micros_per_1m: 100_000,
+                base_cached_in_micros_per_1m: 10_000,
+                base_out_micros_per_1m: 200_000,
+                windows: vec![khora_proto::PricingWindow {
+                    start_min_utc: 0,
+                    end_min_utc: 1440,
+                    cost_bps: 2_500,
+                }],
+            },
+            base_ts,
+        );
+        let _ = hub.set_node_pricing(
+            "n_primary",
+            NodePricing {
+                base_in_micros_per_1m: 10_000_000,
+                base_cached_in_micros_per_1m: 1_000_000,
+                base_out_micros_per_1m: 30_000_000,
+                ..NodePricing::default()
+            },
+            base_ts,
+        );
+
+        // Occupy `n_primary` with a running turn so only `n_passive` is Idle.
+        let busy_dispatch = hub.submit_client_input(
+            "u_boss",
+            ClientInputPayload {
+                space_id: "sp_dev_failover".to_string(),
+                target_node_id: Some("n_primary".to_string()),
+                input_type: 0,
+                content: "compile workspace".to_string(),
+            },
+            base_ts + 1,
+        )?;
+
+        let goal = hub.create_goal(
+            "u_boss",
+            khora_proto::CreateGoalBody {
+                goal_id: None,
+                space_id: "sp_dev_failover".to_string(),
+                objective: "Fix core build bugs".to_string(),
+                acceptance_criteria: Some("cargo test green".to_string()),
+                max_retries: Some(2),
+            },
+            base_ts + 2,
+        )?;
+        let (_st, sw_busy) = hub.add_subtask(
+            &goal.goal_id,
+            khora_proto::CreateSubtaskBody {
+                subtask_id: Some("st_compile".to_string()),
+                owner_node_id: None,
+                verifier_node_id: None,
+                depends_on: Vec::new(),
+                required_caps: Vec::new(),
+                resource_locks: Vec::new(),
+                reasoning_effort: None,
+                content: "Run cargo test and fix compile issues".to_string(),
+                max_retries: Some(2),
+            },
+            base_ts + 3,
+        )?;
+        assert!(
+            sw_busy.dispatches.is_empty(),
+            "passive node must never receive heavy subtask while primary worker is busy"
+        );
+
+        // Once `n_primary` finishes and BOTH `n_primary` (expensive) and `n_passive` (cheap)
+        // are Idle, auto-sweep MUST explicitly assign & dispatch to `n_primary`, NEVER `n_passive`!
+        let followups = hub.handle_turn_done_with_flows(
+            "n_primary",
+            TurnDonePayload {
+                turn_id: busy_dispatch.payload.turn_id,
+                status_code: 0,
+                output: "done".to_string(),
+                usage: UsageStats::default(),
+                phases: Vec::new(),
+            },
+            base_ts + 4,
+        )?;
+        let sweep_free = hub.sweep_goal_boards(base_ts + 5)?;
+        let all_dispatches: Vec<_> = followups
+            .into_iter()
+            .chain(sweep_free.dispatches)
+            .collect();
+        assert_eq!(all_dispatches.len(), 1);
+        assert_eq!(all_dispatches[0].target_node_id, "n_primary");
+        let st_after = hub
+            .lock_memory()?
+            .get_subtask("st_compile")?
+            .ok_or(ErrCode::InvalidPayload)?;
+        assert_eq!(st_after.owner_node_id.as_deref(), Some("n_primary"));
+        assert_eq!(st_after.status, SubtaskStatus::Running);
+        Ok(())
+    }
+
+    #[test]
+    fn reconcile_authoritative_snapshot_prunes_zombie_active_turns_and_restores_idle()
+    -> Result<(), ErrCode> {
+        let hub = HubEngine::new()?;
+        let base_ts = 1_798_060_000;
+        hub.create_space(make_space("sp_z", vec!["n_zombie"]))?;
+        hub.handle_node_register(make_reg("n_zombie"), base_ts)?;
+
+        let dispatch = hub.submit_client_input(
+            "u_boss",
+            ClientInputPayload {
+                space_id: "sp_z".to_string(),
+                target_node_id: Some("n_zombie".to_string()),
+                input_type: 0,
+                content: "hello".to_string(),
+            },
+            base_ts + 1,
+        )?;
+        hub.handle_node_state_change(
+            StateChangePayload {
+                node_id: "n_zombie".to_string(),
+                space_id: Some("sp_z".to_string()),
+                prev_state: LifecycleState::Idle,
+                next_state: LifecycleState::Busy,
+                reason_code: ReasonCode::EventWake,
+                turn_id: Some(dispatch.payload.turn_id.clone()),
+            },
+            base_ts + 2,
+        )?;
+        // Also remove from reliability persisted map to test direct NodeRegistry zombie pruning.
+        let _ = hub.reliability.remove_in_flight(&dispatch.payload.turn_id);
+
+        let (report, _) = hub.reconcile_node_state(
+            "n_zombie",
+            NodeReconcileRequest {
+                in_flight_turn_ids: Vec::new(),
+                completed_turns: Vec::new(),
+            },
+            base_ts + 5,
+        )?;
+        assert!(
+            report
+                .reconciled_missing_requeueable
+                .contains(&dispatch.payload.turn_id)
+        );
+        let rec = hub
+            .nodes
+            .get_node("n_zombie")?
+            .ok_or(ErrCode::NodeNotFound)?;
+        assert!(rec.active_turns.is_empty());
+        assert_eq!(rec.meta.lifecycle_state, LifecycleState::Idle);
         Ok(())
     }
 }
