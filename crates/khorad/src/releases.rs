@@ -494,26 +494,40 @@ pub fn record_node_runtime(
         .engine()
         .put_ext_doc(NODE_RUNTIME_EXT_NS, node_id, val, now_ts)?;
 
-    // Auto-complete any in-flight upgrade when the node reconnects with the target version.
-    if !rec.adapter_version.is_empty()
+    // Auto-complete any in-flight upgrade when the node reconnects with the target version,
+    // or quarantine a failed handover when the node reconnects still on the old version after
+    // reaching `verifying` / `restarting` (preventing infinite `idle_auto` reconnect loops).
+    if let Some(reported_ver) = adapter_version.map(str::trim).filter(|s| !s.is_empty())
         && let Some(mut upg) = get_node_upgrade(state, node_id)
-        && matches!(
+    {
+        if matches!(
             upg.state.as_str(),
             "dispatched" | "downloading" | "building" | "verifying" | "restarting"
-        )
-        && upg
-            .to_version
-            .as_deref()
-            .is_some_and(|tv| tv == rec.adapter_version)
-    {
-        upg.state = "completed".to_string();
-        upg.detail = Some(format!(
-            "Node reconnected on adapter version {}",
-            rec.adapter_version
-        ));
-        upg.updated_at = now_ts;
-        let _ = save_node_upgrade(state, &upg, now_ts);
-        emit_upgrade_completed_event(state, &upg);
+        ) && upg.to_version.as_deref() == Some(reported_ver)
+        {
+            upg.state = "completed".to_string();
+            upg.detail = Some(format!(
+                "Node reconnected on adapter version {reported_ver}"
+            ));
+            upg.updated_at = now_ts;
+            let _ = save_node_upgrade(state, &upg, now_ts);
+            emit_upgrade_completed_event(state, &upg);
+        } else if matches!(upg.state.as_str(), "verifying" | "restarting")
+            && upg
+                .to_version
+                .as_deref()
+                .is_some_and(|tv| tv != reported_ver)
+        {
+            let prev_state = upg.state.clone();
+            let target_ver = upg.to_version.clone().unwrap_or_default();
+            upg.state = "failed".to_string();
+            upg.detail = Some(format!(
+                "Node reconnected on {reported_ver} after {prev_state} toward {target_ver}; auto-retry quarantined."
+            ));
+            upg.updated_at = now_ts;
+            let _ = save_node_upgrade(state, &upg, now_ts);
+            emit_upgrade_failed_event(state, &upg);
+        }
     }
 
     Ok(rec)
@@ -570,12 +584,12 @@ fn should_offer_auto_release(
     {
         return false;
     }
-    // Do not auto-offer the exact same version that already failed/quarantined on this node
-    // unless a newer artifact was uploaded after that failure.
+    // Do not auto-offer the exact same version that already failed, rolled back, or got stuck
+    // repeatedly trying on this node unless a newer artifact was uploaded after that event.
     if let Some(upg) = last_upgrade
-        && upg.state == "failed"
         && upg.to_version.as_deref() == Some(cand)
         && candidate_uploaded_at <= upg.updated_at
+        && matches!(upg.state.as_str(), "failed" | "rolled_back")
     {
         return false;
     }

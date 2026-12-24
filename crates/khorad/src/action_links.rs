@@ -442,9 +442,7 @@ impl ActionLinkManager {
                     ),
                 });
             }
-            "agent_notify_human"
-                if data.get("kind").and_then(Value::as_str) == Some("execution_stall_alert") =>
-            {
+            "execution_stall" | "turn_recovery" => {
                 if let Some(node_id) = data
                     .get("node_id")
                     .and_then(Value::as_str)

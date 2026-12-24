@@ -1,6 +1,7 @@
 //! Background 24/7 maintenance loop for `khorad`:
 //! heartbeat watchdog (`reason=302`), idle auto-sleep (`2 -> 5`), and periodic 0-Token memory decay.
 
+use std::collections::{BTreeMap, VecDeque};
 use std::env;
 use std::sync::Arc;
 use std::time::Duration;
@@ -32,6 +33,21 @@ pub const DEFAULT_AUTONOMOUS_PULSE_SEC: u64 = 0;
 /// Default 0-Token turn-stall alert threshold in seconds (`KHORA_TURN_STALL_ALERT_SEC`; 30 min, `0` disables).
 pub const DEFAULT_TURN_STALL_ALERT_SEC: u64 = 1_800;
 
+/// Default offline alert debounce delay in seconds (`KHORA_NODE_OFFLINE_DEBOUNCE_SEC`; absorbs brief reconnects/restarts).
+pub const DEFAULT_NODE_OFFLINE_DEBOUNCE_SEC: u64 = 15;
+
+/// Default sliding window in seconds for detecting node connection flapping (`KHORA_NODE_FLAP_WINDOW_SEC`).
+pub const DEFAULT_NODE_FLAP_WINDOW_SEC: u64 = 120;
+
+/// Default offline transition count inside the flap window before muting individual alerts (`KHORA_NODE_FLAP_THRESHOLD`; `0` disables).
+pub const DEFAULT_NODE_FLAP_THRESHOLD: usize = 3;
+
+/// Default cooldown in seconds between aggregated flapping alerts per node (`KHORA_NODE_FLAP_COOLDOWN_SEC`).
+pub const DEFAULT_NODE_FLAP_COOLDOWN_SEC: u64 = 300;
+
+/// Default continuous online duration in seconds required to exit flapping suppression (`KHORA_NODE_FLAP_STABLE_SEC`).
+pub const DEFAULT_NODE_FLAP_STABLE_SEC: u64 = 120;
+
 /// Timing configuration for the `khorad` background maintenance task.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MaintenanceConfig {
@@ -40,6 +56,11 @@ pub struct MaintenanceConfig {
     pub decay_interval_sec: u64,
     pub autonomous_pulse_sec: u64,
     pub turn_stall_alert_sec: u64,
+    pub node_offline_debounce_sec: u64,
+    pub node_flap_window_sec: u64,
+    pub node_flap_threshold: usize,
+    pub node_flap_cooldown_sec: u64,
+    pub node_flap_stable_sec: u64,
 }
 
 impl Default for MaintenanceConfig {
@@ -50,13 +71,19 @@ impl Default for MaintenanceConfig {
             decay_interval_sec: DEFAULT_DECAY_INTERVAL_SEC,
             autonomous_pulse_sec: DEFAULT_AUTONOMOUS_PULSE_SEC,
             turn_stall_alert_sec: DEFAULT_TURN_STALL_ALERT_SEC,
+            node_offline_debounce_sec: DEFAULT_NODE_OFFLINE_DEBOUNCE_SEC,
+            node_flap_window_sec: DEFAULT_NODE_FLAP_WINDOW_SEC,
+            node_flap_threshold: DEFAULT_NODE_FLAP_THRESHOLD,
+            node_flap_cooldown_sec: DEFAULT_NODE_FLAP_COOLDOWN_SEC,
+            node_flap_stable_sec: DEFAULT_NODE_FLAP_STABLE_SEC,
         }
     }
 }
 
 impl MaintenanceConfig {
     /// Parses `KHORA_MAINT_TICK_SEC`, `KHORA_HEARTBEAT_TIMEOUT_SEC`, `KHORA_DECAY_INTERVAL_SEC`,
-    /// optional `KHORA_AUTONOMOUS_PULSE_SEC`, and optional `KHORA_TURN_STALL_ALERT_SEC`.
+    /// optional `KHORA_AUTONOMOUS_PULSE_SEC`, `KHORA_TURN_STALL_ALERT_SEC`, and node presence
+    /// debounce / flap suppression settings.
     pub fn from_env() -> Result<Self, ErrCode> {
         let tick = parse_positive_u64_opt(
             env::var("KHORA_MAINT_TICK_SEC").ok().as_deref(),
@@ -70,28 +97,55 @@ impl MaintenanceConfig {
             env::var("KHORA_DECAY_INTERVAL_SEC").ok().as_deref(),
             DEFAULT_DECAY_INTERVAL_SEC,
         )?;
-        let pulse = match env::var("KHORA_AUTONOMOUS_PULSE_SEC") {
-            Ok(raw) if !raw.trim().is_empty() => raw
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| ErrCode::InvalidPayload)?,
-            _ => DEFAULT_AUTONOMOUS_PULSE_SEC,
-        };
-        let turn_stall = match env::var("KHORA_TURN_STALL_ALERT_SEC") {
-            Ok(raw) if !raw.trim().is_empty() => raw
-                .trim()
-                .parse::<u64>()
-                .map_err(|_| ErrCode::InvalidPayload)?,
-            _ => DEFAULT_TURN_STALL_ALERT_SEC,
-        };
+        let pulse = parse_nonneg_u64_opt(
+            env::var("KHORA_AUTONOMOUS_PULSE_SEC").ok().as_deref(),
+            DEFAULT_AUTONOMOUS_PULSE_SEC,
+        )?;
+        let turn_stall = parse_nonneg_u64_opt(
+            env::var("KHORA_TURN_STALL_ALERT_SEC").ok().as_deref(),
+            DEFAULT_TURN_STALL_ALERT_SEC,
+        )?;
+        let node_offline_debounce_sec = parse_nonneg_u64_opt(
+            env::var("KHORA_NODE_OFFLINE_DEBOUNCE_SEC").ok().as_deref(),
+            DEFAULT_NODE_OFFLINE_DEBOUNCE_SEC,
+        )?;
+        let node_flap_window_sec = parse_positive_u64_opt(
+            env::var("KHORA_NODE_FLAP_WINDOW_SEC").ok().as_deref(),
+            DEFAULT_NODE_FLAP_WINDOW_SEC,
+        )?;
+        let node_flap_threshold = usize::try_from(parse_nonneg_u64_opt(
+            env::var("KHORA_NODE_FLAP_THRESHOLD").ok().as_deref(),
+            DEFAULT_NODE_FLAP_THRESHOLD as u64,
+        )?)
+        .map_err(|_| ErrCode::InvalidPayload)?;
+        let node_flap_cooldown_sec = parse_positive_u64_opt(
+            env::var("KHORA_NODE_FLAP_COOLDOWN_SEC").ok().as_deref(),
+            DEFAULT_NODE_FLAP_COOLDOWN_SEC,
+        )?;
+        let node_flap_stable_sec = parse_positive_u64_opt(
+            env::var("KHORA_NODE_FLAP_STABLE_SEC").ok().as_deref(),
+            DEFAULT_NODE_FLAP_STABLE_SEC,
+        )?;
         Ok(Self {
             tick_interval_sec: tick,
             heartbeat_timeout_sec: hb_timeout,
             decay_interval_sec: decay,
             autonomous_pulse_sec: pulse,
             turn_stall_alert_sec: turn_stall,
+            node_offline_debounce_sec,
+            node_flap_window_sec,
+            node_flap_threshold,
+            node_flap_cooldown_sec,
+            node_flap_stable_sec,
         })
     }
+}
+
+fn parse_nonneg_u64_opt(raw: Option<&str>, default_val: u64) -> Result<u64, ErrCode> {
+    let Some(s) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Ok(default_val);
+    };
+    s.parse::<u64>().map_err(|_| ErrCode::InvalidPayload)
 }
 
 fn parse_positive_u64_opt(raw: Option<&str>, default_val: u64) -> Result<u64, ErrCode> {
@@ -109,11 +163,39 @@ fn parse_positive_u64_opt(raw: Option<&str>, default_val: u64) -> Result<u64, Er
 /// including the real-time EventBus -> Human-Awareness Webhook bridge.
 #[must_use]
 pub fn spawn_maintenance_loop(state: Arc<HubState>, cfg: MaintenanceConfig) -> JoinHandle<()> {
+    if cfg.turn_stall_alert_sec > 0 {
+        let mut stall_policy = state.engine().stall_policy();
+        stall_policy.generic_stall_alert_sec = cfg.turn_stall_alert_sec;
+        let _ = state.engine().set_stall_policy(stall_policy);
+    }
     let bridge_state = Arc::clone(&state);
+    let presence_cfg = NodePresenceGuardConfig::from_maintenance(&cfg);
     tokio::spawn(async move {
         let mut rx = bridge_state.engine().events().subscribe();
+        let mut presence_guard = NodePresenceAlertGuard::new(presence_cfg);
+        let mut presence_ticker = interval(Duration::from_secs(2));
+        presence_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
+        presence_ticker.tick().await;
         loop {
-            match rx.recv().await {
+            let received = tokio::select! {
+                ev = rx.recv() => Some(ev),
+                _ = presence_ticker.tick() => {
+                    let now_ts = bridge_state.now_ts();
+                    for notice in presence_guard.flush_due(now_ts) {
+                        bridge_state.emit_webhook_event(
+                            notice.event,
+                            notice.title,
+                            notice.summary,
+                            notice.data,
+                        );
+                    }
+                    None
+                }
+            };
+            let Some(received) = received else {
+                continue;
+            };
+            match received {
                 Ok(HubEvent::ApprovalPending(ap)) => {
                     let st = Arc::clone(&bridge_state);
                     tokio::spawn(async move {
@@ -358,49 +440,22 @@ pub fn spawn_maintenance_loop(state: Arc<HubState>, cfg: MaintenanceConfig) -> J
                         ws.data.clone(),
                     );
                 }
-                Ok(HubEvent::NodeState(sc))
-                    if should_emit_node_offline_alert(
+                Ok(HubEvent::NodeState(sc)) => {
+                    let now_ts = bridge_state.now_ts();
+                    for notice in presence_guard.on_node_state(
+                        &sc.node_id,
                         sc.prev_state,
                         sc.next_state,
                         sc.reason_code,
-                    ) =>
-                {
-                    let reason = offline_reason_text(sc.reason_code);
-                    bridge_state.emit_webhook_event(
-                        "node_alert",
-                        format!("Node {} went offline ({reason})", sc.node_id),
-                        format!(
-                            "node_id={} | prev_state={} | reason_code={}",
-                            sc.node_id, sc.prev_state as u8, sc.reason_code as u16
-                        ),
-                        json!({
-                            "node_id": sc.node_id,
-                            "prev_state": sc.prev_state as u8,
-                            "reason_code": sc.reason_code as u16,
-                            "reason": reason,
-                        }),
-                    );
-                }
-                Ok(HubEvent::NodeState(sc))
-                    if sc.next_state == LifecycleState::Idle
-                        && matches!(
-                            sc.prev_state,
-                            LifecycleState::Offline | LifecycleState::Unregistered
-                        ) =>
-                {
-                    bridge_state.emit_webhook_event(
-                        "node_online",
-                        format!("Node {} is online and ready", sc.node_id),
-                        format!(
-                            "node_id={} | prev_state={}",
-                            sc.node_id, sc.prev_state as u8
-                        ),
-                        json!({
-                            "node_id": sc.node_id,
-                            "prev_state": sc.prev_state as u8,
-                            "reason_code": sc.reason_code as u16,
-                        }),
-                    );
+                        now_ts,
+                    ) {
+                        bridge_state.emit_webhook_event(
+                            notice.event,
+                            notice.title,
+                            notice.summary,
+                            notice.data,
+                        );
+                    }
                 }
                 Ok(_) => {}
                 Err(RecvError::Lagged(_)) => continue,
@@ -695,6 +750,283 @@ fn offline_reason_text(reason_code: ReasonCode) -> &'static str {
     }
 }
 
+/// Configuration for `NodePresenceAlertGuard` (offline debounce + flapping suppression).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct NodePresenceGuardConfig {
+    offline_debounce_sec: i64,
+    flap_window_sec: i64,
+    flap_threshold: usize,
+    flap_cooldown_sec: i64,
+    flap_stable_sec: i64,
+}
+
+impl NodePresenceGuardConfig {
+    fn from_maintenance(cfg: &MaintenanceConfig) -> Self {
+        Self {
+            offline_debounce_sec: i64::try_from(cfg.node_offline_debounce_sec).unwrap_or(i64::MAX),
+            flap_window_sec: i64::try_from(cfg.node_flap_window_sec).unwrap_or(i64::MAX),
+            flap_threshold: cfg.node_flap_threshold,
+            flap_cooldown_sec: i64::try_from(cfg.node_flap_cooldown_sec).unwrap_or(i64::MAX),
+            flap_stable_sec: i64::try_from(cfg.node_flap_stable_sec).unwrap_or(i64::MAX),
+        }
+    }
+}
+
+/// Outbound webhook payload produced by `NodePresenceAlertGuard`.
+#[derive(Debug, Clone, PartialEq)]
+struct PresenceWebhookEvent {
+    event: &'static str,
+    title: String,
+    summary: String,
+    data: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct PendingOfflineAlert {
+    due_ts: i64,
+    prev_state: u8,
+    reason_code: u16,
+    reason: &'static str,
+}
+
+#[derive(Debug, Default)]
+struct NodePresenceState {
+    recent_offline_ts: VecDeque<i64>,
+    pending_offline: Option<PendingOfflineAlert>,
+    announced_offline: bool,
+    flapping: bool,
+    last_flap_alert_ts: Option<i64>,
+    suppressed_transitions: u32,
+    online_since_ts: Option<i64>,
+    last_quota_alert_ts: Option<i64>,
+}
+
+/// Anti-storm guard for `node_alert` and `node_online` webhooks.
+///
+/// 1. Debounces transient disconnects (`offline_debounce_sec`) so brief restarts/upgrades
+///    produce zero channel noise (both the delayed offline alert and paired online alert are skipped).
+/// 2. Detects rapid flapping (`>= flap_threshold` disconnects within `flap_window_sec`),
+///    emits a single aggregated flapping `node_alert` (rate-limited by `flap_cooldown_sec`),
+///    and mutes individual offline/online pings until the node stays continuously online for
+///    `flap_stable_sec`, at which point a single recovery `node_online` is emitted.
+#[derive(Debug)]
+struct NodePresenceAlertGuard {
+    cfg: NodePresenceGuardConfig,
+    nodes: BTreeMap<String, NodePresenceState>,
+}
+
+impl NodePresenceAlertGuard {
+    fn new(cfg: NodePresenceGuardConfig) -> Self {
+        Self {
+            cfg,
+            nodes: BTreeMap::new(),
+        }
+    }
+
+    fn on_node_state(
+        &mut self,
+        node_id: &str,
+        prev_state: LifecycleState,
+        next_state: LifecycleState,
+        reason_code: ReasonCode,
+        now_ts: i64,
+    ) -> Vec<PresenceWebhookEvent> {
+        let mut out = Vec::new();
+        let entry = self.nodes.entry(node_id.to_string()).or_default();
+
+        if reason_code == ReasonCode::QuotaExhausted {
+            let cooldown_ok = entry
+                .last_quota_alert_ts
+                .is_none_or(|t| now_ts.saturating_sub(t) >= self.cfg.flap_cooldown_sec);
+            if cooldown_ok {
+                entry.last_quota_alert_ts = Some(now_ts);
+                let reason = offline_reason_text(reason_code);
+                out.push(PresenceWebhookEvent {
+                    event: "node_alert",
+                    title: format!("Node {node_id} paused ({reason})"),
+                    summary: format!(
+                        "node_id={node_id} | prev_state={} | reason_code={}",
+                        prev_state as u8, reason_code as u16
+                    ),
+                    data: json!({
+                        "node_id": node_id,
+                        "prev_state": prev_state as u8,
+                        "reason_code": reason_code as u16,
+                        "reason": reason,
+                    }),
+                });
+            }
+            return out;
+        }
+
+        if should_emit_node_offline_alert(prev_state, next_state, reason_code) {
+            entry.online_since_ts = None;
+            let cutoff = now_ts.saturating_sub(self.cfg.flap_window_sec);
+            while entry
+                .recent_offline_ts
+                .front()
+                .is_some_and(|&ts| ts < cutoff)
+            {
+                let _ = entry.recent_offline_ts.pop_front();
+            }
+            entry.recent_offline_ts.push_back(now_ts);
+
+            let reason = offline_reason_text(reason_code);
+            let flap_triggered =
+                self.cfg.flap_threshold > 0 && entry.recent_offline_ts.len() >= self.cfg.flap_threshold;
+
+            if flap_triggered || entry.flapping {
+                entry.flapping = true;
+                entry.pending_offline = None;
+                let cooldown_ok = entry
+                    .last_flap_alert_ts
+                    .is_none_or(|t| now_ts.saturating_sub(t) >= self.cfg.flap_cooldown_sec);
+                if flap_triggered && cooldown_ok {
+                    let count = entry.recent_offline_ts.len();
+                    entry.last_flap_alert_ts = Some(now_ts);
+                    entry.announced_offline = true;
+                    entry.suppressed_transitions = 0;
+                    out.push(PresenceWebhookEvent {
+                        event: "node_alert",
+                        title: format!(
+                            "Node {node_id} is flapping ({count}x in {}s; alerts muted)",
+                            self.cfg.flap_window_sec
+                        ),
+                        summary: format!(
+                            "node_id={node_id} | disconnects={count} | window_sec={} | reason={reason} | individual online/offline alerts muted until connection stabilizes",
+                            self.cfg.flap_window_sec
+                        ),
+                        data: json!({
+                            "node_id": node_id,
+                            "prev_state": prev_state as u8,
+                            "reason_code": reason_code as u16,
+                            "reason": reason,
+                            "flapping": true,
+                            "flap_count": count,
+                            "window_sec": self.cfg.flap_window_sec,
+                        }),
+                    });
+                } else {
+                    entry.suppressed_transitions = entry.suppressed_transitions.saturating_add(1);
+                }
+                return out;
+            }
+
+            if self.cfg.offline_debounce_sec <= 0 {
+                entry.announced_offline = true;
+                out.push(PresenceWebhookEvent {
+                    event: "node_alert",
+                    title: format!("Node {node_id} went offline ({reason})"),
+                    summary: format!(
+                        "node_id={node_id} | prev_state={} | reason_code={}",
+                        prev_state as u8, reason_code as u16
+                    ),
+                    data: json!({
+                        "node_id": node_id,
+                        "prev_state": prev_state as u8,
+                        "reason_code": reason_code as u16,
+                        "reason": reason,
+                    }),
+                });
+            } else {
+                entry.pending_offline = Some(PendingOfflineAlert {
+                    due_ts: now_ts.saturating_add(self.cfg.offline_debounce_sec),
+                    prev_state: prev_state as u8,
+                    reason_code: reason_code as u16,
+                    reason,
+                });
+            }
+            return out;
+        }
+
+        let came_online = matches!(
+            next_state,
+            LifecycleState::Idle | LifecycleState::Busy | LifecycleState::Sleeping
+        ) && matches!(
+            prev_state,
+            LifecycleState::Offline | LifecycleState::Unregistered
+        );
+
+        if came_online {
+            entry.online_since_ts = Some(now_ts);
+            if entry.flapping {
+                entry.suppressed_transitions = entry.suppressed_transitions.saturating_add(1);
+                return out;
+            }
+            if entry.pending_offline.take().is_some() {
+                // Transient disconnect resolved inside the debounce window: stay silent.
+                return out;
+            }
+            if next_state == LifecycleState::Idle {
+                entry.announced_offline = false;
+                out.push(PresenceWebhookEvent {
+                    event: "node_online",
+                    title: format!("Node {node_id} is online and ready"),
+                    summary: format!("node_id={node_id} | prev_state={}", prev_state as u8),
+                    data: json!({
+                        "node_id": node_id,
+                        "prev_state": prev_state as u8,
+                        "reason_code": reason_code as u16,
+                    }),
+                });
+            }
+        }
+
+        out
+    }
+
+    fn flush_due(&mut self, now_ts: i64) -> Vec<PresenceWebhookEvent> {
+        let mut out = Vec::new();
+        for (node_id, entry) in &mut self.nodes {
+            if let Some(pending) = entry.pending_offline
+                && now_ts >= pending.due_ts
+            {
+                entry.pending_offline = None;
+                entry.announced_offline = true;
+                out.push(PresenceWebhookEvent {
+                    event: "node_alert",
+                    title: format!("Node {node_id} went offline ({})", pending.reason),
+                    summary: format!(
+                        "node_id={node_id} | prev_state={} | reason_code={}",
+                        pending.prev_state, pending.reason_code
+                    ),
+                    data: json!({
+                        "node_id": node_id,
+                        "prev_state": pending.prev_state,
+                        "reason_code": pending.reason_code,
+                        "reason": pending.reason,
+                    }),
+                });
+            }
+
+            if entry.flapping
+                && let Some(since) = entry.online_since_ts
+                && now_ts.saturating_sub(since) >= self.cfg.flap_stable_sec
+            {
+                entry.flapping = false;
+                entry.announced_offline = false;
+                entry.recent_offline_ts.clear();
+                let suppressed = std::mem::take(&mut entry.suppressed_transitions);
+                out.push(PresenceWebhookEvent {
+                    event: "node_online",
+                    title: format!("Node {node_id} connection stabilized"),
+                    summary: format!(
+                        "node_id={node_id} | recovered from flapping ({suppressed} suppressed transitions)"
+                    ),
+                    data: json!({
+                        "node_id": node_id,
+                        "prev_state": LifecycleState::Offline as u8,
+                        "reason_code": ReasonCode::Normal as u16,
+                        "recovered_from_flapping": true,
+                        "suppressed_transitions": suppressed,
+                    }),
+                });
+            }
+        }
+        out
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -764,5 +1096,170 @@ mod tests {
             offline_reason_text(ReasonCode::QuotaExhausted),
             "daily_budget_or_quota_exhausted (201)"
         );
+    }
+
+    #[test]
+    fn presence_guard_suppresses_brief_reconnect_blip_and_alerts_real_outage() {
+        let mut guard = NodePresenceAlertGuard::new(NodePresenceGuardConfig::from_maintenance(
+            &MaintenanceConfig::default(),
+        ));
+
+        // 1) Transient 5s reconnect inside the 15s debounce window -> 0 notifications.
+        assert!(
+            guard
+                .on_node_state(
+                    "n_deepseek",
+                    LifecycleState::Idle,
+                    LifecycleState::Offline,
+                    ReasonCode::GracefulDisconnect,
+                    1_000,
+                )
+                .is_empty()
+        );
+        assert!(guard.flush_due(1_004).is_empty());
+        assert!(
+            guard
+                .on_node_state(
+                    "n_deepseek",
+                    LifecycleState::Offline,
+                    LifecycleState::Idle,
+                    ReasonCode::Normal,
+                    1_005,
+                )
+                .is_empty()
+        );
+        assert!(guard.flush_due(1_020).is_empty());
+
+        // 2) Persistent outage (>= 15s) -> 1 offline alert + 1 online recovery alert.
+        assert!(
+            guard
+                .on_node_state(
+                    "n_gemini",
+                    LifecycleState::Busy,
+                    LifecycleState::Offline,
+                    ReasonCode::HeartbeatTimeout,
+                    2_000,
+                )
+                .is_empty()
+        );
+        assert!(guard.flush_due(2_014).is_empty());
+        let due = guard.flush_due(2_015);
+        assert_eq!(due.len(), 1);
+        assert_eq!(due[0].event, "node_alert");
+        assert!(due[0].title.contains("n_gemini"));
+
+        let rec = guard.on_node_state(
+            "n_gemini",
+            LifecycleState::Offline,
+            LifecycleState::Idle,
+            ReasonCode::Normal,
+            2_100,
+        );
+        assert_eq!(rec.len(), 1);
+        assert_eq!(rec[0].event, "node_online");
+        assert!(rec[0].title.contains("n_gemini"));
+    }
+
+    #[test]
+    fn presence_guard_collapses_rapid_flapping_storm_and_emits_single_recovery() {
+        let mut guard = NodePresenceAlertGuard::new(NodePresenceGuardConfig::from_maintenance(
+            &MaintenanceConfig::default(),
+        ));
+
+        let mut emitted = Vec::new();
+        // Simulate 10 rapid 4-second disconnect/reconnect cycles (20 transitions in 40s).
+        for cycle in 0..10_i64 {
+            let off_ts = 10_000 + cycle * 4;
+            let on_ts = off_ts + 2;
+            emitted.extend(guard.on_node_state(
+                "n_deepseek",
+                LifecycleState::Idle,
+                LifecycleState::Offline,
+                ReasonCode::GracefulDisconnect,
+                off_ts,
+            ));
+            emitted.extend(guard.flush_due(off_ts + 1));
+            emitted.extend(guard.on_node_state(
+                "n_deepseek",
+                LifecycleState::Offline,
+                LifecycleState::Idle,
+                ReasonCode::Normal,
+                on_ts,
+            ));
+            emitted.extend(guard.flush_due(on_ts + 1));
+        }
+
+        // Entire 20-transition storm collapses into EXACTLY 1 flapping alert!
+        assert_eq!(emitted.len(), 1);
+        assert_eq!(emitted[0].event, "node_alert");
+        assert_eq!(emitted[0].data["flapping"], true);
+        assert_eq!(emitted[0].data["flap_count"], 3);
+
+        // Another node experiencing a real outage is unaffected by n_deepseek flapping.
+        assert!(
+            guard
+                .on_node_state(
+                    "n_mac_codex",
+                    LifecycleState::Idle,
+                    LifecycleState::Offline,
+                    ReasonCode::HeartbeatTimeout,
+                    10_050,
+                )
+                .is_empty()
+        );
+        let codex_due = guard.flush_due(10_065);
+        assert_eq!(codex_due.len(), 1);
+        assert_eq!(codex_due[0].data["node_id"], "n_mac_codex");
+
+        // n_deepseek stays online from t=10_038; before 120s -> still muted; at +120s -> 1 stabilized recovery!
+        assert!(guard.flush_due(10_157).is_empty());
+        let stabilized = guard.flush_due(10_158);
+        assert_eq!(stabilized.len(), 1);
+        assert_eq!(stabilized[0].event, "node_online");
+        assert_eq!(stabilized[0].data["node_id"], "n_deepseek");
+        assert_eq!(stabilized[0].data["recovered_from_flapping"], true);
+        assert!(
+            stabilized[0].data["suppressed_transitions"]
+                .as_u64()
+                .unwrap_or(0)
+                >= 10
+        );
+    }
+
+    #[test]
+    fn presence_guard_rate_limits_quota_exhausted_alerts() {
+        let mut guard = NodePresenceAlertGuard::new(NodePresenceGuardConfig::from_maintenance(
+            &MaintenanceConfig::default(),
+        ));
+
+        let first = guard.on_node_state(
+            "n_deepseek",
+            LifecycleState::Idle,
+            LifecycleState::Blocked,
+            ReasonCode::QuotaExhausted,
+            5_000,
+        );
+        assert_eq!(first.len(), 1);
+        assert_eq!(first[0].event, "node_alert");
+
+        // Second quota hit inside 300s cooldown is suppressed.
+        let second = guard.on_node_state(
+            "n_deepseek",
+            LifecycleState::Idle,
+            LifecycleState::Blocked,
+            ReasonCode::QuotaExhausted,
+            5_100,
+        );
+        assert!(second.is_empty());
+
+        // After cooldown elapses, quota alert fires again.
+        let third = guard.on_node_state(
+            "n_deepseek",
+            LifecycleState::Idle,
+            LifecycleState::Blocked,
+            ReasonCode::QuotaExhausted,
+            5_300,
+        );
+        assert_eq!(third.len(), 1);
     }
 }

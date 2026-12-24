@@ -1185,10 +1185,19 @@ pub async fn execute_inbound_message_with_progress(
             } else {
                 None
             };
+            let quoted_is_alert = quoted_entry.as_ref().is_some_and(|e| e.role == "alert");
+
+            let sticky_thread_target = if explicit_target.is_none() && quoted_target.is_none() {
+                recent_sticky_thread_node(state, &thread_doc, now_ts)
+            } else {
+                None
+            };
 
             let routing_text = build_routing_hint_text(
+                &thread_doc,
                 quoted_entry.as_ref(),
                 msg.quoted_text.as_deref(),
+                sticky_thread_target.as_deref(),
                 &msg_text,
             );
             let hint_space_id =
@@ -1253,14 +1262,13 @@ pub async fn execute_inbound_message_with_progress(
                 jev_picked = route.target_node;
             }
 
-            let sticky_thread_target = if explicit_target.is_none()
-                && quoted_target.is_none()
-                && jev_picked.is_none()
-            {
-                recent_sticky_thread_node(state, &thread_doc, now_ts)
-            } else {
-                None
-            };
+            let allow_busy_triage = should_allow_busy_triage(
+                explicit_target.is_some(),
+                quoted_target.is_some(),
+                quoted_is_alert,
+                jev_picked.is_some(),
+                sticky_thread_target.is_some(),
+            );
 
             let chosen_node_initial = explicit_target
                 .clone()
@@ -1269,16 +1277,17 @@ pub async fn execute_inbound_message_with_progress(
                 .or(sticky_thread_target)
                 .or_else(|| pick_default_chat_node(state));
 
-            // Busy-Aware IM Triage: if the user did NOT explicitly @-pin a node, and the
-            // implicitly routed node (e.g. an alert sender) is currently Busy on a long background
-            // task, hand off immediate explanation/triage to an Idle online teammate (with full
-            // quoted alert context) instead of stalling the user behind a 15-minute queue!
+            // Busy-Aware IM Triage: ONLY reroute away from a busy node when there is NO active
+            // target commitment (no explicit mention, no quoted assistant reply, no JEV target,
+            // and no recent sticky thread partner) — or when replying to a system alert about a
+            // stalled node. Never hijack an ongoing conversation or JEV-routed turn, and never
+            // inject workflow directives telling the peer to create goals.
             let mut busy_triage_note: Option<String> = None;
             let chosen_node = match chosen_node_initial {
-                Some(ref nid) if explicit_target.is_none() && is_node_currently_busy(state, nid) => {
+                Some(ref nid) if allow_busy_triage && is_node_currently_busy(state, nid) => {
                     if let Some(idle_peer) = pick_idle_triage_node(state, Some(nid)) {
                         busy_triage_note = Some(format!(
-                            "`{nid}` is currently busy on an active background task, so `{idle_peer}` is handling this reply immediately with the full quoted alert/conversation context. If follow-up execution is needed, use `khora_goal_create` or `khora_speak`."
+                            "`{nid}` is currently busy, so `{idle_peer}` is handling this reply with the quoted context."
                         ));
                         Some(idle_peer)
                     } else {
@@ -2220,9 +2229,27 @@ fn recent_sticky_thread_node(
     }
 }
 
+fn should_allow_busy_triage(
+    has_explicit_target: bool,
+    has_quoted_target: bool,
+    quoted_is_alert: bool,
+    has_jev_target: bool,
+    has_sticky_thread_target: bool,
+) -> bool {
+    if has_explicit_target {
+        return false;
+    }
+    if has_quoted_target {
+        return quoted_is_alert;
+    }
+    !has_jev_target && !has_sticky_thread_target
+}
+
 fn build_routing_hint_text(
+    thread: &ChannelThreadDoc,
     quoted_entry: Option<&ChannelThreadEntry>,
     raw_quoted_text: Option<&str>,
+    sticky_node_id: Option<&str>,
     user_text: &str,
 ) -> String {
     let quote_body = quoted_entry
@@ -2230,10 +2257,27 @@ fn build_routing_hint_text(
         .or(raw_quoted_text)
         .map(str::trim)
         .filter(|s| !s.is_empty());
-    match quote_body {
-        Some(q) => format!("[Quoted: {}] {}", truncate_thread_text(q, 240), user_text.trim()),
-        None => user_text.to_string(),
+    if let Some(q) = quote_body {
+        return format!(
+            "[Quoted: {}] {}",
+            truncate_thread_text(q, 240),
+            user_text.trim()
+        );
     }
+    if let Some(sticky_nid) = sticky_node_id
+        && let Some(last_assistant) = thread
+            .entries
+            .iter()
+            .rev()
+            .find(|e| e.role == "assistant" && e.node_id.as_deref() == Some(sticky_nid))
+    {
+        return format!(
+            "[Recent IM dialogue with {sticky_nid}: {}] {}",
+            truncate_thread_text(&last_assistant.text, 240),
+            user_text.trim()
+        );
+    }
+    user_text.to_string()
 }
 
 /// Composes the inbound prompt with native IM quote-reply context and isolated IM conversation
@@ -2649,5 +2693,45 @@ mod tests {
         assert!(prompt.contains("alert(worker_a)"));
         assert!(prompt.contains("collector process stuck in D-state for 98m"));
         assert!(prompt.contains("[Current User Message]\nWhat happened and how do we fix it?"));
+    }
+
+    #[test]
+    fn busy_triage_never_hijacks_explicit_quoted_assistant_jev_or_sticky_targets() {
+        // Explicit target -> never hijack.
+        assert!(!should_allow_busy_triage(true, false, false, false, false));
+        // Quoted assistant reply -> never hijack.
+        assert!(!should_allow_busy_triage(false, true, false, false, false));
+        // JEV-selected target -> never hijack (JEV already saw busy state).
+        assert!(!should_allow_busy_triage(false, false, false, true, false));
+        // Sticky thread conversation partner -> never hijack.
+        assert!(!should_allow_busy_triage(false, false, false, false, true));
+        // Quoted system alert (e.g. execution_stall) -> allowed to triage to idle peer.
+        assert!(should_allow_busy_triage(false, true, true, false, false));
+        // Cold default fallback with no context -> allowed to pick idle peer.
+        assert!(should_allow_busy_triage(false, false, false, false, false));
+    }
+
+    #[test]
+    fn routing_hint_includes_recent_im_sticky_partner_for_short_followups() {
+        let doc = ChannelThreadDoc {
+            entries: vec![ChannelThreadEntry {
+                message_ids: vec!["kh_card_99".to_string()],
+                role: "assistant".to_string(),
+                actor: "n_gemini".to_string(),
+                node_id: Some("n_gemini".to_string()),
+                turn_id: Some("t_3009".to_string()),
+                event_kind: None,
+                goal_id: None,
+                subtask_id: None,
+                approval_id: None,
+                text: "Pick option 1 or 2 to proceed with #107.".to_string(),
+                ts: 1_798_104_685,
+            }],
+            updated_at: 1_798_104_685,
+        };
+        let hint = build_routing_hint_text(&doc, None, None, Some("n_gemini"), "1");
+        assert!(hint.contains("[Recent IM dialogue with n_gemini:"));
+        assert!(hint.contains("option 1 or 2"));
+        assert!(hint.ends_with("] 1"));
     }
 }

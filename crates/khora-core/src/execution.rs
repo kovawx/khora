@@ -1034,6 +1034,36 @@ impl ExecutionTracker {
             .unwrap_or_default()
     }
 
+    /// Hydrates durable alerted turn IDs from SQLite on Hub startup so restarts never re-fire
+    /// duplicate stall alerts for already-alerted turns.
+    pub fn hydrate_persisted_alerted_turns(&self, alerted: Vec<String>) {
+        if let Ok(mut state) = self.write_state() {
+            for turn_id in alerted {
+                let tid = turn_id.trim();
+                if !tid.is_empty() {
+                    state.alerted_turns.insert(tid.to_string());
+                }
+            }
+        }
+    }
+
+    /// Exports bounded alerted turn IDs (latest 200) for SQLite persistence.
+    #[must_use]
+    pub fn export_persisted_alerted_turns(&self) -> Vec<String> {
+        self.inner
+            .read()
+            .map(|g| {
+                let mut ids: Vec<String> = g.alerted_turns.iter().cloned().collect();
+                ids.sort();
+                if ids.len() > MAX_RECOVERY_AUDIT_ENTRIES {
+                    let drop_n = ids.len() - MAX_RECOVERY_AUDIT_ENTRIES;
+                    ids.drain(0..drop_n);
+                }
+                ids
+            })
+            .unwrap_or_default()
+    }
+
     /// Exports durable per-turn telemetry and stall-alert deduplication snapshots for SQLite persistence.
     #[must_use]
     pub fn export_persisted_turn_telemetry(&self) -> Vec<PersistedTurnTelemetrySnapshot> {
@@ -1629,9 +1659,20 @@ impl ExecutionTracker {
                 continue;
             }
             let node_ap = pending_approval_nodes.contains(&rec.meta.node_id);
-            for turn in &rec.active_turns {
-                let has_ap = node_ap || pending_approval_turns.contains(&turn.turn_id);
-                let view = classify_turn_inner(&state, rec, turn, has_ap, now_ts);
+            let classified: Vec<(&PendingTurn, TurnExecutionView)> = rec
+                .active_turns
+                .iter()
+                .map(|turn| {
+                    let has_ap = node_ap || pending_approval_turns.contains(&turn.turn_id);
+                    let view = classify_turn_inner(&state, rec, turn, has_ap, now_ts);
+                    (turn, view)
+                })
+                .collect();
+
+            for (turn, view) in &classified {
+                if is_queued_behind_healthy_predecessor(turn, view, &classified) {
+                    continue;
+                }
 
                 let should_alert = match view.activity {
                     ExecutionActivityKind::TrulyStalled => true,
@@ -1670,7 +1711,7 @@ impl ExecutionTracker {
                         .decision_basis
                         .sufficient_evidence_for_recovery,
                     escalated_to_human: !view.decision_basis.sufficient_evidence_for_recovery,
-                    decision_basis: view.decision_basis,
+                    decision_basis: view.decision_basis.clone(),
                 });
             }
         }
@@ -2549,6 +2590,38 @@ fn parse_trailing_seq(id: &str) -> Option<u64> {
     id.rsplit('_').next()?.parse::<u64>().ok()
 }
 
+/// Returns `true` when `turn` has never emitted post-dispatch progress (`progress_seq <= 1`,
+/// i.e. queued locally on a serial adapter) while an earlier sibling turn on the same node is
+/// still actively making healthy progress.
+///
+/// Uses a strict total order (`created_at`, then higher `progress_seq`, then `turn_id`) so two
+/// turns can never mutually suppress each other, and a genuinely stalled head turn always alerts.
+fn is_queued_behind_healthy_predecessor(
+    turn: &PendingTurn,
+    view: &TurnExecutionView,
+    all_turns: &[(&PendingTurn, TurnExecutionView)],
+) -> bool {
+    if view.decision_basis.progress_seq > 1 {
+        return false;
+    }
+    all_turns.iter().any(|(other_turn, other_view)| {
+        if other_turn.turn_id == turn.turn_id {
+            return false;
+        }
+        let other_is_healthy = !matches!(
+            other_view.activity,
+            ExecutionActivityKind::TrulyStalled | ExecutionActivityKind::TelemetryLost
+        );
+        if !other_is_healthy {
+            return false;
+        }
+        other_turn.created_at < turn.created_at
+            || (other_turn.created_at == turn.created_at
+                && (other_view.decision_basis.progress_seq > view.decision_basis.progress_seq
+                    || other_turn.turn_id < turn.turn_id))
+    })
+}
+
 fn classify_turn_inner(
     state: &ExecutionTrackerState,
     rec: &NodeRecord,
@@ -3305,6 +3378,104 @@ mod tests {
                 })
                 .count(),
             1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn queued_tail_turn_behind_healthy_head_does_not_emit_false_stall_alert() -> Result<(), ErrCode>
+    {
+        let tracker = ExecutionTracker::new();
+        let (mut rec, head_turn) = sample_node_and_turn("n_mac", "t_head", 1_000);
+        let mut tail_turn = head_turn;
+        tail_turn.turn_id = "t_tail".to_string();
+        tail_turn.created_at = 1_060;
+        rec.active_turns.push(tail_turn);
+
+        tracker.on_turn_dispatched("n_mac", "t_head", 1_000);
+        tracker.on_turn_dispatched("n_mac", "t_tail", 1_060);
+
+        // Head turn is actively building (`progress_seq` advanced + active child process).
+        // Tail turn is queued behind it (`progress_seq == 1`, silent 650s > 600s generic threshold).
+        tracker.ingest_telemetry(
+            "n_mac",
+            &ExecutionTelemetry {
+                turn_id: Some("t_head".to_string()),
+                activity: Some(ExecutionActivityKind::BuildTesting),
+                active_child_processes: Some(1),
+                command_label: Some("cargo test".to_string()),
+                progress_seq: Some(5),
+                reported_at: Some(1_700),
+                ..Default::default()
+            },
+            1_700,
+        );
+        rec.last_heartbeat_ts = 1_700;
+
+        let alerts = tracker.evaluate_stall_alerts(
+            std::slice::from_ref(&rec),
+            &HashSet::new(),
+            &HashSet::new(),
+            1_710,
+        )?;
+        assert!(
+            alerts.is_empty(),
+            "queued tail turn must not false-alert while head turn is healthy: {alerts:?}"
+        );
+
+        // If a concurrent turn actually started running (`progress_seq >= 2`) and then goes silent
+        // past the generic stall threshold, it MUST alert even while the head turn is healthy.
+        tracker.ingest_telemetry(
+            "n_mac",
+            &ExecutionTelemetry {
+                turn_id: Some("t_tail".to_string()),
+                activity: Some(ExecutionActivityKind::ModelWaiting),
+                progress_seq: Some(2),
+                reported_at: Some(1_715),
+                ..Default::default()
+            },
+            1_715,
+        );
+        tracker.on_heartbeat("n_mac", None, 2_330);
+        tracker.ingest_telemetry(
+            "n_mac",
+            &ExecutionTelemetry {
+                turn_id: Some("t_head".to_string()),
+                activity: Some(ExecutionActivityKind::BuildTesting),
+                active_child_processes: Some(1),
+                command_label: Some("cargo test".to_string()),
+                progress_seq: Some(6),
+                reported_at: Some(2_330),
+                ..Default::default()
+            },
+            2_330,
+        );
+        rec.last_heartbeat_ts = 2_330;
+
+        let alerts_after_started = tracker.evaluate_stall_alerts(
+            std::slice::from_ref(&rec),
+            &HashSet::new(),
+            &HashSet::new(),
+            2_340,
+        )?;
+        assert_eq!(alerts_after_started.len(), 1);
+        assert_eq!(alerts_after_started[0].turn_id, "t_tail");
+
+        // Persisting + hydrating alerted_turns prevents duplicate alerts across Hub restarts.
+        let persisted = tracker.export_persisted_alerted_turns();
+        assert!(persisted.iter().any(|id| id == "t_tail"));
+        let restored = ExecutionTracker::new();
+        restored.hydrate_persisted_turn_telemetry(tracker.export_persisted_turn_telemetry());
+        restored.hydrate_persisted_alerted_turns(persisted);
+        let dup_alerts = restored.evaluate_stall_alerts(
+            std::slice::from_ref(&rec),
+            &HashSet::new(),
+            &HashSet::new(),
+            2_350,
+        )?;
+        assert!(
+            !dup_alerts.iter().any(|a| a.turn_id == "t_tail"),
+            "hydrated alerted turn must not re-alert after Hub restart: {dup_alerts:?}"
         );
         Ok(())
     }

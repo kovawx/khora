@@ -189,6 +189,8 @@ pub const DEFAULT_HISTORY_TOKEN_BUDGET: u32 = 1024;
 
 /// Maximum events polled per sleep consolidation batch.
 const DEFAULT_CONSOLIDATION_BATCH_LIMIT: usize = 256;
+const DEFAULT_CONSOLIDATION_MIN_INTERVAL_SEC: i64 = 600;
+const DEFAULT_CONSOLIDATION_URGENT_EVENT_COUNT: usize = 8;
 
 /// Maximum top Hot private cards referenced in a deterministic persona evolution proposal.
 const MAX_EVOLUTION_SOURCE_CARDS: usize = 5;
@@ -729,6 +731,8 @@ pub struct HubEngine {
     last_pulse_ts: Mutex<HashMap<String, i64>>,
     last_pulse_node_ts: Mutex<HashMap<String, i64>>,
     pulse_empty_streak: Mutex<HashMap<String, u32>>,
+    last_pulse_output: Mutex<HashMap<String, String>>,
+    last_consolidation_ts: Mutex<HashMap<String, i64>>,
     stimulus_cooldowns: Mutex<HashMap<StimulusCooldownKey, i64>>,
     reflection_cooldowns: Mutex<HashMap<String, i64>>,
     daily_consumption: Mutex<HashMap<String, DailyNodeConsumption>>,
@@ -836,6 +840,8 @@ impl HubEngine {
             last_pulse_ts: Mutex::new(HashMap::new()),
             last_pulse_node_ts: Mutex::new(HashMap::new()),
             pulse_empty_streak: Mutex::new(HashMap::new()),
+            last_pulse_output: Mutex::new(HashMap::new()),
+            last_consolidation_ts: Mutex::new(HashMap::new()),
             stimulus_cooldowns: Mutex::new(HashMap::new()),
             reflection_cooldowns: Mutex::new(HashMap::new()),
             daily_consumption: Mutex::new(HashMap::new()),
@@ -3520,10 +3526,13 @@ impl HubEngine {
                     // Wait cleanly in `Ready` until the active holder releases the opaque lock.
                     continue;
                 }
-                // Enforce hard `required_caps` constraint on pre-assigned owner so a subtask
-                // never dispatches to an incapable host.
+                // Enforce hard `required_caps` constraint on pre-assigned owner whenever at least
+                // one non-offboarded node in the space actually advertises those capabilities.
+                // If ZERO nodes in the space match invented/free-form capability tags, preserve
+                // the explicit `owner_node_id` instead of silently deadlocking in `Ready` forever.
                 if !st.required_caps.is_empty()
                     && let Some(ref cur_owner) = st.owner_node_id
+                    && self.space_has_node_matching_caps(&st.space_id, &st.required_caps)
                     && self
                         .nodes
                         .get_node(cur_owner)
@@ -3548,7 +3557,7 @@ impl HubEngine {
                         )
                 {
                     st.owner_node_id = Some(chosen_owner.clone());
-                    if st.verifier_node_id.is_none() {
+                    if st.verifier_node_id.is_none() && self.is_independent_verify_required() {
                         st.verifier_node_id = chosen_verifier.clone();
                     }
                     st.updated_at = now_ts;
@@ -3609,8 +3618,9 @@ impl HubEngine {
                                             && rec.active_turns.is_empty()
                                     });
                                 let alt_weight = self.node_dispatch_weight(&alt_owner);
-                                let tier_ok =
-                                    alt_weight > 50 && (owner_weight < 130 || alt_weight >= 130);
+                                let tier_ok = alt_weight > PASSIVE_DISPATCH_WEIGHT_MAX
+                                    && (owner_weight <= PASSIVE_DISPATCH_WEIGHT_MAX
+                                        || alt_weight.saturating_mul(2) >= owner_weight);
                                 if alt_is_idle && tier_ok {
                                     let prev_owner = owner.clone();
                                     st.owner_node_id = Some(alt_owner.clone());
@@ -3716,8 +3726,9 @@ impl HubEngine {
                         continue;
                     };
                     st.owner_node_id = Some(owner_id.clone());
-                    if st.verifier_node_id.is_none()
-                        || st.verifier_node_id.as_deref() == Some(owner_id.as_str())
+                    if self.is_independent_verify_required()
+                        && (st.verifier_node_id.is_none()
+                            || st.verifier_node_id.as_deref() == Some(owner_id.as_str()))
                         && maybe_verifier.is_some()
                     {
                         st.verifier_node_id = maybe_verifier;
@@ -3735,7 +3746,6 @@ impl HubEngine {
                     "last_feedback": st.last_feedback,
                     "complete_tool": WORLD_TOOL_SUBTASK_COMPLETE,
                     "artifact_tool": WORLD_TOOL_ARTIFACT_PUT,
-                    "delivery_policy": "Keep source code changes and diffs in Git branches/commits; use khora_artifact_put only for concise summaries, acceptance checklists, and verification evidence (avoid uploading raw source files or multi-part patch dumps).",
                 })
                 .to_string();
                 let req = ClientInputPayload {
@@ -4379,17 +4389,6 @@ impl HubEngine {
         now_ts: i64,
     ) -> Result<DispatchInstruction, ErrCode> {
         let verify_round = st.retries.saturating_add(1);
-        let (convergence_mode, convergence_rule) = if st.retries == 0 {
-            (
-                "initial_audit_freeze_defects",
-                "Round 1 audit: verify against acceptance_criteria and produce a finite, concrete defect checklist. If core criteria pass and only non-blocking edge cases remain, use verdict='approve_with_followups' with followups=[...] instead of rejecting.",
-            )
-        } else {
-            (
-                "frozen_checklist_only",
-                "Re-verification convergence rule (Round 2+): strictly verify ONLY whether previous_feedback defects are fixed and existing regressions pass. Do NOT invent new out-of-scope adversarial probes to reject; if previous blockers are resolved, use verdict='approve_with_followups' with followups=[...] so main-path delivery proceeds unblocked.",
-            )
-        };
         let prompt = json!({
             "kind": "goal_subtask_verify",
             "goal_id": goal.goal_id,
@@ -4402,11 +4401,8 @@ impl HubEngine {
             "verify_round": verify_round,
             "max_retries": st.max_retries,
             "previous_feedback": st.last_feedback,
-            "convergence_policy": {
-                "mode": convergence_mode,
-                "directive": convergence_rule,
-            },
             "verify_tool": WORLD_TOOL_SUBTASK_VERIFY,
+            "artifact_tool": WORLD_TOOL_ARTIFACT_PUT,
         })
         .to_string();
         let from_id = st.owner_node_id.as_deref().unwrap_or(&goal.created_by);
@@ -6628,6 +6624,32 @@ impl HubEngine {
         out
     }
 
+    fn space_has_node_matching_caps(&self, space_id: &str, required_caps: &[String]) -> bool {
+        if required_caps.is_empty() {
+            return true;
+        }
+        let Ok(Some(space)) = self.spaces.get_space(space_id) else {
+            return false;
+        };
+        let member_ids: Vec<String> =
+            if space.space_type == SpaceType::GlobalPublic && space.member_ids.is_empty() {
+                self.list_nodes()
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .map(|n| n.node_id)
+                    .collect()
+            } else {
+                space.member_ids
+            };
+        member_ids.into_iter().any(|nid| {
+            self.nodes.get_node(&nid).ok().flatten().is_some_and(|rec| {
+                rec.meta.lifecycle_state != LifecycleState::Offboarded
+                    && Self::node_satisfies_required_caps(&rec, required_caps)
+            })
+        })
+    }
+
     fn node_satisfies_required_caps(rec: &NodeRecord, required_caps: &[String]) -> bool {
         if required_caps.is_empty() {
             return true;
@@ -8215,6 +8237,20 @@ impl HubEngine {
                 }
                 continue;
             }
+            // Batch/cooldown guard: avoid firing background curation every 1-2 minutes on trickle
+            // chatter unless at least 10m have passed since the previous run OR >= 8 relevant
+            // events have accumulated.
+            let within_cooldown = self
+                .last_consolidation_ts
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&node.node_id).copied())
+                .is_some_and(|prev_ts| {
+                    now_ts.saturating_sub(prev_ts) < DEFAULT_CONSOLIDATION_MIN_INTERVAL_SEC
+                });
+            if within_cooldown && relevant.len() < DEFAULT_CONSOLIDATION_URGENT_EVENT_COUNT {
+                continue;
+            }
 
             let Some(curator_id) =
                 self.pick_curator_agent(&policy, &node.node_id, &busy_curators, now_ts)
@@ -8261,6 +8297,9 @@ impl HubEngine {
                 self.dispatch_internal_consolidation_turn(&curator_id, &prompt, now_ts)
             {
                 busy_curators.insert(curator_id.clone());
+                if let Ok(mut ts_map) = self.last_consolidation_ts.lock() {
+                    ts_map.insert(node.node_id.clone(), now_ts);
+                }
                 if let Ok(mut jobs) = self.pending_consolidation_jobs.lock() {
                     jobs.insert(
                         dispatch.payload.turn_id.clone(),
@@ -9126,7 +9165,11 @@ impl HubEngine {
             let offline_long_enough = drain.offline_since.is_some_and(|off_ts| {
                 now_ts.saturating_sub(off_ts) >= DEFAULT_DRAIN_AUTO_RESUME_OFFLINE_SEC
             });
-            if offline_long_enough || now_ts >= drain.deadline_ts {
+            // Only auto-resume drain when the node actually went offline for at least
+            // `DEFAULT_DRAIN_AUTO_RESUME_OFFLINE_SEC` and came back later (e.g., next shift).
+            // Passing `deadline_ts` while still online (or a quick Hub-restart reconnect) MUST NOT
+            // clear an operator's active drain state.
+            if offline_long_enough {
                 let _ = self.delete_ext_doc(WORLD_NODE_DRAIN_EXT_NS, &outcome.welcome.node_id);
                 let _ = self
                     .nodes
@@ -10403,18 +10446,35 @@ impl HubEngine {
         if let Ok(mut guard) = self.pulse_empty_streak.lock() {
             if turn.input.from_id == "world_pulse" {
                 let trimmed = output_for_flows.trim();
+                let is_repetitive = self
+                    .last_pulse_output
+                    .lock()
+                    .ok()
+                    .and_then(|mut prev_map| {
+                        let snippet: String = trimmed.chars().take(240).collect();
+                        let prev = prev_map.insert(node_id.to_string(), snippet.clone());
+                        prev.map(|p| pulse_outputs_are_repetitive(&p, &snippet))
+                    })
+                    .unwrap_or(false);
                 let is_noop = status_code != 0
                     || trimmed.is_empty()
-                    || (trimmed.len() < 16 && done_out_tokens <= 25);
+                    || (trimmed.len() < 16 && done_out_tokens <= 25)
+                    || is_repetitive;
                 if is_noop {
                     let entry = guard.entry(node_id.to_string()).or_insert(0);
                     *entry = entry.saturating_add(1).min(5);
                 } else {
                     guard.remove(node_id);
                 }
-            } else {
-                // Substantive non-pulse activity resets backoff across the team.
-                guard.clear();
+            } else if !done_turn_id.starts_with("t_mem_")
+                && turn.input.from_id != SYSTEM_MEMORY_CONSOLIDATOR_ACTOR_ID
+            {
+                // Substantive non-pulse work resets backoff only for this node (never wiping
+                // another idle peer's pulse backoff).
+                guard.remove(node_id);
+                if let Ok(mut prev_map) = self.last_pulse_output.lock() {
+                    prev_map.remove(node_id);
+                }
             }
         }
 
@@ -16363,22 +16423,18 @@ fn resolve_turn_budget(space_remaining: u64, node_daily: u64) -> u64 {
     }
 }
 
-/// Automatically adapts per-turn reasoning strength instead of forcing a node's maximum
-/// configured thinking budget on lightweight sensory reactions or short casual dialogue:
-/// - Tier 0 (ambient sensory stimuli / quick reflex actions): downgrade to `ReasoningEffort::Off`
-///   with `thinking_budget_tokens = 0`.
-/// - Tier 1 (short casual human chat without task/technical cues): downgrade to
-///   `ReasoningEffort::Low` with `thinking_budget_tokens <= 512` and a `fast_chat_mode` hint.
-/// - Tier 2 (goals, scheduled tasks, structured JSON payloads, complex/technical prompts):
-///   preserve the node's full configured `RuntimeControl`.
+/// Keeps ambient system sensory ticks (`input_type == 2` / `sensory_stimulus`) lightweight
+/// (`ReasoningEffort::Off`, `thinking_budget_tokens = 0`) while ALWAYS preserving the node's
+/// configured `RuntimeControl` for human, peer, and task turns—never second-guessing prompt
+/// complexity via domain-specific keyword heuristics.
 fn adaptive_runtime_control_for_turn(
     base: Option<&khora_proto::RuntimeControl>,
     input_type: u8,
     from_id: &str,
     content: &str,
-    stage_hint: Option<&str>,
+    _stage_hint: Option<&str>,
 ) -> (Option<khora_proto::RuntimeControl>, Option<&'static str>) {
-    use khora_proto::{ReasoningEffort, RuntimeControl};
+    use khora_proto::ReasoningEffort;
 
     let trimmed = content.trim();
     let is_sensory = input_type == 2
@@ -16393,64 +16449,44 @@ fn adaptive_runtime_control_for_turn(
         return (Some(rc), None);
     }
 
-    let hint_lower = stage_hint.unwrap_or("").to_ascii_lowercase();
-    let is_structured_or_heavy_hint = hint_lower.contains("goal")
-        || hint_lower.contains("subtask")
-        || hint_lower.contains("verify")
-        || hint_lower.contains("scheduled_wakeup")
-        || from_id.starts_with("goal")
-        || from_id.starts_with("sched");
-
-    let lower = trimmed.to_ascii_lowercase();
-    let has_heavy_keyword = lower.contains("cargo")
-        || lower.contains("pytest")
-        || lower.contains("refactor")
-        || lower.contains("debug")
-        || lower.contains("audit")
-        || lower.contains("analyze")
-        || lower.contains("architecture")
-        || lower.contains("implement")
-        || lower.contains("schema")
-        || lower.contains("deploy")
-        || lower.contains("docker")
-        || lower.contains("git ")
-        || lower.contains("diff")
-        || lower.contains("stack")
-        || lower.contains("bug")
-        || lower.contains("fix")
-        || lower.contains("error")
-        || lower.contains("crates/")
-        || lower.contains("src/")
-        || lower.contains("```");
-
-    let is_short_casual_chat = (input_type == 0 || input_type == 1)
-        && !is_structured_or_heavy_hint
-        && !trimmed.starts_with('{')
-        && !has_heavy_keyword
-        && trimmed.chars().count() <= 140;
-
-    if is_short_casual_chat {
-        let mut rc = base.cloned().unwrap_or(RuntimeControl::default());
-        let should_downgrade = matches!(
-            rc.reasoning_effort,
-            ReasoningEffort::Auto
-                | ReasoningEffort::Medium
-                | ReasoningEffort::High
-                | ReasoningEffort::Max
-        );
-        if should_downgrade {
-            rc.reasoning_effort = ReasoningEffort::Low;
-        }
-        if rc.thinking_budget_tokens == 0 || rc.thinking_budget_tokens > 512 {
-            rc.thinking_budget_tokens = 512;
-        }
-        return (
-            Some(rc),
-            Some("fast_chat_mode: keep reasoning lightweight and reply naturally and concisely"),
-        );
-    }
-
     (base.cloned(), None)
+}
+
+fn pulse_outputs_are_repetitive(a: &str, b: &str) -> bool {
+    let extract = |s: &str| -> HashSet<String> {
+        let lower = s.trim().to_ascii_lowercase();
+        let mut set = HashSet::new();
+        for tok in lower.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+            if tok.len() >= 2 {
+                set.insert(tok.to_string());
+            }
+        }
+        let mut cjk: Vec<char> = Vec::new();
+        for ch in lower.chars().chain(std::iter::once(' ')) {
+            if ('\u{4E00}'..='\u{9FFF}').contains(&ch) {
+                cjk.push(ch);
+            } else {
+                if cjk.len() >= 2 {
+                    for win in cjk.windows(2) {
+                        let mut g = String::with_capacity(6);
+                        g.push(win[0]);
+                        g.push(win[1]);
+                        set.insert(g);
+                    }
+                }
+                cjk.clear();
+            }
+        }
+        set
+    };
+    let sa = extract(a);
+    let sb = extract(b);
+    if sa.is_empty() || sb.is_empty() {
+        return false;
+    }
+    let inter = sa.intersection(&sb).count();
+    let union = sa.len() + sb.len() - inter;
+    (inter as f64 / union as f64) >= 0.55
 }
 
 fn role_audit_code(role: TokenRole) -> AuditActorRoleCode {
@@ -16545,6 +16581,12 @@ impl HubEngine {
                 .cloned()
                 .and_then(|v| serde_json::from_value::<HashMap<String, i64>>(v).ok())
                 .unwrap_or_default();
+            let alerted_turns = doc
+                .data
+                .get("alerted_turns")
+                .cloned()
+                .and_then(|v| serde_json::from_value::<Vec<String>>(v).ok())
+                .unwrap_or_default();
             for entry in &entries {
                 if let Some(n) = parse_turn_seq_from_id(&entry.turn_id) {
                     max_turn_seq = max_turn_seq.max(n);
@@ -16572,6 +16614,8 @@ impl HubEngine {
             self.execution
                 .hydrate_persisted_turn_telemetry(turn_telemetry);
             self.execution.hydrate_persisted_node_wakes(node_wakes);
+            self.execution
+                .hydrate_persisted_alerted_turns(alerted_turns);
         }
 
         let receipts = self
@@ -16736,6 +16780,7 @@ impl HubEngine {
         let (turn_counters, node_attempts) = self.execution.export_persisted_recovery_limits();
         let turn_telemetry = self.execution.export_persisted_turn_telemetry();
         let node_wakes = self.execution.export_persisted_node_wakes();
+        let alerted_turns = self.execution.export_persisted_alerted_turns();
         json!({
             "entries": entries,
             "pending_recoveries": pending_recoveries,
@@ -16744,6 +16789,7 @@ impl HubEngine {
             "node_recovery_attempts": node_attempts,
             "turn_telemetry": turn_telemetry,
             "node_wake_ts": node_wakes,
+            "alerted_turns": alerted_turns,
             "updated_at": now_ts,
         })
     }
@@ -18306,7 +18352,7 @@ mod tests {
             Some(0)
         );
 
-        let (casual_rc, casual_hint) = adaptive_runtime_control_for_turn(
+        let (human_short_rc, human_short_hint) = adaptive_runtime_control_for_turn(
             Some(&high_rc),
             0,
             "admin_0",
@@ -18314,14 +18360,14 @@ mod tests {
             None,
         );
         assert_eq!(
-            casual_rc.as_ref().map(|r| r.reasoning_effort),
-            Some(khora_proto::ReasoningEffort::Low)
+            human_short_rc.as_ref().map(|r| r.reasoning_effort),
+            Some(khora_proto::ReasoningEffort::High)
         );
         assert_eq!(
-            casual_rc.as_ref().map(|r| r.thinking_budget_tokens),
-            Some(512)
+            human_short_rc.as_ref().map(|r| r.thinking_budget_tokens),
+            Some(8192)
         );
-        assert!(casual_hint.unwrap_or("").contains("fast_chat_mode"));
+        assert!(human_short_hint.is_none());
 
         let (heavy_rc, heavy_hint) = adaptive_runtime_control_for_turn(
             Some(&high_rc),
@@ -21164,6 +21210,7 @@ mod tests {
     fn sensory_and_work_turns_auto_capture_inner_thought_without_duplicates() -> Result<(), ErrCode>
     {
         let hub = HubEngine::new()?;
+        assert!(hub.is_sensory_llm_dispatch_enabled());
         let mut sp = make_space("sp_mono", vec!["n_a", "n_b"]);
         sp.gov_policy = GovPolicy::Autonomous;
         hub.create_space(sp)?;
@@ -22053,5 +22100,66 @@ mod tests {
         assert!(rec.active_turns.is_empty());
         assert_eq!(rec.meta.lifecycle_state, LifecycleState::Idle);
         Ok(())
+    }
+
+    #[test]
+    fn explicit_owner_dispatches_when_no_node_matches_freeform_required_caps() -> Result<(), ErrCode>
+    {
+        let hub = HubEngine::new()?;
+        let base_ts = 1_798_070_000;
+        let mut sp = make_space("sp_caps_fb", vec!["n_win", "n_mac"]);
+        sp.gov_policy = GovPolicy::Autonomous;
+        hub.create_space(sp)?;
+        hub.handle_node_register(make_reg("n_win"), base_ts)?;
+        hub.handle_node_register(make_reg("n_mac"), base_ts)?;
+
+        let goal = hub.create_goal(
+            "u_boss",
+            khora_proto::CreateGoalBody {
+                goal_id: None,
+                space_id: "sp_caps_fb".to_string(),
+                objective: "Closure report".to_string(),
+                acceptance_criteria: None,
+                max_retries: Some(1),
+            },
+            base_ts + 1,
+        )?;
+        // Subtask carries invented descriptive tags that no node advertises, plus explicit owner.
+        // Engine MUST preserve explicit owner and dispatch instead of silently deadlocking in Ready!
+        let (st, sw) = hub.add_subtask(
+            &goal.goal_id,
+            khora_proto::CreateSubtaskBody {
+                subtask_id: Some("st_closure".to_string()),
+                owner_node_id: Some("n_win".to_string()),
+                verifier_node_id: None,
+                depends_on: Vec::new(),
+                required_caps: vec![
+                    "github_full_org_read".to_string(),
+                    "human_report_notify".to_string(),
+                ],
+                resource_locks: Vec::new(),
+                reasoning_effort: None,
+                content: "Generate closure report".to_string(),
+                max_retries: Some(1),
+            },
+            base_ts + 2,
+        )?;
+        assert_eq!(st.status, SubtaskStatus::Running);
+        assert_eq!(st.owner_node_id.as_deref(), Some("n_win"));
+        assert_eq!(sw.dispatches.len(), 1);
+        assert_eq!(sw.dispatches[0].target_node_id, "n_win");
+        Ok(())
+    }
+
+    #[test]
+    fn repetitive_world_pulse_output_triggers_exponential_backoff() {
+        assert!(pulse_outputs_are_repetitive(
+            "Checked artifact store: 27 open issues remain, waiting for private repo records before sign-off.",
+            "Checked artifact store: 27 open issues remain, waiting for private repo records before signing off."
+        ));
+        assert!(!pulse_outputs_are_repetitive(
+            "Checked artifact store: 27 open issues remain, waiting for private repo records.",
+            "Completed full release v0.2.0 and uploaded SHA256SUMS checksums to GitHub."
+        ));
     }
 }

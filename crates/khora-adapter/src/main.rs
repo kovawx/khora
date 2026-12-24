@@ -25,6 +25,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
+    upgrade::cleanup_stale_backup_on_startup();
     let config = AdapterConfig::from_env()?;
     let backend = Arc::new(SubprocessBackend::from_env()?);
     let reconnect = ReconnectPolicy::from_env();

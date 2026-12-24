@@ -177,6 +177,10 @@ jobs:
 
             REL="target/${TARGET}/release"
             BIN="${REL}/khora-adapter"
+            # Ad-hoc sign macOS binaries so Gatekeeper / AMFI never rejects downloaded artifacts on Apple Silicon / Intel.
+            for MAC_BIN in khora-adapter khorad khora-cli khora-node; do
+              codesign --force --sign - "${REL}/${MAC_BIN}"
+            done
             if [ "${TARGET}" = "aarch64-apple-darwin" ]; then
               OUT="$("${BIN}" --self-check)"
               echo "self-check (${TARGET}): ${OUT}"

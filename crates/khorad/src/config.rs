@@ -243,6 +243,7 @@ impl HubConfig {
                 decay_interval_sec,
                 autonomous_pulse_sec,
                 turn_stall_alert_sec: crate::maintenance::DEFAULT_TURN_STALL_ALERT_SEC,
+                ..MaintenanceConfig::default()
             },
         })
     }
@@ -527,6 +528,7 @@ mod tests {
                 decay_interval_sec: 600,
                 autonomous_pulse_sec: 0,
                 turn_stall_alert_sec: crate::maintenance::DEFAULT_TURN_STALL_ALERT_SEC,
+                ..MaintenanceConfig::default()
             }
         );
 
@@ -627,6 +629,7 @@ mod tests {
                 decay_interval_sec: 900,
                 autonomous_pulse_sec: 45,
                 turn_stall_alert_sec: crate::maintenance::DEFAULT_TURN_STALL_ALERT_SEC,
+                ..MaintenanceConfig::default()
             }
         );
 

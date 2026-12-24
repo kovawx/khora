@@ -520,6 +520,39 @@ impl Drop for PreparedHandover {
     }
 }
 
+/// Removes any leftover `.prev` backup binary from a prior successful upgrade after the new
+/// process has booted and the previous process has exited.
+pub fn cleanup_stale_backup_on_startup() {
+    if let Ok(current_exe) = env::current_exe() {
+        let backup_exe = backup_path_for(&current_exe);
+        if backup_exe.exists() {
+            let _ = fs::remove_file(&backup_exe);
+        }
+    }
+}
+
+/// Reports an install-phase error (after `--self-check` passed) back to Hub so Hub marks the
+/// upgrade `failed` instead of leaving it stuck in `verifying` and re-triggering `idle_auto`.
+pub async fn report_install_failure(
+    hub_http: &str,
+    node_id: &str,
+    token: &str,
+    h: &PreparedHandover,
+    err: &str,
+    report_client: &reqwest::Client,
+) {
+    let _ = fs::write(&h.quarantine, b"1");
+    report_upgrade_status(
+        (hub_http, node_id, token, report_client),
+        "failed",
+        Some(&h.to_version),
+        Some(&h.method),
+        h.command_id.as_deref(),
+        Some(err),
+    )
+    .await;
+}
+
 impl PreparedHandover {
     pub(crate) fn install(&self) -> Result<(), String> {
         let digest = sha256_hex(&fs::read(&self.staging).map_err(|_| "stage_read")?);
@@ -527,9 +560,19 @@ impl PreparedHandover {
             .current_exe
             .with_extension(format!("rejected-{digest}"))
             != self.quarantine
-            || self.backup_exe.exists()
         {
             return Err("handover_conflict".into());
+        }
+        // Clean up any stale `.prev` backup left behind by an earlier completed upgrade
+        // (common on Windows where the exiting parent process cannot unlink its own `.prev`).
+        if self.backup_exe.exists() && fs::remove_file(&self.backup_exe).is_err() {
+            let stale_ts = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis();
+            let displaced = self.backup_exe.with_extension(format!("prev-old-{stale_ts}"));
+            fs::rename(&self.backup_exe, &displaced)
+                .map_err(|e| format!("stale_backup_cleanup_error: {e}"))?;
         }
         atomic_swap_binary(&self.current_exe, &self.staging, &self.backup_exe)
     }

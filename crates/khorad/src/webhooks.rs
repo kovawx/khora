@@ -318,11 +318,25 @@ pub fn render_webhook_message(
                 .and_then(Value::as_str)
                 .unwrap_or("offline")
                 .to_string();
-            let mapped = render
+            let mut mapped = render
                 .labels
                 .get(&label_key)
                 .cloned()
                 .unwrap_or(fallback_reason);
+            if obj.get("flapping").and_then(Value::as_bool) == Some(true) {
+                let count = obj.get("flap_count").and_then(Value::as_u64).unwrap_or(0);
+                let win = obj.get("window_sec").and_then(Value::as_u64).unwrap_or(0);
+                let flap_lbl = render
+                    .labels
+                    .get("reason.flapping")
+                    .map(String::as_str)
+                    .unwrap_or("flapping");
+                if count > 0 && win > 0 {
+                    mapped = format!("{mapped} ({flap_lbl}: {count}x/{win}s, muted)");
+                } else {
+                    mapped = format!("{mapped} ({flap_lbl}, muted)");
+                }
+            }
             vars.insert("reason_label".to_string(), mapped);
         }
         if let Some(c) = obj.get("daily_cost_usd").and_then(Value::as_f64) {
@@ -1046,5 +1060,41 @@ mod tests {
         assert!(t.contains("worker_a"));
         assert!(t.contains("Execution alert: worker_a turn t_31"));
         assert!(b.contains("silent=1080s"));
+    }
+
+    #[test]
+    fn render_webhook_message_annotates_flapping_reason_label() {
+        let mut render = WebhookRenderConfig {
+            console_url: None,
+            tz_offset_min: Some(480),
+            templates: BTreeMap::new(),
+            labels: BTreeMap::new(),
+        };
+        render
+            .labels
+            .insert("reason.301".to_string(), "graceful_disconnect".to_string());
+        render.templates.insert(
+            "node_alert".to_string(),
+            WebhookEventTemplate {
+                title: "Node Alert: {node_id}".to_string(),
+                body: "Reason: {reason_label}".to_string(),
+            },
+        );
+        let (t, b) = render_webhook_message(
+            &render,
+            "node_alert",
+            "fallback",
+            "fallback",
+            &json!({
+                "node_id": "n_deepseek",
+                "reason_code": 301,
+                "flapping": true,
+                "flap_count": 3,
+                "window_sec": 120,
+            }),
+            1_704_067_200,
+        );
+        assert_eq!(t, "Node Alert: n_deepseek");
+        assert!(b.contains("graceful_disconnect (flapping: 3x/120s, muted)"));
     }
 }

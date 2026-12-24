@@ -1621,7 +1621,7 @@ impl HubState {
                     now_ts,
                 )?;
                 self.emit_webhook_event(
-                    "agent_notify_human",
+                    "turn_recovery",
                     format!("Turn {turn_id} on {node_id} recovery delivery failed"),
                     format!("outcome={}", failed.outcome as u8),
                     json!({
@@ -1640,7 +1640,7 @@ impl HubState {
 
         if result.escalated_to_human {
             self.emit_webhook_event(
-                "agent_notify_human",
+                "turn_recovery",
                 format!("Turn {turn_id} on {node_id} escalated to human verification"),
                 format!("outcome={}", result.outcome as u8),
                 json!({
@@ -1671,7 +1671,7 @@ impl HubState {
             .confirm_stalled_turn_recovery(actor_id, node_id, conf, now_ts)?;
         if result.escalated_to_human {
             self.emit_webhook_event(
-                "agent_notify_human",
+                "turn_recovery",
                 format!(
                     "Turn {} on {node_id} recovery unconfirmed; escalated to human",
                     conf.target_turn_id
@@ -1700,7 +1700,7 @@ impl HubState {
         let count = expired.len();
         for item in expired {
             self.emit_webhook_event(
-                "agent_notify_human",
+                "turn_recovery",
                 format!(
                     "Turn {} on {} recovery confirmation timed out; escalated to human",
                     item.turn_id, item.node_id
@@ -1744,7 +1744,7 @@ impl HubState {
                 alert.escalated_to_human
             );
             self.emit_webhook_event(
-                "agent_notify_human",
+                "execution_stall",
                 alert_title.clone(),
                 alert_msg.clone(),
                 json!({
@@ -1785,7 +1785,7 @@ impl HubState {
                 .map(|s| format!(" | subtask={s}"))
                 .unwrap_or_default();
             self.emit_webhook_event(
-                "agent_notify_human",
+                "execution_stall",
                 format!(
                     "Node {} turn {} silent for {}m (possible hang)",
                     alert.node_id, alert.turn_id, mins

@@ -1257,6 +1257,113 @@ fn spawn_report_active_model(
     });
 }
 
+/// Abort-on-drop guard for the per-turn OS process-tree telemetry background task.
+struct TurnTelemetryGuard {
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+impl Drop for TurnTelemetryGuard {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.abort();
+        }
+    }
+}
+
+/// Builds a Hub-compatible `POST /v1/nodes/{node_id}/telemetry` payload from a live OS
+/// descendant process probe (`activity`: `3` = `BuildTesting`, `1` = `ModelWaiting`).
+fn build_process_telemetry_payload(
+    turn_id: &str,
+    descendants: usize,
+    saw_children: &mut bool,
+    last_command_finished_at: &mut Option<i64>,
+    now_ts: i64,
+) -> Value {
+    let child_count = u32::try_from(descendants).unwrap_or(u32::MAX);
+    let activity_code: u8 = if child_count > 0 {
+        *saw_children = true;
+        *last_command_finished_at = None;
+        3 // ExecutionActivityKind::BuildTesting
+    } else {
+        if *saw_children {
+            *saw_children = false;
+            *last_command_finished_at = Some(now_ts);
+        }
+        1 // ExecutionActivityKind::ModelWaiting
+    };
+    let mut obj = serde_json::Map::new();
+    obj.insert("turn_id".to_string(), Value::String(turn_id.to_string()));
+    obj.insert("activity".to_string(), Value::from(activity_code));
+    obj.insert(
+        "active_child_processes".to_string(),
+        Value::from(child_count),
+    );
+    if let Some(fin_ts) = *last_command_finished_at {
+        obj.insert("last_command_finished_at".to_string(), Value::from(fin_ts));
+    }
+    obj.insert("reported_at".to_string(), Value::from(now_ts));
+    Value::Object(obj)
+}
+
+/// Spawns a periodic 30s OS process-tree telemetry reporter for a running subprocess turn.
+///
+/// Feeds real `active_child_processes` and `BuildTesting` / `ModelWaiting` observations to Hub's
+/// `POST /v1/nodes/{node_id}/telemetry` endpoint so Hub never flies blind on long builds or
+/// silent reasoning turns. Aborted automatically when the returned guard is dropped on turn exit.
+fn spawn_turn_process_telemetry_reporter(
+    child_pid: Option<u32>,
+    hub_http_url: Option<String>,
+    node_id: String,
+    token: String,
+    turn_id: String,
+) -> TurnTelemetryGuard {
+    let (Some(pid), Some(base)) = (child_pid, hub_http_url) else {
+        return TurnTelemetryGuard { handle: None };
+    };
+    if base.trim().is_empty()
+        || node_id.trim().is_empty()
+        || token.trim().is_empty()
+        || turn_id.trim().is_empty()
+    {
+        return TurnTelemetryGuard { handle: None };
+    }
+    let handle = tokio::spawn(async move {
+        let client = reqwest::Client::new();
+        let url = format!("{base}/v1/nodes/{node_id}/telemetry");
+        let mut saw_children = false;
+        let mut last_command_finished_at: Option<i64> = None;
+        // Wait 10s before first probe so ultra-short chat turns incur zero extra HTTP traffic,
+        // then report every 30s (well inside Hub's 120s telemetry_stale_sec window).
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        let mut ticker = tokio::time::interval(Duration::from_secs(30));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        loop {
+            ticker.tick().await;
+            let descendants = count_descendant_processes(pid).await;
+            let now_ts = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| i64::try_from(d.as_secs()).unwrap_or(i64::MAX));
+            let payload = build_process_telemetry_payload(
+                &turn_id,
+                descendants,
+                &mut saw_children,
+                &mut last_command_finished_at,
+                now_ts,
+            );
+            let _ = client
+                .post(&url)
+                .bearer_auth(&token)
+                .json(&payload)
+                .timeout(Duration::from_secs(4))
+                .send()
+                .await;
+        }
+    });
+    TurnTelemetryGuard {
+        handle: Some(handle),
+    }
+}
+
 async fn forward_cli_approval_to_hub(
     hub_http_url: &str,
     token: &str,
@@ -2209,7 +2316,7 @@ impl ExternalBackend for SubprocessBackend {
                             "khora_mem_write",
                             "khora_update_relation",
                         ],
-                        usage_example: "<cli_helper> <tool_name> '<json_args>' (use khora_speak with {space_id,content,mention_node_id,expect_reply:true} to wake a colleague; use khora_mem_write / khora_update_relation / khora_evolve_self to distill real lessons and evolve your persona/capability_note autonomously)",
+                        usage_example: "<cli_helper> <tool_name> '<json_args>'",
                     })
                 } else {
                     None
@@ -2254,6 +2361,13 @@ impl ExternalBackend for SubprocessBackend {
                 .unwrap_or(3600)
                 .max(idle_timeout_sec);
             let child_pid = child.id();
+            let _telemetry_guard = spawn_turn_process_telemetry_reporter(
+                child_pid,
+                resolve_hub_http_base_url(None),
+                env::var("KHORA_NODE_ID").unwrap_or_default(),
+                env::var("KHORA_TOKEN").unwrap_or_default(),
+                dispatch.turn_id.clone(),
+            );
             if let Some(stdout) = child.stdout.take() {
                 let mut lines = BufReader::new(stdout).lines();
                 let probe_step_sec = idle_timeout_sec.clamp(1, 60);
@@ -2487,6 +2601,17 @@ impl SubprocessBackend {
 
         let mut child = cmd.spawn()?;
         let mut tree_guard = ProcessTreeGuard::new(child.id());
+        let _telemetry_guard = spawn_turn_process_telemetry_reporter(
+            child.id(),
+            if hub_http.is_empty() {
+                None
+            } else {
+                Some(hub_http.clone())
+            },
+            node_id.clone(),
+            node_token.clone(),
+            dispatch.turn_id.clone(),
+        );
         let stderr_drain = child.stderr.take().map(|mut stderr| {
             tokio::spawn(async move {
                 let _ = tokio::io::copy(&mut stderr, &mut tokio::io::sink()).await;
@@ -3787,7 +3912,16 @@ where
                 }
                 *pending_upgrade = None;
                 let _ = timeout(Duration::from_secs(1), ws_tx.send(Message::Close(None))).await;
-                if handover.install().is_err() {
+                if let Err(err) = handover.install() {
+                    upgrade::report_install_failure(
+                        &hub_http_base,
+                        &config.node_id,
+                        &config.token,
+                        &handover,
+                        &err,
+                        &client,
+                    )
+                    .await;
                     return Err(AdapterError::Closed);
                 }
                 ledger.release();
@@ -5209,5 +5343,32 @@ mod tests {
             "node must remain Busy until the last concurrent turn finishes"
         );
         Ok(())
+    }
+
+    #[test]
+    fn process_telemetry_payload_tracks_build_children_and_completion_transition() {
+        let mut saw_children = false;
+        let mut last_fin: Option<i64> = None;
+
+        // 1) Pure model waiting (0 children) -> activity=1 (ModelWaiting), no command finish ts.
+        let p0 = build_process_telemetry_payload("t_42", 0, &mut saw_children, &mut last_fin, 1_000);
+        assert_eq!(p0["turn_id"], "t_42");
+        assert_eq!(p0["activity"], 1);
+        assert_eq!(p0["active_child_processes"], 0);
+        assert!(p0.get("last_command_finished_at").is_none());
+
+        // 2) Active build/test child processes (> 0) -> activity=3 (BuildTesting).
+        let p1 = build_process_telemetry_payload("t_42", 3, &mut saw_children, &mut last_fin, 1_030);
+        assert_eq!(p1["activity"], 3);
+        assert_eq!(p1["active_child_processes"], 3);
+        assert!(saw_children);
+        assert!(p1.get("last_command_finished_at").is_none());
+
+        // 3) Children finished (3 -> 0) -> activity=1 (ModelWaiting), stamps last_command_finished_at.
+        let p2 = build_process_telemetry_payload("t_42", 0, &mut saw_children, &mut last_fin, 1_060);
+        assert_eq!(p2["activity"], 1);
+        assert_eq!(p2["active_child_processes"], 0);
+        assert!(!saw_children);
+        assert_eq!(p2["last_command_finished_at"], 1_060);
     }
 }

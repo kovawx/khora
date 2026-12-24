@@ -1215,17 +1215,47 @@ export function AgentRecordsView({
               const p = rec.payload;
               const jsonOpen = Boolean(expandedJson[rec.event_id]);
 
+              let badgeLabel = formatCodeLabel(opEntry, showRawCodes);
               let headline = opEntry.label;
               let detailText = '';
               let accentTone: string = opEntry.tone;
               let jsonPayload: unknown = null;
 
               if (rec.op === 201) {
-                const fromId = asString(p.from_id, '管理员');
+                const fromId = asString(p.from_id) || rec.actor_id || '管理员';
+                const targetId = asString(p.target_node_id);
+                const inputType = asNumber(p.input_type, 0);
                 const content = asString(p.content);
-                headline = `收到任务指令 · 来自 ${fromId}`;
+                const isAdminOrClient =
+                  fromId === '管理员' ||
+                  fromId.startsWith('admin') ||
+                  fromId.startsWith('client');
+                if (fromId === 'world_stimulus') {
+                  badgeLabel = showRawCodes ? '环境感知触发 (201)' : '环境感知触发';
+                  headline = '收到环境感知刺激';
+                  accentTone = 'violet';
+                } else if (fromId === 'world_pulse') {
+                  badgeLabel = showRawCodes ? '世界脉搏巡检 (201)' : '世界脉搏巡检';
+                  headline = '触发自主巡检脉搏';
+                  accentTone = 'violet';
+                } else if (inputType === 1 || !isAdminOrClient) {
+                  badgeLabel = showRawCodes ? '同事协作发言 (201)' : '同事协作发言';
+                  if (fromId === node.node_id) {
+                    headline = targetId ? `向 ${targetId} 发言` : '在空间内发言';
+                    accentTone = 'emerald';
+                  } else {
+                    headline = `收到同事消息 · 来自 ${fromId}`;
+                    accentTone = 'violet';
+                  }
+                } else if (fromId.startsWith('admin_ch_')) {
+                  badgeLabel = showRawCodes ? '通知渠道消息 (201)' : '通知渠道消息';
+                  headline = `收到渠道消息 · 来自 ${fromId}`;
+                  accentTone = 'blue';
+                } else {
+                  headline = `收到任务指令 · 来自 ${fromId}`;
+                  accentTone = 'blue';
+                }
                 detailText = content || '（空指令内容）';
-                accentTone = 'blue';
               } else if (rec.op === 207) {
                 const toolId = asString(p.tool_id, 'unknown.tool');
                 headline = `申请调用工具 · ${toolId}`;
@@ -1332,7 +1362,7 @@ export function AgentRecordsView({
                         ) : (
                           <FileText size={10} />
                         )}
-                        {formatCodeLabel(opEntry, showRawCodes)}
+                        {badgeLabel}
                       </span>
                       {rec.space_id && (
                         <span className="badge tone-neutral mono">{rec.space_id}</span>

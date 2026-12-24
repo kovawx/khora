@@ -1360,6 +1360,7 @@ pub async fn pick_subtask_owner(
             n.lifecycle_state,
             LifecycleState::Offline | LifecycleState::Blocked | LifecycleState::Offboarded
         ) || !state.is_node_connected(&n.node_id)
+            || state.engine().is_node_draining(&n.node_id)
         {
             continue;
         }
@@ -1484,6 +1485,7 @@ pub async fn suggest_and_assign_goal_subtasks(
                 n.lifecycle_state,
                 LifecycleState::Offline | LifecycleState::Blocked | LifecycleState::Offboarded
             ) && state.is_node_connected(&n.node_id)
+                && !state.engine().is_node_draining(&n.node_id)
         })
         .map(|n| {
             let st_lbl = match n.lifecycle_state {
