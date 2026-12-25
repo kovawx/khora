@@ -1,11 +1,12 @@
 //! End-to-end integration tests for the Neutral World Sensory Window
 //! (`POST /v1/world/stimulus`, `OpCode::WorldStimulus = 407`) and Agent Expression World Tools
 //! (`khora.inner_thought`, `khora.step_aside`):
-//! 1. `POST /v1/world/stimulus` (`SpatialOccluded`) records trajectory in SQLite
+//! 1. `POST /v1/world/stimulus` (`PeerEnteredRoom`) records trajectory in SQLite
 //!    (`GET /v1/nodes/{id}/records` returns `op=407`), broadcasts `op=407` over `/v1/ws/client`,
 //!    and dispatches an objective sensory turn (`from_id = "world_stimulus"`) to an online idle
 //!    node carrying `source_essence`, `source_capability_note`, and `my_impression_of_source`
 //!    without auto-nudging relation affinity on turn completion.
+//!    Meanwhile, UI-only `SpatialOccluded` requests are ignored with `recorded: false, dispatched: false`.
 //! 2. Duplicate stimulus within cooldown returns `cooldown_skipped: true, dispatched: false`,
 //!    and `cooldown_sec: Some(0)` bypasses cooldown.
 //! 3. Agent executing `khora.inner_thought` and `khora.step_aside` via `op=207` persists both
@@ -315,10 +316,31 @@ async fn world_stimulus_records_broadcasts_dispatches_and_enforces_cooldown() ->
     // Drain initial NodeState broadcast for n_target going Idle.
     let _ = recv_until_op(&mut client_ws, OpCode::NodeStateBroadcast).await?;
 
-    // 1. Send SpatialOccluded stimulus via POST /v1/world/stimulus.
-    let req = WorldStimulusRequest {
+    // 0. 2D visual SpatialOccluded is strictly frontend-only: ignored with recorded=false, dispatched=false.
+    let occluded_req = WorldStimulusRequest {
         target_node_id: "n_target".to_string(),
         stimulus_kind: StimulusKind::SpatialOccluded,
+        source_node_id: Some("n_source".to_string()),
+        space_id: Some("sp_sanctuary".to_string()),
+        room_id: Some("room_lounge".to_string()),
+        facts: json!({
+            "distance_px": 12,
+            "overlap_ratio": 0.42
+        }),
+        cooldown_sec: Some(30),
+    };
+    let (occ_status, occ_resp) = post_world_stimulus(hub.addr, CLIENT_TOKEN, &occluded_req).await?;
+    assert_eq!(occ_status, 200);
+    assert!(!occ_resp.recorded);
+    assert!(!occ_resp.dispatched);
+    assert!(!occ_resp.cooldown_skipped);
+    assert_eq!(occ_resp.stimulus_kind, StimulusKind::SpatialOccluded);
+    assert!(occ_resp.event_id.is_empty());
+
+    // 1. Send semantic PeerEnteredRoom stimulus via POST /v1/world/stimulus.
+    let req = WorldStimulusRequest {
+        target_node_id: "n_target".to_string(),
+        stimulus_kind: StimulusKind::PeerEnteredRoom,
         source_node_id: Some("n_source".to_string()),
         space_id: Some("sp_sanctuary".to_string()),
         room_id: Some("room_lounge".to_string()),
@@ -335,7 +357,7 @@ async fn world_stimulus_records_broadcasts_dispatches_and_enforces_cooldown() ->
     assert!(resp.dispatched);
     assert!(!resp.cooldown_skipped);
     assert_eq!(resp.target_node_id, "n_target");
-    assert_eq!(resp.stimulus_kind, StimulusKind::SpatialOccluded);
+    assert_eq!(resp.stimulus_kind, StimulusKind::PeerEnteredRoom);
     assert!(!resp.event_id.is_empty());
 
     // 2. Client WS receives op=407 WorldStimulus broadcast.
@@ -346,7 +368,7 @@ async fn world_stimulus_records_broadcasts_dispatches_and_enforces_cooldown() ->
     assert_eq!(ws_broadcast.trajectory_kind, "stimulus");
     assert_eq!(
         ws_broadcast.stimulus_kind,
-        Some(StimulusKind::SpatialOccluded)
+        Some(StimulusKind::PeerEnteredRoom)
     );
     assert_eq!(ws_broadcast.source_node_id.as_deref(), Some("n_source"));
     assert_eq!(ws_broadcast.room_id.as_deref(), Some("room_lounge"));
@@ -360,7 +382,7 @@ async fn world_stimulus_records_broadcasts_dispatches_and_enforces_cooldown() ->
     let sensory_json: Value = serde_json::from_str(&dispatch.input.content)?;
     assert_eq!(sensory_json["world_rule"], json!("sensory_stimulus"));
     assert_eq!(sensory_json["event_id"], json!(resp.event_id));
-    assert_eq!(sensory_json["stimulus_kind"], json!(0));
+    assert_eq!(sensory_json["stimulus_kind"], json!(1));
     assert_eq!(sensory_json["source_node_id"], json!("n_source"));
     assert_eq!(
         sensory_json["source_essence"],
@@ -540,7 +562,7 @@ async fn mcp_exposes_and_executes_inner_thought_step_aside_and_world_stimulus() 
     let hub = spawn_stimulus_hub().await?;
     let mut observer_ws = connect_ws(hub.addr, "/v1/ws/client", CLIENT_TOKEN).await?;
 
-    // 1. Verify tools/list exposes all MCP tools (total 36).
+    // 1. Verify tools/list exposes all MCP tools (total 39).
     let (list_status, list_resp) = mcp_call(
         hub.addr,
         TARGET_NODE_TOKEN,
@@ -556,11 +578,12 @@ async fn mcp_exposes_and_executes_inner_thought_step_aside_and_world_stimulus() 
     let tools = list_resp["result"]["tools"]
         .as_array()
         .ok_or("tools_not_array")?;
-    assert_eq!(tools.len(), 36);
+    assert_eq!(tools.len(), 39);
     let names: Vec<&str> = tools
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str))
         .collect();
+    assert!(names.contains(&"khora_subtask_yield"));
     assert!(names.contains(&"khora_inner_thought"));
     assert!(names.contains(&"khora_step_aside"));
     assert!(names.contains(&"khora_express_action"));

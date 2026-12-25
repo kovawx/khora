@@ -613,7 +613,14 @@ fn is_sensory_or_noise_text(ev: &EventLogRecord, text: &str) -> bool {
 }
 
 fn extract_event_snippet(ev: &EventLogRecord) -> Option<String> {
-    if ev.actor_id.starts_with("sys_") || ev.payload.get("service_kind").is_some() {
+    if ev.actor_id.starts_with("sys_")
+        || ev.payload.get("service_kind").is_some()
+        || ev
+            .payload
+            .get("turn_id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|tid| tid.starts_with("t_mem_"))
+    {
         return None;
     }
     match ev.op {

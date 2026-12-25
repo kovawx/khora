@@ -215,6 +215,10 @@ CREATE TABLE IF NOT EXISTS goal_subtasks (
     active_turn_id TEXT,
     last_feedback TEXT,
     result_summary TEXT,
+    wait_until_ts INTEGER,
+    wait_reason TEXT,
+    checkpoint TEXT,
+    wait_hold_locks INTEGER NOT NULL DEFAULT 0,
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     FOREIGN KEY (goal_id) REFERENCES goals(goal_id) ON DELETE CASCADE
@@ -437,10 +441,15 @@ impl SqliteMemoryStore {
                 return Err(ErrCode::InternalError);
             }
         }
-        // Safe backwards-compatible migration for `resource_locks_json` and `reasoning_effort`.
+        // Safe backwards-compatible migration for `resource_locks_json`, `reasoning_effort`,
+        // and cooperative async yield columns (`wait_until_ts`, `wait_reason`, `checkpoint`, `wait_hold_locks`).
         for ddl in [
             "ALTER TABLE goal_subtasks ADD COLUMN resource_locks_json TEXT NOT NULL DEFAULT '[]'",
             "ALTER TABLE goal_subtasks ADD COLUMN reasoning_effort INTEGER",
+            "ALTER TABLE goal_subtasks ADD COLUMN wait_until_ts INTEGER",
+            "ALTER TABLE goal_subtasks ADD COLUMN wait_reason TEXT",
+            "ALTER TABLE goal_subtasks ADD COLUMN checkpoint TEXT",
+            "ALTER TABLE goal_subtasks ADD COLUMN wait_hold_locks INTEGER NOT NULL DEFAULT 0",
         ] {
             if let Err(err) = conn.execute(ddl, []) {
                 let msg = err.to_string().to_ascii_lowercase();
@@ -2032,8 +2041,10 @@ impl SqliteMemoryStore {
                     subtask_id, goal_id, space_id, owner_node_id, verifier_node_id,
                     depends_on_json, required_caps_json, resource_locks_json, reasoning_effort,
                     content, status_code, retries, max_retries,
-                    active_turn_id, last_feedback, result_summary, created_at, updated_at
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)
+                    active_turn_id, last_feedback, result_summary,
+                    wait_until_ts, wait_reason, checkpoint, wait_hold_locks,
+                    created_at, updated_at
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)
                  ON CONFLICT(subtask_id) DO UPDATE SET
                     owner_node_id = excluded.owner_node_id,
                     verifier_node_id = excluded.verifier_node_id,
@@ -2048,6 +2059,10 @@ impl SqliteMemoryStore {
                     active_turn_id = excluded.active_turn_id,
                     last_feedback = excluded.last_feedback,
                     result_summary = excluded.result_summary,
+                    wait_until_ts = excluded.wait_until_ts,
+                    wait_reason = excluded.wait_reason,
+                    checkpoint = excluded.checkpoint,
+                    wait_hold_locks = excluded.wait_hold_locks,
                     updated_at = excluded.updated_at",
                 params![
                     subtask.subtask_id,
@@ -2066,6 +2081,10 @@ impl SqliteMemoryStore {
                     subtask.active_turn_id,
                     subtask.last_feedback,
                     subtask.result_summary,
+                    subtask.wait_until_ts,
+                    subtask.wait_reason,
+                    subtask.checkpoint,
+                    i64::from(subtask.wait_hold_locks),
                     subtask.created_at,
                     subtask.updated_at,
                 ],
@@ -2082,7 +2101,8 @@ impl SqliteMemoryStore {
                 "SELECT subtask_id, goal_id, space_id, owner_node_id, verifier_node_id,
                         depends_on_json, content, status_code, retries, max_retries,
                         active_turn_id, last_feedback, result_summary, created_at, updated_at,
-                        required_caps_json, resource_locks_json, reasoning_effort
+                        required_caps_json, resource_locks_json, reasoning_effort,
+                        wait_until_ts, wait_reason, checkpoint, wait_hold_locks
                  FROM goal_subtasks
                  WHERE subtask_id = ?1",
                 params![subtask_id],
@@ -2101,7 +2121,8 @@ impl SqliteMemoryStore {
                 "SELECT subtask_id, goal_id, space_id, owner_node_id, verifier_node_id,
                         depends_on_json, content, status_code, retries, max_retries,
                         active_turn_id, last_feedback, result_summary, created_at, updated_at,
-                        required_caps_json, resource_locks_json, reasoning_effort
+                        required_caps_json, resource_locks_json, reasoning_effort,
+                        wait_until_ts, wait_reason, checkpoint, wait_hold_locks
                  FROM goal_subtasks
                  WHERE goal_id = ?1
                  ORDER BY created_at ASC, subtask_id ASC",
@@ -2125,7 +2146,8 @@ impl SqliteMemoryStore {
                 "SELECT subtask_id, goal_id, space_id, owner_node_id, verifier_node_id,
                         depends_on_json, content, status_code, retries, max_retries,
                         active_turn_id, last_feedback, result_summary, created_at, updated_at,
-                        required_caps_json, resource_locks_json, reasoning_effort
+                        required_caps_json, resource_locks_json, reasoning_effort,
+                        wait_until_ts, wait_reason, checkpoint, wait_hold_locks
                  FROM goal_subtasks
                  ORDER BY created_at ASC, subtask_id ASC",
             )
@@ -3812,6 +3834,10 @@ fn parse_subtask_row(row: &Row<'_>) -> rusqlite::Result<Result<SubtaskRecord, Er
     let required_caps_json: String = row.get(15).unwrap_or_else(|_| "[]".to_string());
     let resource_locks_json: String = row.get(16).unwrap_or_else(|_| "[]".to_string());
     let reasoning_effort_raw: Option<i64> = row.get(17).unwrap_or(None);
+    let wait_until_ts: Option<i64> = row.get(18).unwrap_or(None);
+    let wait_reason: Option<String> = row.get(19).unwrap_or(None);
+    let checkpoint: Option<String> = row.get(20).unwrap_or(None);
+    let wait_hold_locks_raw: i64 = row.get(21).unwrap_or(0);
 
     let parsed = (|| {
         let status_u8 = u8::try_from(status_raw).map_err(|_| ErrCode::InternalError)?;
@@ -3844,6 +3870,10 @@ fn parse_subtask_row(row: &Row<'_>) -> rusqlite::Result<Result<SubtaskRecord, Er
             active_turn_id,
             last_feedback,
             result_summary,
+            wait_until_ts,
+            wait_reason,
+            checkpoint,
+            wait_hold_locks: wait_hold_locks_raw != 0,
             created_at,
             updated_at,
         })

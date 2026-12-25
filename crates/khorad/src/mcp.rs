@@ -21,7 +21,7 @@ use khora_core::{
     WORLD_TOOL_SCHEDULE_TASK, WORLD_TOOL_SCHEDULE_UPDATE, WORLD_TOOL_SKILL_PUBLISH,
     WORLD_TOOL_SKILL_SEARCH, WORLD_TOOL_SPEAK, WORLD_TOOL_STEP_ASIDE, WORLD_TOOL_SUBTASK_CLAIM,
     WORLD_TOOL_SUBTASK_COMPLETE, WORLD_TOOL_SUBTASK_HANDOFF, WORLD_TOOL_SUBTASK_PROGRESS,
-    WORLD_TOOL_SUBTASK_VERIFY,
+    WORLD_TOOL_SUBTASK_VERIFY, WORLD_TOOL_SUBTASK_YIELD,
     WORLD_TOOL_UPDATE_RELATION, WORLD_TOOL_WORLD_INTERACT, WORLD_TOOL_WORLD_OBSERVE,
 };
 use khora_proto::{
@@ -785,6 +785,7 @@ async fn dispatch_tool(
                 "khora_subtask_claim" => WORLD_TOOL_SUBTASK_CLAIM,
                 "khora_subtask_progress" => WORLD_TOOL_SUBTASK_PROGRESS,
                 "khora_subtask_handoff" => WORLD_TOOL_SUBTASK_HANDOFF,
+                "khora_subtask_yield" => WORLD_TOOL_SUBTASK_YIELD,
                 "khora_artifact_put" => WORLD_TOOL_ARTIFACT_PUT,
                 "khora_artifact_get" => WORLD_TOOL_ARTIFACT_GET,
                 "khora_artifact_list" => WORLD_TOOL_ARTIFACT_LIST,
@@ -1515,6 +1516,22 @@ fn tool_definitions() -> Value {
                     "target_node_id": { "type": "string", "minLength": 1 }
                 },
                 "required": ["subtask_id", "summary"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "khora_subtask_yield",
+            "description": "khora.subtask_yield (cooperatively park a Running subtask into Waiting with a resume checkpoint while awaiting external async work such as CI builds or long compilations, immediately releasing the node scheduling slot so other work can run until resume_after_sec or explicit resume)",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "subtask_id": { "type": "string", "minLength": 1 },
+                    "wait_reason": { "type": "string", "minLength": 1, "maxLength": 320 },
+                    "resume_after_sec": { "type": "integer", "minimum": 15, "maximum": 86400 },
+                    "checkpoint": { "type": "string", "maxLength": 2000 },
+                    "hold_locks": { "type": "boolean" }
+                },
+                "required": ["subtask_id", "wait_reason"],
                 "additionalProperties": false
             }
         },

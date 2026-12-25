@@ -95,6 +95,10 @@ pub struct RuntimeControl {
     pub active_model: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub available_models: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service_tier: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub available_service_tiers: Vec<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub cli_extra_args: Vec<String>,
 }
@@ -608,6 +612,18 @@ pub struct SubtaskRecord {
     pub last_feedback: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub result_summary: Option<String>,
+    /// Unix timestamp (seconds) when a `Waiting (6)` subtask automatically transitions back to `Ready (1)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_until_ts: Option<i64>,
+    /// Neutral description of the external async condition a `Waiting (6)` subtask is awaiting.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wait_reason: Option<String>,
+    /// Structured or plain-text resume checkpoint injected into the next dispatch after waking.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub checkpoint: Option<String>,
+    /// When true, the subtask continues holding its `resource_locks` while `Waiting (6)` (e.g. local background compile).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub wait_hold_locks: bool,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -901,6 +917,7 @@ impl ProtocolSpec {
                 SubtaskStatus::InReview,
                 SubtaskStatus::Done,
                 SubtaskStatus::Failed,
+                SubtaskStatus::Waiting,
             ],
             reasoning_efforts: vec![
                 ReasoningEffort::Auto,
@@ -1039,6 +1056,7 @@ mod tests {
         assert_eq!(serde_json::to_string(&SubtaskStatus::InReview)?, "3");
         assert_eq!(serde_json::to_string(&SubtaskStatus::Done)?, "4");
         assert_eq!(serde_json::to_string(&SubtaskStatus::Failed)?, "5");
+        assert_eq!(serde_json::to_string(&SubtaskStatus::Waiting)?, "6");
 
         assert_eq!(serde_json::to_string(&ReasoningEffort::Auto)?, "0");
         assert_eq!(serde_json::to_string(&ReasoningEffort::Off)?, "1");

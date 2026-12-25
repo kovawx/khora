@@ -115,6 +115,7 @@ interface SubtaskLiveStatus {
     | 'queued_busy'
     | 'waiting_approval'
     | 'waiting_deps'
+    | 'waiting_external'
     | 'waiting_node_idle'
     | 'node_offline'
     | 'ready'
@@ -152,10 +153,10 @@ const STATUS_COLUMNS: Array<{
   },
   {
     id: 'running',
-    title: 'AI 执行中',
-    subtitle: 'Running · 实时流式推进',
+    title: 'AI 执行 / 等待中',
+    subtitle: 'Running · Waiting（含挂起等构建/CI）',
     accent: '#0284c7',
-    statuses: [2],
+    statuses: [2, 6],
   },
   {
     id: 'review',
@@ -194,6 +195,7 @@ function effectiveProgressPct(item: FlatKanbanItem): number {
     return Math.min(100, Math.max(0, item.progress.progress_pct));
   }
   if (item.subtask.status === 3) return 88;
+  if (item.subtask.status === 6) return 60;
   if (item.subtask.status === 2) return 45;
   if (item.subtask.status === 1) return 10;
   return 0;
@@ -633,6 +635,31 @@ export function TaskKanbanView({
             tone: 'neutral',
           };
         }
+        continue;
+      }
+
+      if (st.status === 6) {
+        const ownerId = st.owner_node_id;
+        const ownerName = getNodeLabel(ownerId);
+        const remainSec =
+          typeof st.wait_until_ts === 'number'
+            ? Math.max(0, st.wait_until_ts - Math.floor(Date.now() / 1000))
+            : null;
+        const remainLabel =
+          remainSec === null
+            ? '待外部/手动唤醒'
+            : remainSec < 60
+              ? `${remainSec}s 后自动复查`
+              : `${Math.ceil(remainSec / 60)}m 后自动复查`;
+        statusMap[st.subtask_id] = {
+          kind: 'waiting_external',
+          actorNodeId: ownerId,
+          actorName: ownerName,
+          headline: `已挂起让出调度 · ${remainLabel}`,
+          subline: st.wait_reason || '等待外部构建 / CI 完成',
+          isLiveActive: false,
+          tone: 'violet',
+        };
         continue;
       }
 
@@ -1278,6 +1305,20 @@ export function TaskKanbanView({
               <span className="badge tone-amber mono" style={{ fontSize: 10 }}>
                 retry {subtask.retries}/{subtask.max_retries}
               </span>
+            )}
+            {subtask.status === 6 && mode === 'live' && (
+              <button
+                type="button"
+                className="btn btn-xs btn-primary"
+                style={{ marginLeft: 'auto' }}
+                onClick={(e) => {
+                  e.stopPropagation();
+                  void onPatchSubtask(subtask.subtask_id, { reset_to_ready: true });
+                }}
+              >
+                <RotateCcw size={10} />
+                立即唤醒
+              </button>
             )}
             {isFailed && (
               <button

@@ -282,7 +282,7 @@ async fn mcp_six_tool_live_loop_and_auth_isolation() -> TestResult {
     let tools = list_resp["result"]["tools"]
         .as_array()
         .ok_or("tools_not_array")?;
-    assert_eq!(tools.len(), 38);
+    assert_eq!(tools.len(), 39);
     let tool_names: Vec<&str> = tools
         .iter()
         .filter_map(|t| t.get("name").and_then(Value::as_str))

@@ -219,6 +219,8 @@ const ASCII_HIGHLIGHT_TOKENS = new Set([
 const DIGEST_HIGHLIGHT_KIND_LABELS: Record<string, string> = {
   turn_completed: '💬 对话与工作',
   subtask_progress: '📌 进度汇报',
+  subtask_yield: '⏸️ 挂起等待',
+  subtask_wake: '⏰ 唤醒续办',
   inner_thought: '💭 内心独白',
   world_interact: '物件交互',
   artifact_put: '产物交付',
@@ -309,6 +311,19 @@ export function formatDigestHighlightSummary(h: WorldDigestHighlight): string {
       const actor = h.actor_id || '?';
       const stId = readParamString(p, 'subtask_id');
       return stId ? `${actor} 上报了 ${stId} 阶段进度` : `${actor} 上报了任务进展`;
+    }
+    case 'subtask_yield': {
+      const actor = h.actor_id || '?';
+      const stId = readParamString(p, 'subtask_id');
+      const reason = readParamString(p, 'wait_reason');
+      return stId
+        ? `${actor} 挂起 ${stId} 让出调度${reason ? `（${reason}）` : ''}`
+        : `${actor} 挂起任务等待外部完成`;
+    }
+    case 'subtask_wake': {
+      const stId = readParamString(p, 'subtask_id');
+      const owner = readParamString(p, 'owner_node_id', h.actor_id || '?');
+      return stId ? `唤醒 ${owner} 续办子任务 ${stId}` : `唤醒 ${owner} 续办挂起任务`;
     }
     case 'inner_thought': {
       const actor = h.actor_id || '?';

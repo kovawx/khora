@@ -162,6 +162,10 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             "/v1/subtasks/{subtask_id}/accept",
             post(accept_subtask_override_handler),
         )
+        .route(
+            "/v1/subtasks/{subtask_id}/resume",
+            post(resume_subtask_handler),
+        )
         .route("/v1/nodes", get(list_nodes))
         .route("/v1/nodes/provision", post(provision_node))
         .route("/v1/nodes/{node_id}/records", get(list_node_records))
@@ -1921,6 +1925,8 @@ struct NodeRuntimeInfoBody {
     #[serde(default)]
     available_models: Option<Vec<String>>,
     #[serde(default)]
+    available_service_tiers: Option<Vec<String>>,
+    #[serde(default)]
     adapter_version: Option<String>,
     #[serde(default)]
     target_triple: Option<String>,
@@ -1967,6 +1973,15 @@ async fn post_node_runtime_info(
         && state
             .engine()
             .report_node_available_models(&node_id, models, now_ts)
+            .map_err(ApiError)?
+    {
+        changed = true;
+    }
+    if let Some(tiers) = parsed.available_service_tiers
+        && !tiers.is_empty()
+        && state
+            .engine()
+            .report_node_available_service_tiers(&node_id, tiers, now_ts)
             .map_err(ApiError)?
     {
         changed = true;
@@ -2360,6 +2375,50 @@ async fn patch_goal_subtask(
         .engine()
         .patch_subtask(actor, &subtask_id, req, now)
         .map_err(|code| DaemonError::new(code, "patch_subtask"))?;
+    state.forward_handoffs(&sweep.dispatches);
+    for gid in &sweep.completed_goal_ids {
+        let _ = state.emit_goal_terminal_webhook(gid, now);
+    }
+    for gid in &sweep.failed_goal_ids {
+        let _ = state.emit_goal_terminal_webhook(gid, now);
+    }
+    Ok(Json(updated))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResumeSubtaskHttpBody {
+    #[serde(default)]
+    resume_note: Option<String>,
+}
+
+async fn resume_subtask_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(subtask_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<khora_proto::SubtaskRecord>, DaemonError> {
+    let principal = state
+        .tokens()
+        .authorize(
+            &headers,
+            &[TokenRole::Admin, TokenRole::Client, TokenRole::Node],
+        )
+        .map_err(|code| DaemonError::new(code, "resume_subtask_auth"))?;
+    let req: ResumeSubtaskHttpBody = if body.is_empty() {
+        ResumeSubtaskHttpBody::default()
+    } else {
+        parse_json_body(&body, "resume_subtask_body")?
+    };
+    let actor = if principal.role == TokenRole::Admin {
+        "admin"
+    } else {
+        principal.id.as_str()
+    };
+    let now = state.now_ts();
+    let (updated, sweep) = state
+        .engine()
+        .resume_subtask(actor, &subtask_id, req.resume_note, now)
+        .map_err(|code| DaemonError::new(code, "resume_subtask"))?;
     state.forward_handoffs(&sweep.dispatches);
     for gid in &sweep.completed_goal_ids {
         let _ = state.emit_goal_terminal_webhook(gid, now);

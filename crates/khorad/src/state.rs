@@ -1297,11 +1297,13 @@ impl HubState {
                 khora_proto::SubtaskStatus::InReview => "in_review",
                 khora_proto::SubtaskStatus::Done => "done",
                 khora_proto::SubtaskStatus::Failed => "failed",
+                khora_proto::SubtaskStatus::Waiting => "waiting",
             };
             let owner = st.owner_node_id.as_deref().unwrap_or("unassigned");
             let raw_note = st
                 .result_summary
                 .as_deref()
+                .or(st.wait_reason.as_deref())
                 .or(st.last_feedback.as_deref())
                 .unwrap_or("-");
             let note = truncate_digest_chars(raw_note, 140);

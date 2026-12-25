@@ -190,6 +190,7 @@ export const SUBTASK_STATUS_DICT: Record<number, DictEntry> = {
   3: { code: 3, label: '待验收', desc: 'SubtaskStatus::InReview — 已自动派发独立验收者复核', tone: 'amber' },
   4: { code: 4, label: '已完成', desc: 'SubtaskStatus::Done — 通过验收并解锁下游', tone: 'emerald' },
   5: { code: 5, label: '已失败', desc: 'SubtaskStatus::Failed — 超过 max_retries 上限', tone: 'rose' },
+  6: { code: 6, label: '异步等待中', desc: 'SubtaskStatus::Waiting — 已挂起等待外部构建/CI，释放节点调度权', tone: 'violet' },
 };
 
 export const OP_CODE_DICT: Record<number, DictEntry> = {

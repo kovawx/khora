@@ -190,6 +190,9 @@ export function NodeMetaEditor(props: NodeMetaEditorProps) {
   const [modelOverride, setModelOverride] = useState<string>(
     node.runtime_control?.model_override ?? '',
   );
+  const [serviceTier, setServiceTier] = useState<string>(
+    node.runtime_control?.service_tier ?? '',
+  );
   const [cliArgsText, setCliArgsText] = useState<string>(
     (node.runtime_control?.cli_extra_args ?? []).join(' '),
   );
@@ -247,6 +250,7 @@ export function NodeMetaEditor(props: NodeMetaEditorProps) {
     setReasoningEffort(rc?.reasoning_effort ?? 0);
     setThinkingBudget(String(rc?.thinking_budget_tokens ?? 0));
     setModelOverride(rc?.model_override ?? '');
+    setServiceTier(rc?.service_tier ?? '');
     setCliArgsText((rc?.cli_extra_args ?? []).join(' '));
     setCapabilityNote(source.capability_note ?? '');
     setEssence(source.core_payload.essence);
@@ -279,10 +283,12 @@ export function NodeMetaEditor(props: NodeMetaEditorProps) {
   const buildRuntimeControl = (): RuntimeControl => {
     const thinkingBudgetTokens = parseNonNegInt(thinkingBudget);
     const trimmedModel = modelOverride.trim();
+    const trimmedTier = serviceTier.trim().toLowerCase();
     return {
       reasoning_effort: reasoningEffort,
       thinking_budget_tokens: thinkingBudgetTokens,
       model_override: trimmedModel ? trimmedModel : null,
+      service_tier: trimmedTier && trimmedTier !== 'default' && trimmedTier !== 'auto' ? trimmedTier : null,
       cli_extra_args: parseCliArgsInput(cliArgsText),
     };
   };
@@ -772,6 +778,55 @@ export function NodeMetaEditor(props: NodeMetaEditorProps) {
                       onClick={() => setModelOverride(modelOverride.trim() === m ? '' : m)}
                     >
                       {m}
+                    </button>
+                  ))}
+                </div>
+              );
+            })()}
+          </label>
+
+          <label className="field-label runtime-field">
+            <span>服务档位 / 速度模式（Service Tier，可选，支持任意模型热切）</span>
+            <input
+              type="text"
+              className="input mono"
+              value={serviceTier}
+              onChange={(e) => setServiceTier(e.target.value)}
+              placeholder="留空沿用模型默认，如 fast / flex / priority"
+            />
+            {(() => {
+              const tierChoices = Array.from(
+                new Set(
+                  [
+                    'fast',
+                    'flex',
+                    'priority',
+                    ...(node.runtime_control?.available_service_tiers ?? []),
+                  ]
+                    .map((s) => s.trim().toLowerCase())
+                    .filter(Boolean),
+                ),
+              );
+              const normalizedCur = serviceTier.trim().toLowerCase();
+              return (
+                <div className="runtime-hint-chips">
+                  <span className="runtime-hint-prefix">快捷档位：</span>
+                  <button
+                    type="button"
+                    className={`runtime-hint-chip ${!normalizedCur || normalizedCur === 'default' ? 'active' : ''}`}
+                    onClick={() => setServiceTier('')}
+                  >
+                    默认
+                  </button>
+                  {tierChoices.map((tier) => (
+                    <button
+                      key={tier}
+                      type="button"
+                      className={`runtime-hint-chip mono ${normalizedCur === tier ? 'active' : ''}`}
+                      onClick={() => setServiceTier(normalizedCur === tier ? '' : tier)}
+                      title={`切换为 service_tier=${tier}（热推 op=105）`}
+                    >
+                      {tier === 'fast' ? '⚡ fast' : tier}
                     </button>
                   ))}
                 </div>

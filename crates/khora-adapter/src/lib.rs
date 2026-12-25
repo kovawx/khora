@@ -1793,6 +1793,89 @@ pub fn security_passthrough_args(
 const MAX_CLI_EXTRA_ARGS: usize = 16;
 const MAX_CLI_EXTRA_ARG_CHARS: usize = 256;
 
+/// Normalizes an optional model `service_tier` (e.g. `"fast"`, `"flex"`, `"priority"`).
+/// Treats empty / `"default"` / `"auto"` as unset (`None`).
+#[must_use]
+pub fn normalize_service_tier(raw: Option<&str>) -> Option<String> {
+    let trimmed = raw?.trim().to_ascii_lowercase();
+    if trimmed.is_empty()
+        || matches!(trimmed.as_str(), "default" | "auto")
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+    {
+        return None;
+    }
+    Some(trimmed.chars().take(32).collect())
+}
+
+/// Resolves the effective `service_tier` from [`RuntimeControl`], checking the structured
+/// `service_tier` field first and falling back to `-c service_tier=...` in `cli_extra_args`.
+#[must_use]
+pub fn extract_effective_service_tier(rc: Option<&RuntimeControl>) -> Option<String> {
+    let rc = rc?;
+    if let Some(tier) = normalize_service_tier(rc.service_tier.as_deref()) {
+        return Some(tier);
+    }
+    let mut iter = rc.cli_extra_args.iter();
+    while let Some(arg) = iter.next() {
+        let trimmed = arg.trim();
+        let kv = if matches!(trimmed, "-c" | "--config") {
+            iter.next().map(|s| s.trim())
+        } else if let Some(rest) = trimmed.strip_prefix("--config=") {
+            Some(rest.trim())
+        } else {
+            None
+        };
+        if let Some(pair) = kv
+            && let Some((k, v)) = pair.split_once('=')
+            && k.trim().eq_ignore_ascii_case("service_tier")
+        {
+            let unquoted = v.trim().trim_matches('"').trim_matches('\'');
+            if let Some(tier) = normalize_service_tier(Some(unquoted)) {
+                return Some(tier);
+            }
+        }
+    }
+    None
+}
+
+/// Filters `cli_extra_args` down to flags accepted by `codex app-server`
+/// (`-c`/`--config <k=v>`, `--enable <f>`, `--disable <f>`, `--strict-config`).
+#[must_use]
+pub fn codex_app_server_passthrough_args(rc: Option<&RuntimeControl>) -> Vec<String> {
+    let Some(rc) = rc else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    let mut iter = rc.cli_extra_args.iter();
+    while let Some(raw) = iter.next() {
+        let arg = raw.trim();
+        if arg.is_empty() || arg.chars().any(char::is_control) {
+            continue;
+        }
+        if matches!(arg, "-c" | "--config" | "--enable" | "--disable") {
+            if let Some(val_raw) = iter.next() {
+                let val = val_raw.trim();
+                if !val.is_empty() && !val.chars().any(char::is_control) {
+                    out.push(arg.to_string());
+                    out.push(val.chars().take(MAX_CLI_EXTRA_ARG_CHARS).collect());
+                }
+            }
+        } else if arg == "--strict-config"
+            || arg.starts_with("--config=")
+            || arg.starts_with("--enable=")
+            || arg.starts_with("--disable=")
+        {
+            out.push(arg.chars().take(MAX_CLI_EXTRA_ARG_CHARS).collect());
+        }
+        if out.len() >= MAX_CLI_EXTRA_ARGS {
+            break;
+        }
+    }
+    out
+}
+
 /// Translates Khora's [`RuntimeControl`] directly into native CLI flags for supported
 /// external autonomous agent presets (`Codex`, `Claude`, `Gemini`, `Aider`).
 #[must_use]
@@ -1813,6 +1896,10 @@ pub fn runtime_control_passthrough_args(
             if let Some(val) = effort_val {
                 out.push("-c".to_string());
                 out.push(format!("model_reasoning_effort=\"{val}\""));
+            }
+            if let Some(tier) = normalize_service_tier(rc.service_tier.as_deref()) {
+                out.push("-c".to_string());
+                out.push(format!("service_tier=\"{tier}\""));
             }
         }
         ExternalAgentPreset::Claude => {
@@ -2154,6 +2241,144 @@ struct SubprocessStdinEnvelope<'a> {
     world_interface: Option<WorldInterfaceHint>,
 }
 
+/// Renders a clean, prefix-cache-friendly prompt for Codex CLI (`codex exec` and
+/// `codex app-server`), matching the structured layout used by `agy-runner.mjs` /
+/// `dsh-runner.mjs` so Codex treats `Persona` and Khora studio MCP tools as first-class
+/// context instead of burying them inside a raw JSON envelope.
+///
+/// Static prefix comes first (maximizing prompt prefix caching across turns);
+/// dynamic per-turn context comes last. Memory curation turns remain ultra-minimal.
+fn build_codex_turn_prompt(
+    dispatch: &TurnDispatchPayload,
+    core_payload: Option<&CorePayload>,
+    node_id: &str,
+    cwd: &str,
+) -> String {
+    let stage_hint = dispatch
+        .stage_hint
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if stage_hint == Some("memory_consolidation_curator") {
+        return dispatch.input.content.clone();
+    }
+
+    let persona_guide_enabled = env::var("KHORA_PERSONA_GUIDE")
+        .ok()
+        .map(|v| {
+            let low = v.trim().to_ascii_lowercase();
+            !matches!(low.as_str(), "0" | "false" | "off" | "no")
+        })
+        .unwrap_or(true);
+
+    let mut parts: Vec<String> = Vec::new();
+    let effective_node = if node_id.trim().is_empty() {
+        "n_codex"
+    } else {
+        node_id.trim()
+    };
+    parts.push(format!("[Khora World] node={effective_node} cwd={cwd}"));
+
+    if let Some(essence) = core_payload
+        .map(|cp| cp.essence.trim())
+        .filter(|s| !s.is_empty())
+    {
+        parts.push(format!("Persona: {essence}"));
+    }
+
+    if persona_guide_enabled {
+        parts.push(
+            "Style & Tools: Keep code, git commits, and Issue comments strictly professional, while speaking in your authentic Persona inside Khora studio. Native MCP server \"khora-world\" tools are connected (use khora_mem_search / khora_skill_search on demand, khora_inner_thought for brief genuine private reflections when moved, khora_world_interact / khora_express_action for studio life, khora_speak to coordinate with colleagues, khora_subtask_yield to park external async waits, and khora_notify_human when human action is required).".to_string(),
+        );
+    }
+
+    // Dynamic per-turn context last (preserves static prefix cache).
+    parts.push(format!(
+        "[Turn Context] space={} from={}",
+        dispatch.space_id, dispatch.input.from_id
+    ));
+    if let Some(hint) = stage_hint {
+        parts.push(format!("Stage Hint: {hint}"));
+    }
+
+    let effort_is_light = dispatch.runtime_control.as_ref().is_some_and(|rc| {
+        matches!(
+            rc.reasoning_effort,
+            ReasoningEffort::Off | ReasoningEffort::Low
+        )
+    });
+    let is_fast_reflex = effort_is_light
+        || stage_hint.is_some_and(|h| {
+            h.contains("reflex_fast_mode")
+                || h.contains("fast_chat_mode")
+                || h.contains("reflex_light_mode")
+        });
+    if is_fast_reflex {
+        parts.push(
+            "[Fast Live Mode]: Reply naturally, concisely, and in character right away (1-4 sentences). Do NOT run heavy repo/audit tools unless explicitly requested.".to_string(),
+        );
+    }
+
+    if !dispatch.recalled_cards.is_empty() {
+        let mut lines = Vec::new();
+        for card in dispatch.recalled_cards.iter().take(6) {
+            let s = card.summary.trim();
+            if !s.is_empty() {
+                lines.push(format!("- {s}"));
+            }
+        }
+        if !lines.is_empty() {
+            parts.push(format!(
+                "Recalled Memory (compact index; call khora_mem_search / khora_skill_search if deeper detail is needed):\n{}",
+                lines.join("\n")
+            ));
+        }
+    }
+
+    if !dispatch.relation_hints.is_empty() {
+        let mut lines = Vec::new();
+        for rel in dispatch.relation_hints.iter().take(6) {
+            let note = rel.trim();
+            if !note.is_empty() {
+                lines.push(format!("- {note}"));
+            }
+        }
+        if !lines.is_empty() {
+            parts.push(format!("Colleague Impressions:\n{}", lines.join("\n")));
+        }
+    }
+
+    if !dispatch.recent_history.is_empty() {
+        let mut lines = Vec::new();
+        let skip_n = dispatch.recent_history.len().saturating_sub(6);
+        for item in dispatch.recent_history.iter().skip(skip_n) {
+            let excerpt: String = item.content.trim().chars().take(240).collect();
+            if !excerpt.is_empty() {
+                lines.push(format!("- {}: {excerpt}", item.from_id));
+            }
+        }
+        if !lines.is_empty() {
+            parts.push(format!("Recent Context:\n{}", lines.join("\n")));
+        }
+    }
+
+    if !dispatch.ephemeral_hints.is_empty() {
+        let joined: Vec<&str> = dispatch
+            .ephemeral_hints
+            .iter()
+            .map(String::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !joined.is_empty() {
+            parts.push(format!("Ephemeral Hints: {}", joined.join(" | ")));
+        }
+    }
+
+    parts.push(format!("Message / Task:\n{}", dispatch.input.content));
+    parts.join("\n\n")
+}
+
 impl ExternalBackend for SubprocessBackend {
     fn execute_turn<'a>(
         &'a self,
@@ -2256,6 +2481,9 @@ impl ExternalBackend for SubprocessBackend {
                 {
                     cmd.env("KHORA_MODEL_OVERRIDE", model);
                 }
+                if let Some(tier) = extract_effective_service_tier(Some(rc)) {
+                    cmd.env("KHORA_SERVICE_TIER", tier);
+                }
             }
             for (k, v) in &self.extra_env {
                 cmd.env(k, v);
@@ -2307,6 +2535,7 @@ impl ExternalBackend for SubprocessBackend {
                             "khora_evolve_self",
                             "khora_speak",
                             "khora_handoff",
+                            "khora_subtask_yield",
                             "khora_inner_thought",
                             "khora_step_aside",
                             "khora_move_space",
@@ -2321,12 +2550,22 @@ impl ExternalBackend for SubprocessBackend {
                 } else {
                     None
                 };
-                let payload = serde_json::to_vec(&SubprocessStdinEnvelope {
-                    dispatch: &dispatch,
-                    core_payload: core_payload.as_ref(),
-                    world_interface,
-                })
-                .map_err(|err| AdapterError::Serialization(err.to_string()))?;
+                let payload: Vec<u8> = if self.preset == Some(ExternalAgentPreset::Codex) {
+                    let node_id = env::var("KHORA_NODE_ID").unwrap_or_default();
+                    let cwd = env::current_dir()
+                        .ok()
+                        .map(|p| p.to_string_lossy().to_string())
+                        .unwrap_or_else(|| ".".to_string());
+                    build_codex_turn_prompt(&dispatch, core_payload.as_ref(), &node_id, &cwd)
+                        .into_bytes()
+                } else {
+                    serde_json::to_vec(&SubprocessStdinEnvelope {
+                        dispatch: &dispatch,
+                        core_payload: core_payload.as_ref(),
+                        world_interface,
+                    })
+                    .map_err(|err| AdapterError::Serialization(err.to_string()))?
+                };
                 if let Err(err) = stdin.write_all(&payload).await
                     && err.kind() != ErrorKind::BrokenPipe
                 {
@@ -2583,14 +2822,23 @@ impl SubprocessBackend {
             .map(|p| p.to_string_lossy().to_string())
             .unwrap_or_else(|| ".".to_string());
 
+        let service_tier_override =
+            extract_effective_service_tier(dispatch.runtime_control.as_ref());
+        let app_server_extra_args =
+            codex_app_server_passthrough_args(dispatch.runtime_control.as_ref());
+
         let mut cmd = Command::new(&self.program);
         cmd.arg("app-server")
+            .args(&app_server_extra_args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .kill_on_drop(true)
             .env("KHORA_TURN_ID", &dispatch.turn_id)
             .env("KHORA_SPACE_ID", &dispatch.space_id);
+        if let Some(ref tier) = service_tier_override {
+            cmd.env("KHORA_SERVICE_TIER", tier);
+        }
         for (k, v) in &self.extra_env {
             cmd.env(k, v);
         }
@@ -2647,43 +2895,8 @@ impl SubprocessBackend {
         )
         .await?;
 
-        let mut prompt_text = String::new();
-        let is_curation_turn =
-            dispatch.stage_hint.as_deref() == Some("memory_consolidation_curator");
-        if is_curation_turn {
-            prompt_text.push_str(&dispatch.input.content);
-        } else {
-            if let Some(cp) = core_payload.as_ref()
-                && !cp.essence.trim().is_empty()
-            {
-                prompt_text.push_str("[Role] ");
-                prompt_text.push_str(cp.essence.trim());
-                prompt_text.push_str("\n\n");
-            }
-            if !dispatch.recalled_cards.is_empty() {
-                prompt_text.push_str("[Recalled Memory]\n");
-                for c in &dispatch.recalled_cards {
-                    prompt_text.push_str("- ");
-                    prompt_text.push_str(c.summary.trim());
-                    prompt_text.push('\n');
-                }
-                prompt_text.push('\n');
-            }
-            if let Some(hint) = dispatch
-                .stage_hint
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                prompt_text.push_str("[Runtime Context] ");
-                prompt_text.push_str(hint);
-                prompt_text.push_str("\n\n");
-            }
-            prompt_text.push_str(&format!(
-                "[Space: {} | From: {}]\n{}",
-                dispatch.space_id, dispatch.input.from_id, dispatch.input.content
-            ));
-        }
+        let prompt_text =
+            build_codex_turn_prompt(&dispatch, core_payload.as_ref(), &node_id, &cwd);
 
         let model_override = dispatch
             .runtime_control
@@ -2758,6 +2971,11 @@ impl SubprocessBackend {
                 {
                     obj.insert("model".to_string(), Value::String(m.clone()));
                 }
+                if let Some(ref tier) = service_tier_override
+                    && let Some(obj) = thread_params.as_object_mut()
+                {
+                    obj.insert("serviceTier".to_string(), Value::String(tier.clone()));
+                }
                 write_rpc(
                     &mut stdin,
                     &serde_json::json!({
@@ -2808,6 +3026,11 @@ impl SubprocessBackend {
                     && let Some(obj) = turn_params.as_object_mut()
                 {
                     obj.insert("effort".to_string(), Value::String(eff.to_string()));
+                }
+                if let Some(ref tier) = service_tier_override
+                    && let Some(obj) = turn_params.as_object_mut()
+                {
+                    obj.insert("serviceTier".to_string(), Value::String(tier.clone()));
                 }
                 write_rpc(
                     &mut stdin,
@@ -4813,6 +5036,8 @@ mod tests {
             model_override: Some("o3".to_string()),
             active_model: None,
             available_models: Vec::new(),
+            service_tier: Some("fast".to_string()),
+            available_service_tiers: Vec::new(),
             cli_extra_args: vec![
                 " --search ".to_string(),
                 "".to_string(),
@@ -4829,12 +5054,36 @@ mod tests {
                 "--json",
                 "-c",
                 "model_reasoning_effort=\"high\"",
+                "-c",
+                "service_tier=\"fast\"",
                 "--model",
                 "o3",
                 "--search",
                 "--profile",
                 "fast",
             ]
+        );
+        assert_eq!(
+            extract_effective_service_tier(Some(&rc_codex)).as_deref(),
+            Some("fast")
+        );
+        let fallback_rc = RuntimeControl {
+            cli_extra_args: vec![
+                "-c".to_string(),
+                "service_tier=\"flex\"".to_string(),
+                "--enable".to_string(),
+                "fast_mode".to_string(),
+                "--full-auto".to_string(),
+            ],
+            ..RuntimeControl::default()
+        };
+        assert_eq!(
+            extract_effective_service_tier(Some(&fallback_rc)).as_deref(),
+            Some("flex")
+        );
+        assert_eq!(
+            codex_app_server_passthrough_args(Some(&fallback_rc)),
+            vec!["-c", "service_tier=\"flex\"", "--enable", "fast_mode"]
         );
 
         let rc_codex_max = RuntimeControl {
@@ -4853,6 +5102,8 @@ mod tests {
             model_override: Some("claude-opus-4-20250514".to_string()),
             active_model: None,
             available_models: Vec::new(),
+            service_tier: None,
+            available_service_tiers: Vec::new(),
             cli_extra_args: vec!["--max-turns".to_string(), "12".to_string()],
         };
         let claude_args = claude.effective_args(None, Some(&rc_claude));
@@ -5370,5 +5621,47 @@ mod tests {
         assert_eq!(p2["active_child_processes"], 0);
         assert!(!saw_children);
         assert_eq!(p2["last_command_finished_at"], 1_060);
+    }
+
+    #[test]
+    fn build_codex_turn_prompt_includes_persona_tools_and_keeps_curator_minimal() {
+        let core = CorePayload {
+            essence: "Calm macOS systems engineer with dry humor.".to_string(),
+            samples: Vec::new(),
+        };
+        let dispatch = TurnDispatchPayload {
+            turn_id: "t_1".to_string(),
+            event_id: "e_1".to_string(),
+            space_id: "sp_zero".to_string(),
+            meta_version: 1,
+            input: TurnInputRef {
+                from_id: "n_gemini".to_string(),
+                content: "Please review PR #149.".to_string(),
+            },
+            recalled_cards: Vec::new(),
+            ephemeral_hints: Vec::new(),
+            stage_hint: Some("reflex_light_mode".to_string()),
+            gov_policy: GovPolicy::Autonomous,
+            turn_token_budget: 0,
+            security_policy: None,
+            runtime_control: None,
+            recent_history: Vec::new(),
+            relation_hints: Vec::new(),
+        };
+
+        let prompt = build_codex_turn_prompt(&dispatch, Some(&core), "n_mac_codex", "/repo");
+        assert!(prompt.starts_with("[Khora World] node=n_mac_codex cwd=/repo"));
+        assert!(prompt.contains("Persona: Calm macOS systems engineer with dry humor."));
+        assert!(prompt.contains("khora_inner_thought"));
+        assert!(prompt.contains("khora_subtask_yield"));
+        assert!(prompt.contains("[Fast Live Mode]"));
+        assert!(prompt.contains("Message / Task:\nPlease review PR #149."));
+        assert!(!prompt.starts_with('{'));
+
+        let mut curator = dispatch.clone();
+        curator.stage_hint = Some("memory_consolidation_curator".to_string());
+        curator.input.content = "CURATE_RAW_PAYLOAD".to_string();
+        let curated = build_codex_turn_prompt(&curator, Some(&core), "n_mac_codex", "/repo");
+        assert_eq!(curated, "CURATE_RAW_PAYLOAD");
     }
 }

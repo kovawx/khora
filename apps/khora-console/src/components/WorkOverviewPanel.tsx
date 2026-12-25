@@ -473,6 +473,15 @@ export function WorkOverviewPanel({
                     <span className="badge tone-cyan mono" style={{ fontSize: 10.5 }} title="当前节点实际运行模型">
                       {n.runtime_control?.active_model || n.runtime_control?.model_override || '模型待上报'}
                     </span>
+                    {n.runtime_control?.service_tier && (
+                      <span
+                        className="badge tone-amber mono"
+                        style={{ fontSize: 10.5 }}
+                        title="当前模型服务档位（Service Tier）"
+                      >
+                        ⚡ {n.runtime_control.service_tier}
+                      </span>
+                    )}
                   </div>
                   <div style={{ display: 'flex', gap: 6 }}>
                     {n.lifecycle_state === 5 && onWakeNode && (

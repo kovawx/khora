@@ -1124,9 +1124,10 @@ impl NodeRegistry {
         Ok(record.meta.clone())
     }
 
-    /// Returns `true` when `node_id` has no in-flight turns and is immediately ready to take
-    /// a new autonomous Goal DAG turn (`Idle`, or wakeable `Sleeping` when `allow_wake_sleeping`).
-    /// Prevents autonomous Goal dispatches from stacking onto an already-`Busy` serial node.
+    /// Returns `true` when `node_id` is online, schedulable, not quota-exhausted, and eligible
+    /// to receive an autonomous Goal DAG turn (`Idle`, `Busy`, or wakeable `Sleeping` when
+    /// `allow_wake_sleeping`). Concurrency is governed by the node/adapter itself rather than a
+    /// Hub-enforced 1-turn serial gate; DAG dependencies and opaque `resource_locks` guard ordering.
     #[must_use]
     pub fn is_node_free_for_goal_turn(&self, node_id: &str, allow_wake_sleeping: bool) -> bool {
         let Ok(state) = self.read_state() else {
@@ -1135,8 +1136,7 @@ impl NodeRegistry {
         let Some(record) = state.nodes.get(node_id) else {
             return false;
         };
-        if !record.active_turns.is_empty()
-            || record.meta.reason_code == ReasonCode::QuotaExhausted
+        if record.meta.reason_code == ReasonCode::QuotaExhausted
             || record.meta.lifecycle_state == LifecycleState::Offboarded
         {
             return false;
@@ -1508,12 +1508,21 @@ impl NodeRegistry {
                 .as_ref()
                 .map(|rc| rc.available_models.clone())
                 .unwrap_or_default();
+            let prev_available_tiers = record
+                .meta
+                .runtime_control
+                .as_ref()
+                .map(|rc| rc.available_service_tiers.clone())
+                .unwrap_or_default();
             let mut sanitized = sanitize_runtime_control(runtime_control);
             if sanitized.active_model.is_none() {
                 sanitized.active_model = prev_active;
             }
             if sanitized.available_models.is_empty() {
                 sanitized.available_models = prev_available;
+            }
+            if sanitized.available_service_tiers.is_empty() {
+                sanitized.available_service_tiers = prev_available_tiers;
             }
             record.meta.runtime_control = Some(sanitized);
         }
@@ -1609,6 +1618,32 @@ impl NodeRegistry {
             return Ok(false);
         }
         rc.available_models = sanitized;
+        Ok(true)
+    }
+
+    /// Updates the agent-reported `available_service_tiers` catalog without bumping `meta_version`.
+    pub fn set_node_available_service_tiers(
+        &self,
+        node_id: &str,
+        tiers: Vec<String>,
+    ) -> Result<bool, ErrCode> {
+        let sanitized = sanitize_service_tier_list(tiers);
+        if sanitized.is_empty() {
+            return Ok(false);
+        }
+        let mut state = self.write_state()?;
+        let record = state.nodes.get_mut(node_id).ok_or(ErrCode::NodeNotFound)?;
+        if record.meta.lifecycle_state == LifecycleState::Offboarded {
+            return Err(ErrCode::NodeNotFound);
+        }
+        let rc = record
+            .meta
+            .runtime_control
+            .get_or_insert_with(RuntimeControl::default);
+        if rc.available_service_tiers == sanitized {
+            return Ok(false);
+        }
+        rc.available_service_tiers = sanitized;
         Ok(true)
     }
 
@@ -1747,8 +1782,35 @@ pub fn sanitize_available_models(raw: Vec<String>) -> Vec<String> {
     out
 }
 
-/// Sanitizes panel-supplied [`RuntimeControl`] fields (trims `model_override`, filters control
-/// chars and empty entries from `cli_extra_args`, and enforces bounded arg count & length).
+fn sanitize_service_tier_value(raw: Option<String>) -> Option<String> {
+    raw.map(|s| s.trim().to_ascii_lowercase())
+        .filter(|s| {
+            !s.is_empty()
+                && !matches!(s.as_str(), "default" | "auto")
+                && s.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        })
+        .map(|s| s.chars().take(32).collect())
+}
+
+fn sanitize_service_tier_list(tiers: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for item in tiers {
+        if let Some(clean) = sanitize_service_tier_value(Some(item))
+            && !out.iter().any(|existing| existing == &clean)
+        {
+            out.push(clean);
+            if out.len() >= 16 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Sanitizes panel-supplied [`RuntimeControl`] fields (trims `model_override`, normalizes
+/// `service_tier`, filters control chars and empty entries from `cli_extra_args`, and enforces
+/// bounded arg count & length).
 #[must_use]
 pub fn sanitize_runtime_control(rc: RuntimeControl) -> RuntimeControl {
     let model_override = rc
@@ -1761,6 +1823,8 @@ pub fn sanitize_runtime_control(rc: RuntimeControl) -> RuntimeControl {
         .filter(|m| !m.is_empty() && !m.chars().any(char::is_control))
         .map(|m| m.chars().take(128).collect());
     let available_models = sanitize_available_models(rc.available_models);
+    let service_tier = sanitize_service_tier_value(rc.service_tier);
+    let available_service_tiers = sanitize_service_tier_list(rc.available_service_tiers);
     let cli_extra_args = rc
         .cli_extra_args
         .into_iter()
@@ -1779,6 +1843,8 @@ pub fn sanitize_runtime_control(rc: RuntimeControl) -> RuntimeControl {
         model_override,
         active_model,
         available_models,
+        service_tier,
+        available_service_tiers,
         cli_extra_args,
     }
 }

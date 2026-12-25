@@ -1226,6 +1226,8 @@ struct OpenAiChatRequest<'a> {
     stream_options: Option<OpenAiStreamOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     reasoning_effort: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service_tier: Option<&'a str>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     tools: Vec<OpenAiToolSpec<'a>>,
 }
@@ -1273,6 +1275,10 @@ fn build_openai_chat_request<'a>(
             include_usage: true,
         }),
         reasoning_effort: openai_reasoning_effort_str(effective_effort),
+        service_tier: runtime_control
+            .and_then(|rc| rc.service_tier.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !matches!(*s, "default" | "auto")),
         tools: wire_tools,
     }
 }
@@ -2999,11 +3005,8 @@ mod tests {
         // High effort enables thinking with default 12_000 budget and raises max_tokens > budget_tokens.
         let high_rc = RuntimeControl {
             reasoning_effort: ReasoningEffort::High,
-            thinking_budget_tokens: 0,
             model_override: Some("claude-opus-4-20250514".to_string()),
-            active_model: None,
-            available_models: Vec::new(),
-            cli_extra_args: Vec::new(),
+            ..RuntimeControl::default()
         };
         let high_req = build_anthropic_messages_request(
             "claude-sonnet-4-20250514",
@@ -3027,10 +3030,7 @@ mod tests {
         let off_rc = RuntimeControl {
             reasoning_effort: ReasoningEffort::Off,
             thinking_budget_tokens: 16_000,
-            model_override: None,
-            active_model: None,
-            available_models: Vec::new(),
-            cli_extra_args: Vec::new(),
+            ..RuntimeControl::default()
         };
         let off_req = build_anthropic_messages_request(
             "claude-sonnet-4-20250514",
@@ -3059,11 +3059,9 @@ mod tests {
 
         let high_rc = RuntimeControl {
             reasoning_effort: ReasoningEffort::High,
-            thinking_budget_tokens: 0,
             model_override: Some("o3-mini".to_string()),
-            active_model: None,
-            available_models: Vec::new(),
-            cli_extra_args: Vec::new(),
+            service_tier: Some("fast".to_string()),
+            ..RuntimeControl::default()
         };
         let req = build_openai_chat_request(
             "gpt-4o",
@@ -3078,6 +3076,7 @@ mod tests {
         let val = serde_json::to_value(&req)?;
         assert_eq!(val["model"], "o3-mini");
         assert_eq!(val["reasoning_effort"], "high");
+        assert_eq!(val["service_tier"], "fast");
 
         // Max also maps to "high" for broad API compatibility.
         let max_rc = RuntimeControl {

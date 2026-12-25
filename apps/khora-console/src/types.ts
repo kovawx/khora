@@ -82,6 +82,8 @@ export interface RuntimeControl {
   model_override?: string | null; // empty/null = keep node default
   active_model?: string | null; // live model reported by the running agent/CLI
   available_models?: string[]; // optional model catalog reported by the agent/CLI
+  service_tier?: string | null; // optional model service/speed tier (e.g. "fast", "flex", "priority")
+  available_service_tiers?: string[]; // optional service tier catalog reported by the agent/CLI
   cli_extra_args?: string[]; // extra CLI flags passed through to external CLI
 }
 
@@ -456,7 +458,7 @@ export interface HudFeedItem {
 }
 
 export type GoalStatus = 0 | 1 | 2 | 3;
-export type SubtaskStatus = 0 | 1 | 2 | 3 | 4 | 5;
+export type SubtaskStatus = 0 | 1 | 2 | 3 | 4 | 5 | 6;
 
 export interface GoalRecord {
   goal_id: string;
@@ -488,6 +490,10 @@ export interface SubtaskRecord {
   active_turn_id?: string | null;
   last_feedback?: string | null;
   result_summary?: string | null;
+  wait_until_ts?: number | null;
+  wait_reason?: string | null;
+  checkpoint?: string | null;
+  wait_hold_locks?: boolean;
   created_at: number;
   updated_at: number;
 }

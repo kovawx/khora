@@ -279,6 +279,10 @@ pub enum SubtaskStatus {
     InReview = 3,
     Done = 4,
     Failed = 5,
+    /// Cooperatively yielded by its owner while awaiting an external async condition
+    /// (such as CI builds, remote compilation, or an external callback) so the node
+    /// releases its scheduling slot until `wait_until_ts` or an explicit resume.
+    Waiting = 6,
 }
 
 impl TryFrom<u8> for SubtaskStatus {
@@ -292,6 +296,7 @@ impl TryFrom<u8> for SubtaskStatus {
             3 => Ok(Self::InReview),
             4 => Ok(Self::Done),
             5 => Ok(Self::Failed),
+            6 => Ok(Self::Waiting),
             _ => Err(ErrCode::InvalidPayload),
         }
     }

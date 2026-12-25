@@ -633,6 +633,8 @@ async fn patch_node_meta_runtime_control_hot_pushes_op105_and_populates_turn_dis
             model_override: Some("  claude-opus-4-20250514  ".to_string()),
             active_model: None,
             available_models: Vec::new(),
+            service_tier: Some("  FAST ".to_string()),
+            available_service_tiers: Vec::new(),
             cli_extra_args: vec![
                 " --search ".to_string(),
                 "   ".to_string(),
@@ -658,6 +660,8 @@ async fn patch_node_meta_runtime_control_hot_pushes_op105_and_populates_turn_dis
         model_override: Some("claude-opus-4-20250514".to_string()),
         active_model: None,
         available_models: Vec::new(),
+        service_tier: Some("fast".to_string()),
+        available_service_tiers: Vec::new(),
         cli_extra_args: vec!["--search".to_string(), "--verbose".to_string()],
     };
     let patched_meta: NodeMeta = serde_json::from_str(&patch_resp)?;

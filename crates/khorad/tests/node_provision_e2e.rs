@@ -165,9 +165,8 @@ async fn dynamic_node_provision_mints_live_token_and_connects_without_restart() 
         reasoning_effort: ReasoningEffort::High,
         thinking_budget_tokens: 12_000,
         model_override: Some("claude-sonnet-4-20250514".to_string()),
-        active_model: None,
-        available_models: Vec::new(),
         cli_extra_args: vec!["--verbose".to_string()],
+        ..RuntimeControl::default()
     };
     let expected_policy = SecurityPolicy {
         tier: SecurityTier::Allowlist,
@@ -310,9 +309,7 @@ async fn dynamic_node_provision_mints_live_token_and_connects_without_restart() 
         reasoning_effort: ReasoningEffort::Max,
         thinking_budget_tokens: 24_576,
         model_override: Some("claude-opus-4-20250514".to_string()),
-        active_model: None,
-        available_models: Vec::new(),
-        cli_extra_args: Vec::new(),
+        ..RuntimeControl::default()
     };
     let update_req = ProvisionNodeRequest {
         node_id: "n_dyn_01".to_string(),

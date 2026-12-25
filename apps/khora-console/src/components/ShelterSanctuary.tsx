@@ -156,8 +156,8 @@ const STROLL_SPEED_PX = 92;
 const ELEVATOR_SPEED_PX = 240;
 const ACTOR_SIZE_PX = 86;
 const ELEVATOR_CABIN_H = 128;
-const OCCLUSION_THRESHOLD_PX = 64;
-const OCCLUSION_PAIR_COOLDOWN_MS = 1200;
+const OCCLUSION_THRESHOLD_PX = 48;
+const OCCLUSION_PAIR_COOLDOWN_MS = 6000;
 
 // Cute cycling quips aligned with click variants (variantSeed % 4) & autonomous living sanctuary
 const CLICK_QUIPS = [
@@ -1608,11 +1608,11 @@ export function ShelterSanctuary({
     );
   }, [actionTrigger, triggerNodeOverride]);
 
-  // Real 2D Spatial Occlusion Detector (58px horizontal overlap in same room, 12s per-pair UI cooldown)
+  // Pure 2D Visual Separation on manual drag-and-drop (48px overlap in same room, 6s per-pair UI cooldown).
+  // Never triggered by autonomous room moves/slot rearrangements; in live mode it only smoothly steps
+  // stationary roommates aside visually (zero scripted bubbles, zero backend stimulus POST, zero LLM tokens).
   const checkSpatialOcclusionForMover = useCallback(
     (moverNodeId: string, preferredRoomId?: string) => {
-      const handler = onSpatialStimulusRef.current;
-      if (!handler) return;
       const moverMotion = motionMapRef.current.get(moverNodeId);
       if (!moverMotion) return;
 
@@ -1657,6 +1657,8 @@ export function ShelterSanctuary({
 
         const otherMotion = motionMapRef.current.get(other.node_id);
         if (!otherMotion) continue;
+        // Skip roommates that are already walking to another slot
+        if (otherMotion.isMoving || otherMotion.waypoints.length > 0) continue;
 
         const otherRoomId =
           otherMotion.targetRoomId ||
@@ -1732,6 +1734,10 @@ export function ShelterSanctuary({
           }
         }
 
+        // In live mode, keep 2D overlap strictly a silent local visual dodge (no backend stimulus or preset script).
+        const handler = mode !== 'live' ? onSpatialStimulusRef.current : undefined;
+        if (!handler) continue;
+
         const overlapRatio = Number(
           Math.max(0.05, Math.min(1, 1 - dist / OCCLUSION_THRESHOLD_PX)).toFixed(2),
         );
@@ -1755,7 +1761,7 @@ export function ShelterSanctuary({
         }
       }
     },
-    [],
+    [mode],
   );
 
   // Precise expiration timer for live thought / speech bubble signals (zero flicker!)
@@ -2362,15 +2368,12 @@ export function ShelterSanctuary({
               if (dist <= maxStep || dist < 1.2) {
                 m.x = wp.x;
                 m.y = wp.y;
-                const finishedWp = m.waypoints.shift();
+                m.waypoints.shift();
                 if (m.waypoints.length === 0) {
                   m.phase = 'idle';
                   m.isMoving = false;
                   m.isStrolling = false;
                   m.facing = m.defaultFacing;
-                  if (finishedWp && !finishedWp.isStepAside && !finishedWp.skipOcclusionCheck) {
-                    checkSpatialOcclusionForMover(nodeId, m.targetRoomId);
-                  }
                 } else {
                   const nextWp = m.waypoints[0];
                   m.phase = nextWp.phase;
@@ -2498,7 +2501,7 @@ export function ShelterSanctuary({
       if (rafId) window.cancelAnimationFrame(rafId);
       if (idleTimerId !== null) window.clearTimeout(idleTimerId);
     };
-  }, [bounds, checkSpatialOcclusionForMover]);
+  }, [bounds]);
 
   // Convert screen client coords -> shelter world coords
   const clientToWorld = useCallback((clientX: number, clientY: number) => {

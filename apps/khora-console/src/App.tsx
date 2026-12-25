@@ -525,7 +525,6 @@ export default function App() {
   const [openDrawer, setOpenDrawer] = useState<DrawerKind>(null);
   const [workspaceView, setWorkspaceView] = useState<'world' | 'overview' | 'kanban' | 'brain' | 'usage'>('world');
   const [usageRefreshSeq, setUsageRefreshSeq] = useState(0);
-  const recentSpatialLinesRef = useRef<Record<string, string[]>>({});
   const worldGuardrailsRef = useRef<WorldGuardrailsSnapshot | null>(null);
   const [kanbanFocus, setKanbanFocus] = useState<{
     subtaskId?: string | null;
@@ -1909,12 +1908,20 @@ export default function App() {
   const handleUpdateNodeRuntimeControl = useCallback(
     async (
       nodeId: string,
-      rcPatch: { reasoning_effort: number; model_override: string | null },
+      rcPatch: {
+        reasoning_effort: number;
+        model_override: string | null;
+        service_tier?: string | null;
+      },
     ) => {
       if (modeRef.current !== 'live') return;
       try {
         const client = new KhoraRestClient(hubUrlRef.current, tokenRef.current);
         const existing = nodes.find((x) => x.node_id === nodeId)?.runtime_control;
+        const nextTier =
+          rcPatch.service_tier !== undefined
+            ? rcPatch.service_tier
+            : (existing?.service_tier ?? null);
         const nextRc = {
           reasoning_effort: Math.max(0, Math.min(5, Math.round(rcPatch.reasoning_effort))) as
             | 0
@@ -1926,6 +1933,7 @@ export default function App() {
           thinking_budget_tokens: existing?.thinking_budget_tokens ?? 0,
           model_override: rcPatch.model_override,
           active_model: rcPatch.model_override ?? existing?.active_model ?? null,
+          service_tier: nextTier,
           cli_extra_args: existing?.cli_extra_args ?? [],
         };
         const updated = await client.patchNodeMeta(nodeId, { runtime_control: nextRc });
@@ -1933,7 +1941,7 @@ export default function App() {
         setUsageRefreshSeq((s) => s + 1);
         const effLabel = lookupEntry(REASONING_EFFORT_DICT, rcPatch.reasoning_effort).shortLabel;
         pushToast(
-          `🧠 已热推 ${nodeId}：思考强度 ${effLabel}${rcPatch.model_override ? ` · 模型 ${rcPatch.model_override}` : ''}`,
+          `🧠 已热推 ${nodeId}：思考强度 ${effLabel}${rcPatch.model_override ? ` · 模型 ${rcPatch.model_override}` : ''}${nextTier ? ` · 档位 ${nextTier}` : ''}`,
           'emerald',
         );
       } catch (err) {
@@ -7503,74 +7511,12 @@ export default function App() {
 
   const handleSpatialStimulus = useCallback(
     (req: WorldStimulusRequest) => {
-      // Instant (< 50ms) physical spatial reflex for 2D occlusion: smooth step-aside + lively varied
-      // non-repetitive canvas reaction with ZERO LLM wait, ZERO MCP tool call, and ZERO chat spam!
-      if (req.stimulus_kind === 0 && req.target_node_id) {
-        const targetNode = nodesRef.current.find((n) => n.node_id === req.target_node_id);
-        // Strictly block spatial occlusion reactions & dodges for Offline / Sleeping / Offboarded nodes
-        if (
-          targetNode &&
-          (targetNode.lifecycle_state === 1 ||
-            targetNode.lifecycle_state === 5 ||
-            targetNode.lifecycle_state === 6)
-        ) {
+      // 2D pixel occlusion (stimulus_kind=0) is strictly a local silent visual step-aside in live mode:
+      // never show hardcoded preset speech bubbles, never POST to Hub, and never wake an LLM turn.
+      if (modeRef.current === 'live') {
+        if (req.stimulus_kind === 0) {
           return;
         }
-        const sourceNode = req.source_node_id
-          ? nodesRef.current.find((n) => n.node_id === req.source_node_id)
-          : undefined;
-        const sourceLabel = sourceNode
-          ? avatarBindingsRef.current[sourceNode.node_id]?.display_name ||
-            getNodeDisplayProfile(sourceNode.node_id, sourceNode.core_payload.essence).shortName
-          : '同事';
-
-        // 1. Pick a lively, context-aware, non-repeating reaction line (dodge movement is already
-        // executed synchronously inside ShelterSanctuary without React state batching collisions!)
-        const stateCode = targetNode?.lifecycle_state ?? 2;
-        const workingPool = [
-          `哎呀 ${sourceLabel} 挡住我屏幕啦，我往旁边挪一格～`,
-          `借过一下下，这边代码快被你盖严实了！`,
-          `别贴这么近嘛 ${sourceLabel}，我换个角度继续敲`,
-          `喂喂视野被挡啦～我侧个身继续干活`,
-        ];
-        const sleepingPool = [
-          `唔…${sourceLabel} 别挡我打盹呀，我挪边上接着眯会儿`,
-          `zZZ…谁踩到我工位了？翻个身挪旁边去`,
-          `好挤好挤…我往边上蹭蹭继续休眠`,
-        ];
-        const idlePool = [
-          `咚！${sourceLabel} 贴太近啦，我先让个身位～`,
-          `哈哈抢我工位呢？那我先闪到旁边去`,
-          `哎哟撞一块儿了，留点呼吸空间嘛～`,
-          `${sourceLabel} 你站我前头啦，我挪个地儿透透气`,
-          `借过借过～这边有点挤，我往边上站点`,
-          `哇差点贴脸！我顺手往旁边滑一步`,
-        ];
-        const pool =
-          stateCode === 3 ? workingPool : stateCode === 5 ? sleepingPool : idlePool;
-        const recent = recentSpatialLinesRef.current[req.target_node_id] ?? [];
-        const candidates = pool.filter((line) => !recent.includes(line));
-        const pickFrom = candidates.length > 0 ? candidates : pool;
-        const chosen = pickFrom[Math.floor(Math.random() * pickFrom.length)] ?? pool[0];
-        recentSpatialLinesRef.current[req.target_node_id] = [...recent, chosen].slice(-3);
-
-        setThoughtBubbleSignal({
-          id: Date.now() + Math.random(),
-          nodeId: req.target_node_id,
-          text: chosen,
-          kind: 'speech',
-          durationMs: 3600,
-        });
-
-        // Only forward to Hub LLM if user explicitly turned ON ambient sensory LLM dispatch
-        if (modeRef.current === 'live' && worldGuardrailsRef.current?.sensory_llm_dispatch === true) {
-          const client = new KhoraRestClient(hubUrlRef.current, tokenRef.current);
-          void client.sendWorldStimulus(req);
-        }
-        return;
-      }
-
-      if (modeRef.current === 'live') {
         if (worldGuardrailsRef.current?.sensory_llm_dispatch === true) {
           const client = new KhoraRestClient(hubUrlRef.current, tokenRef.current);
           void client.sendWorldStimulus(req);

@@ -81,6 +81,26 @@ function asNumber(value: unknown, fallback = 0): number {
   return typeof value === 'number' && Number.isFinite(value) ? value : fallback;
 }
 
+function tryParseJsonRecord(raw: string): Record<string, unknown> | null {
+  const trimmed = raw.trim();
+  if (!trimmed.startsWith('{') || !trimmed.endsWith('}')) return null;
+  try {
+    const parsed: unknown = JSON.parse(trimmed);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Record<string, unknown>)
+      : null;
+  } catch {
+    return null;
+  }
+}
+
+function normalizeDedupText(raw: string): string {
+  return raw
+    .trim()
+    .replace(/^[“”"'「」『』]+|[“”"'「」『』]+$/g, '')
+    .replace(/\s+/g, ' ');
+}
+
 function extractPhases(payload: Record<string, unknown>): TurnPhaseTrace[] {
   const raw = payload.phases;
   if (!Array.isArray(raw)) return [];
@@ -330,13 +350,113 @@ export function AgentRecordsView({
     );
   };
 
+  const isInternalServiceTurn = (rec: NodeRecordItem): boolean => {
+    if (rec.op !== 204) return false;
+    const turnId = asString(rec.payload.turn_id);
+    return turnId.startsWith('t_mem_') || Boolean(rec.payload.service_kind);
+  };
+
   const extractThinkingMonologueText = (rec: NodeRecordItem): string => {
-    if (rec.op !== 204) return '';
+    if (rec.op !== 204 || isInternalServiceTurn(rec)) return '';
     return extractPhases(rec.payload)
       .filter((p) => p.phase_code === 1 && p.content.trim().length > 0)
       .map((p) => p.content.trim())
       .join('\n\n');
   };
+
+  // Deduplicate paired records in the "全部" overview so one sensory reflex does not show
+  // both an auto-captured op=407 inner_thought AND an identical op=204 TurnDone (or both a
+  // structured op=407 stimulus AND its raw JSON op=201 dispatch wrapper).
+  const allTabDedup = useMemo(() => {
+    const suppressedInAll = new Set<string>();
+    const mergedUsageByEventId = new Map<string, UsageStats>();
+    const mergedSpaceByEventId = new Map<string, string>();
+
+    const stimulus407Ids = new Set<string>();
+    const turnDoneRecords: NodeRecordItem[] = [];
+    const autoThoughtRecords: NodeRecordItem[] = [];
+
+    for (const rec of mergedRecords) {
+      if (rec.op === 407) {
+        const trajKind = asString(rec.payload.trajectory_kind, 'stimulus');
+        if (trajKind === 'stimulus') {
+          stimulus407Ids.add(rec.event_id);
+        } else if (trajKind === 'inner_thought') {
+          const data = asRecord(rec.payload.data);
+          if (Boolean(rec.payload.auto_captured || data.auto_captured)) {
+            autoThoughtRecords.push(rec);
+          }
+        }
+      } else if (rec.op === 204 && !isInternalServiceTurn(rec)) {
+        turnDoneRecords.push(rec);
+      }
+    }
+
+    // 1. Pair auto-captured inner_thought (op=407) with its identical TurnDone (op=204)
+    const matchedTurnIds = new Set<string>();
+    for (const rec407 of autoThoughtRecords) {
+      const p = rec407.payload;
+      const data = asRecord(p.data);
+      const thoughtNorm = normalizeDedupText(
+        asString(data.thought) ||
+          asString(p.thought) ||
+          asString(data.text) ||
+          asString(p.text) ||
+          asString(data.content) ||
+          asString(p.content),
+      );
+      if (thoughtNorm.length < 2) continue;
+
+      let bestMatch: NodeRecordItem | null = null;
+      let bestDelta = Infinity;
+      for (const rec204 of turnDoneRecords) {
+        if (matchedTurnIds.has(rec204.event_id)) continue;
+        const delta = Math.abs(rec407.ts - rec204.ts);
+        if (delta > 8) continue;
+        const outNorm = normalizeDedupText(asString(rec204.payload.output));
+        if (!outNorm) continue;
+        const sameText =
+          outNorm === thoughtNorm ||
+          (thoughtNorm.length >= 6 &&
+            (outNorm.startsWith(thoughtNorm) || thoughtNorm.startsWith(outNorm)));
+        if (sameText && delta < bestDelta) {
+          bestDelta = delta;
+          bestMatch = rec204;
+        }
+      }
+
+      if (bestMatch) {
+        matchedTurnIds.add(bestMatch.event_id);
+        const hasThoughtPhases = extractPhases(bestMatch.payload).some(
+          (ph) => ph.phase_code !== 0,
+        );
+        if (hasThoughtPhases) {
+          // Keep the richer TurnDone card (with reasoning/tool accordion) in "全部"
+          suppressedInAll.add(rec407.event_id);
+        } else {
+          // Keep the cleaner auto-captured monologue card and carry over token/latency stats
+          suppressedInAll.add(bestMatch.event_id);
+          const usage = extractUsage(bestMatch.payload);
+          if (usage) mergedUsageByEventId.set(rec407.event_id, usage);
+          if (bestMatch.space_id) mergedSpaceByEventId.set(rec407.event_id, bestMatch.space_id);
+        }
+      }
+    }
+
+    // 2. Suppress raw op=201 world_stimulus envelope when the structured op=407 stimulus card exists
+    for (const rec of mergedRecords) {
+      if (rec.op !== 201) continue;
+      const fromId = asString(rec.payload.from_id) || rec.actor_id;
+      if (fromId !== 'world_stimulus') continue;
+      const parsed = tryParseJsonRecord(asString(rec.payload.content));
+      const stimEventId = parsed ? asString(parsed.event_id) : '';
+      if (stimEventId && stimulus407Ids.has(stimEventId)) {
+        suppressedInAll.add(rec.event_id);
+      }
+    }
+
+    return { suppressedInAll, mergedUsageByEventId, mergedSpaceByEventId };
+  }, [mergedRecords]);
 
   const categoryCounts = useMemo(() => {
     let trajectory = 0;
@@ -345,11 +465,14 @@ export function AgentRecordsView({
     let activity = 0;
     for (const rec of mergedRecords) {
       const isSensory407 = isPerceptionOrMonologue407(rec);
-      const hasTurnMonologue = rec.op === 204 && extractThinkingMonologueText(rec).length > 0;
+      const isServiceTurn = isInternalServiceTurn(rec);
+      const hasTurnMonologue = rec.op === 204 && !isServiceTurn && extractThinkingMonologueText(rec).length > 0;
       if (isSensory407 || hasTurnMonologue) trajectory++;
       const nonOutputPhases =
-        rec.op === 204 ? extractPhases(rec.payload).filter((p) => p.phase_code !== 0) : [];
-      if (rec.op === 204 && nonOutputPhases.length > 0) thinking++;
+        rec.op === 204 && !isServiceTurn
+          ? extractPhases(rec.payload).filter((p) => p.phase_code !== 0)
+          : [];
+      if (rec.op === 204 && !isServiceTurn && nonOutputPhases.length > 0) thinking++;
       if (
         rec.op === 207 ||
         rec.op === 208 ||
@@ -359,10 +482,17 @@ export function AgentRecordsView({
       ) {
         tools++;
       }
-      if (rec.op === 104 || rec.op === 105 || (rec.op === 407 && !isSensory407)) activity++;
+      if (rec.op === 104 || rec.op === 105 || isServiceTurn || (rec.op === 407 && !isSensory407)) {
+        activity++;
+      }
     }
     const meaningfulAll = mergedRecords.filter(
-      (rec) => rec.op !== 104 && rec.op !== 105 && rec.op !== 403,
+      (rec) =>
+        rec.op !== 104 &&
+        rec.op !== 105 &&
+        rec.op !== 403 &&
+        !isInternalServiceTurn(rec) &&
+        !allTabDedup.suppressedInAll.has(rec.event_id),
     ).length;
     return {
       all: meaningfulAll + streamingMessages.length,
@@ -372,30 +502,41 @@ export function AgentRecordsView({
       activity,
       memory: nodeMemoryCards.length,
     };
-  }, [mergedRecords, nodeMemoryCards.length, streamingMessages.length]);
+  }, [mergedRecords, nodeMemoryCards.length, streamingMessages.length, allTabDedup]);
 
   const normalizedQuery = query.trim().toLowerCase();
 
   const filteredRecords = useMemo(() => {
     return mergedRecords.filter((rec) => {
       const isSensory407 = isPerceptionOrMonologue407(rec);
+      const isServiceTurn = isInternalServiceTurn(rec);
       const nonOutputPhases =
-        rec.op === 204 ? extractPhases(rec.payload).filter((p) => p.phase_code !== 0) : [];
+        rec.op === 204 && !isServiceTurn
+          ? extractPhases(rec.payload).filter((p) => p.phase_code !== 0)
+          : [];
       if (category === 'all') {
-        // Hide noisy lifecycle state transitions (sleep/wake/offline op=104, meta sync op=105, raw stream op=403)
-        // in the default overview so real work, tool calls, and approvals stay front-and-center.
-        if (rec.op === 104 || rec.op === 105 || rec.op === 403) return false;
+        // Hide noisy lifecycle state transitions (sleep/wake/offline op=104, meta sync op=105,
+        // raw stream op=403), internal memory curation turns (t_mem_*), and deduplicated pairs.
+        if (
+          rec.op === 104 ||
+          rec.op === 105 ||
+          rec.op === 403 ||
+          isServiceTurn ||
+          allTabDedup.suppressedInAll.has(rec.event_id)
+        ) {
+          return false;
+        }
       } else if (category === 'trajectory') {
-        const hasTurnMonologue = rec.op === 204 && extractThinkingMonologueText(rec).length > 0;
+        const hasTurnMonologue = rec.op === 204 && !isServiceTurn && extractThinkingMonologueText(rec).length > 0;
         if (!isSensory407 && !hasTurnMonologue) return false;
       } else if (category === 'thinking') {
-        if (rec.op !== 204 || nonOutputPhases.length === 0) return false;
+        if (rec.op !== 204 || isServiceTurn || nonOutputPhases.length === 0) return false;
       } else if (category === 'tools') {
         const isToolOp = rec.op === 207 || rec.op === 208 || rec.op === 209 || rec.op === 404;
-        const hasToolPhase = rec.op === 204 && nonOutputPhases.some((p) => p.phase_code === 2);
+        const hasToolPhase = rec.op === 204 && !isServiceTurn && nonOutputPhases.some((p) => p.phase_code === 2);
         if (!isToolOp && !hasToolPhase) return false;
       } else if (category === 'activity') {
-        if (rec.op !== 104 && rec.op !== 105 && !(rec.op === 407 && !isSensory407)) return false;
+        if (rec.op !== 104 && rec.op !== 105 && !isServiceTurn && !(rec.op === 407 && !isSensory407)) return false;
       } else if (category === 'memory') {
         return false;
       }
@@ -405,7 +546,7 @@ export function AgentRecordsView({
       }
       return true;
     });
-  }, [mergedRecords, category, normalizedQuery]);
+  }, [mergedRecords, category, normalizedQuery, allTabDedup]);
 
   const filteredMemoryCards = useMemo(() => {
     if (!normalizedQuery) return nodeMemoryCards;
@@ -769,6 +910,9 @@ export function AgentRecordsView({
                     '（无声心理活动）';
                   const mood = asString(data.mood) || asString(p.mood);
                   const isAutoCaptured = Boolean(p.auto_captured || data.auto_captured);
+                  const mergedUsage = allTabDedup.mergedUsageByEventId.get(rec.event_id);
+                  const mergedSpace =
+                    rec.space_id || allTabDedup.mergedSpaceByEventId.get(rec.event_id);
                   return (
                     <div key={rec.event_id} className="traj-item">
                       <span className="traj-dot dot-violet" aria-hidden="true" />
@@ -784,6 +928,9 @@ export function AgentRecordsView({
                               <span className="badge tone-neutral mono">因 {sourceNodeId}</span>
                             )}
                             {mood && <span className="badge tone-violet">{mood}</span>}
+                            {mergedSpace && (
+                              <span className="badge tone-blue mono">{mergedSpace}</span>
+                            )}
                             {showRawCodes && (
                               <span className="records-code-hint mono">op=407</span>
                             )}
@@ -804,6 +951,14 @@ export function AgentRecordsView({
                           </div>
                         </div>
                         <blockquote className="traj-thought-quote">“{thoughtText}”</blockquote>
+                        {mergedUsage && (
+                          <div className="records-usage-bar mono">
+                            <span>输入 {mergedUsage.in_tokens}</span>
+                            <span>缓存 {mergedUsage.cached_in_tokens}</span>
+                            <span>输出 {mergedUsage.out_tokens}</span>
+                            <span>耗时 {mergedUsage.latency_ms}ms</span>
+                          </div>
+                        )}
                       </article>
                     </div>
                   );
@@ -916,6 +1071,91 @@ export function AgentRecordsView({
                   );
                 }
 
+                if (trajKind === 'subtask_yield') {
+                  const stId = asString(p.subtask_id);
+                  const waitReason = asString(p.wait_reason, '等待外部异步完成');
+                  const resumeSec = asNumber(p.resume_after_sec, 0);
+                  return (
+                    <div key={rec.event_id} className="traj-item">
+                      <span className="traj-dot dot-violet" aria-hidden="true" />
+                      <article className="records-card records-traj-card">
+                        <div className="records-card-head">
+                          <div className="records-card-head-left">
+                            <span className="badge tone-violet">⏸️ 挂起让出调度</span>
+                            {stId && <span className="badge tone-neutral mono">{stId}</span>}
+                            {resumeSec > 0 && (
+                              <span className="badge tone-neutral mono">{resumeSec}s 后复查</span>
+                            )}
+                            {showRawCodes && (
+                              <span className="records-code-hint mono">op=407</span>
+                            )}
+                          </div>
+                          <span className="records-time mono">
+                            <Clock size={10} />
+                            {formatRecordTime(rec.ts)}
+                          </span>
+                        </div>
+                        <div className="records-event-headline">{waitReason}</div>
+                      </article>
+                    </div>
+                  );
+                }
+
+                if (trajKind === 'subtask_wake') {
+                  const stId = asString(p.subtask_id);
+                  const trigger = asString(p.trigger, 'wake');
+                  const resumeNote = asString(p.resume_note) || asString(p.wait_reason);
+                  return (
+                    <div key={rec.event_id} className="traj-item">
+                      <span className="traj-dot dot-cyan" aria-hidden="true" />
+                      <article className="records-card records-traj-card">
+                        <div className="records-card-head">
+                          <div className="records-card-head-left">
+                            <span className="badge tone-cyan">⏰ 唤醒续办</span>
+                            {stId && <span className="badge tone-neutral mono">{stId}</span>}
+                            <span className="badge tone-neutral mono">{trigger}</span>
+                            {showRawCodes && (
+                              <span className="records-code-hint mono">op=407</span>
+                            )}
+                          </div>
+                          <span className="records-time mono">
+                            <Clock size={10} />
+                            {formatRecordTime(rec.ts)}
+                          </span>
+                        </div>
+                        {resumeNote && (
+                          <div className="records-event-headline">{resumeNote}</div>
+                        )}
+                      </article>
+                    </div>
+                  );
+                }
+
+                if (trajKind !== 'stimulus') {
+                  return (
+                    <div key={rec.event_id} className="traj-item">
+                      <span className="traj-dot dot-slate" aria-hidden="true" />
+                      <article className="records-card records-traj-card">
+                        <div className="records-card-head">
+                          <div className="records-card-head-left">
+                            <span className="badge tone-neutral mono">{trajKind}</span>
+                            {showRawCodes && (
+                              <span className="records-code-hint mono">op=407</span>
+                            )}
+                          </div>
+                          <span className="records-time mono">
+                            <Clock size={10} />
+                            {formatRecordTime(rec.ts)}
+                          </span>
+                        </div>
+                        <div className="records-event-detail mono" style={{ fontSize: 11.5 }}>
+                          {JSON.stringify(p)}
+                        </div>
+                      </article>
+                    </div>
+                  );
+                }
+
                 // Default: trajectory_kind === 'stimulus'
                 const stimCode = asNumber(p.stimulus_kind, 0);
                 const stimEntry = lookupEntry(STIMULUS_KIND_DICT, stimCode, '刺激');
@@ -927,17 +1167,21 @@ export function AgentRecordsView({
                 const distPx =
                   typeof facts.distance_px === 'number' ? Math.round(facts.distance_px) : null;
 
+                const factEvent = asString(facts.event);
+                const factPeer = asString(facts.peer_node_id) || sourceNodeId;
                 let stimHeadline = `${stimEntry.label}`;
                 if (stimCode === 0) {
                   stimHeadline = `${stimEntry.label} · 被 ${sourceNodeId || '同伴'} 挡住了视线${
                     overlapPct !== null ? ` (重叠度 ${overlapPct}%)` : ''
                   }`;
+                } else if (factEvent === 'peer_online') {
+                  stimHeadline = `同伴上线 · 来自 ${factPeer || '同伴'}`;
                 } else if (sourceNodeId) {
                   stimHeadline = `${stimEntry.label} · 来自 ${sourceNodeId}`;
                 }
 
                 const stimDetail = [
-                  stimEntry.desc,
+                  factEvent === 'peer_online' ? '同伴已上线并加入协作网络' : stimEntry.desc,
                   distPx !== null ? `水平间距 ${distPx}px` : '',
                   roomId ? `房间 ${roomId}` : '',
                 ]
@@ -1099,7 +1343,7 @@ export function AgentRecordsView({
                           {isOk ? (
                             <>
                               <CheckCircle2 size={10} />
-                              完成
+                              {isInternalServiceTurn(rec) ? '🧠 后台记忆整理' : '完成'}
                             </>
                           ) : (
                             <>
@@ -1232,12 +1476,41 @@ export function AgentRecordsView({
                   fromId.startsWith('client');
                 if (fromId === 'world_stimulus') {
                   badgeLabel = showRawCodes ? '环境感知触发 (201)' : '环境感知触发';
-                  headline = '收到环境感知刺激';
                   accentTone = 'violet';
+                  const parsedStim = tryParseJsonRecord(content);
+                  if (parsedStim) {
+                    const stimFacts = asRecord(parsedStim.facts);
+                    const evName = asString(stimFacts.event);
+                    const srcId =
+                      asString(parsedStim.source_node_id) || asString(stimFacts.peer_node_id);
+                    const stimCode = asNumber(parsedStim.stimulus_kind, -1);
+                    const stimDict =
+                      stimCode >= 0 ? lookupEntry(STIMULUS_KIND_DICT, stimCode, '环境刺激') : null;
+                    const stimRoom = asString(parsedStim.room_id);
+                    headline =
+                      evName === 'peer_online'
+                        ? `同伴上线感知 · 来自 ${srcId || '同伴'}`
+                        : stimDict
+                          ? `${stimDict.label}${srcId ? ` · 来自 ${srcId}` : ''}`
+                          : `收到环境感知刺激${srcId ? ` · 来自 ${srcId}` : ''}`;
+                    detailText = [
+                      evName === 'peer_online'
+                        ? '同伴已上线并加入当前协作网络'
+                        : stimDict?.desc || '环境刺激已触发轻量化感知反馈',
+                      stimRoom ? `房间 ${stimRoom}` : '',
+                    ]
+                      .filter(Boolean)
+                      .join(' · ');
+                    jsonPayload = parsedStim;
+                  } else {
+                    headline = '收到环境感知刺激';
+                    detailText = content || '（空指令内容）';
+                  }
                 } else if (fromId === 'world_pulse') {
                   badgeLabel = showRawCodes ? '世界脉搏巡检 (201)' : '世界脉搏巡检';
                   headline = '触发自主巡检脉搏';
                   accentTone = 'violet';
+                  detailText = content || '（空指令内容）';
                 } else if (inputType === 1 || !isAdminOrClient) {
                   badgeLabel = showRawCodes ? '同事协作发言 (201)' : '同事协作发言';
                   if (fromId === node.node_id) {
@@ -1247,15 +1520,17 @@ export function AgentRecordsView({
                     headline = `收到同事消息 · 来自 ${fromId}`;
                     accentTone = 'violet';
                   }
+                  detailText = content || '（空指令内容）';
                 } else if (fromId.startsWith('admin_ch_')) {
                   badgeLabel = showRawCodes ? '通知渠道消息 (201)' : '通知渠道消息';
                   headline = `收到渠道消息 · 来自 ${fromId}`;
                   accentTone = 'blue';
+                  detailText = content || '（空指令内容）';
                 } else {
                   headline = `收到任务指令 · 来自 ${fromId}`;
                   accentTone = 'blue';
+                  detailText = content || '（空指令内容）';
                 }
-                detailText = content || '（空指令内容）';
               } else if (rec.op === 207) {
                 const toolId = asString(p.tool_id, 'unknown.tool');
                 headline = `申请调用工具 · ${toolId}`;
@@ -1324,6 +1599,7 @@ export function AgentRecordsView({
                   const effEntry = lookupEntry(REASONING_EFFORT_DICT, effCode, '强度');
                   const budgetNum = asNumber(rcObj.thinking_budget_tokens, 0);
                   const modelOvr = asString(rcObj.model_override);
+                  const tierOvr = asString(rcObj.service_tier);
                   const cliArgs = Array.isArray(rcObj.cli_extra_args)
                     ? rcObj.cli_extra_args.filter((x): x is string => typeof x === 'string')
                     : [];
@@ -1331,6 +1607,7 @@ export function AgentRecordsView({
                   detailText = [
                     budgetNum > 0 ? `思考预算 ${budgetNum} tokens` : '思考预算自动按档位',
                     modelOvr ? `模型覆盖 ${modelOvr}` : '',
+                    tierOvr ? `服务档位 ${tierOvr}` : '',
                     cliArgs.length > 0 ? `CLI 参数 ${cliArgs.join(' ')}` : '',
                   ]
                     .filter(Boolean)

@@ -30,7 +30,7 @@ interface UsageAnalyticsViewProps {
   onUpdateDispatchWeight?: (nodeId: string, weight: number) => Promise<void>;
   onUpdateRuntimeControl?: (
     nodeId: string,
-    rc: { reasoning_effort: number; model_override: string | null },
+    rc: { reasoning_effort: number; model_override: string | null; service_tier?: string | null },
   ) => Promise<void>;
   onOpenNodeInspector?: (nodeId: string) => void;
   refreshSeq?: number;
@@ -229,6 +229,7 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
   const [editingRuntimeNode, setEditingRuntimeNode] = useState<string | null>(null);
   const [effortDraft, setEffortDraft] = useState<number>(4);
   const [modelDraft, setModelDraft] = useState<string>('');
+  const [serviceTierDraft, setServiceTierDraft] = useState<string>('');
 
   const activeCount = granularity === 'hour' ? hourCount : dayCount;
 
@@ -482,14 +483,20 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
     nodeId: string,
     effort: number,
     modelText: string,
+    tierText: string,
   ) => {
     if (!onUpdateRuntimeControl) return;
     setBusyNodeId(nodeId);
     try {
       const trimmed = modelText.trim();
+      const trimmedTier = tierText.trim().toLowerCase();
       await onUpdateRuntimeControl(nodeId, {
         reasoning_effort: effort,
         model_override: trimmed.length > 0 ? trimmed : null,
+        service_tier:
+          trimmedTier.length > 0 && trimmedTier !== 'default' && trimmedTier !== 'auto'
+            ? trimmedTier
+            : null,
       });
       setEditingRuntimeNode(null);
       await loadData();
@@ -1585,6 +1592,10 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                               setEditingPricingNode(null);
                               setEffortDraft(n.reasoning_effort ?? 0);
                               setModelDraft(n.model_override || n.active_model || '');
+                              const liveTier =
+                                nodes.find((x) => x.node_id === n.node_id)?.runtime_control
+                                  ?.service_tier ?? '';
+                              setServiceTierDraft(liveTier);
                             }}
                             title="修改该 Agent 的模型覆盖与思考强度，立即热推生效（op=105）"
                           >
@@ -1678,13 +1689,39 @@ export const UsageAnalyticsView: React.FC<UsageAnalyticsViewProps> = ({
                                 </div>
                               );
                             })()}
+                            <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                              服务档位（Service Tier，留空为默认）：
+                            </div>
+                            <div style={{ display: 'flex', gap: 4, flexWrap: 'wrap' }}>
+                              {[
+                                { id: '', label: '默认' },
+                                { id: 'fast', label: '⚡ fast' },
+                                { id: 'flex', label: 'flex' },
+                                { id: 'priority', label: 'priority' },
+                              ].map((opt) => (
+                                <button
+                                  key={opt.id || 'default'}
+                                  type="button"
+                                  className={`btn btn-sm mono ${serviceTierDraft.trim().toLowerCase() === opt.id ? 'btn-primary' : ''}`}
+                                  style={{ padding: '2px 7px', fontSize: 10.5 }}
+                                  onClick={() => setServiceTierDraft(opt.id)}
+                                >
+                                  {opt.label}
+                                </button>
+                              ))}
+                            </div>
                             <div style={{ display: 'flex', gap: 5, flexWrap: 'wrap' }}>
                               <button
                                 type="button"
                                 className="btn btn-sm btn-primary"
                                 disabled={isBusy}
                                 onClick={() =>
-                                  void handleCommitRuntimeControl(n.node_id, effortDraft, modelDraft)
+                                  void handleCommitRuntimeControl(
+                                    n.node_id,
+                                    effortDraft,
+                                    modelDraft,
+                                    serviceTierDraft,
+                                  )
                                 }
                               >
                                 保存并热推
