@@ -36,6 +36,12 @@ pub const DEFAULT_TURN_STALL_ALERT_SEC: u64 = 1_800;
 /// Default offline alert debounce delay in seconds (`KHORA_NODE_OFFLINE_DEBOUNCE_SEC`; absorbs brief reconnects/restarts).
 pub const DEFAULT_NODE_OFFLINE_DEBOUNCE_SEC: u64 = 15;
 
+/// Default online alert debounce delay in seconds (`KHORA_NODE_ONLINE_DEBOUNCE_SEC`; symmetric with offline debounce so brief connect-and-drop blips never emit false online notices).
+pub const DEFAULT_NODE_ONLINE_DEBOUNCE_SEC: u64 = 15;
+
+/// Default Hub startup grace window in seconds (`KHORA_NODE_STARTUP_GRACE_SEC`; suppresses false `node_online` bursts when existing nodes reconnect right after a Hub restart).
+pub const DEFAULT_NODE_STARTUP_GRACE_SEC: u64 = 30;
+
 /// Default sliding window in seconds for detecting node connection flapping (`KHORA_NODE_FLAP_WINDOW_SEC`).
 pub const DEFAULT_NODE_FLAP_WINDOW_SEC: u64 = 120;
 
@@ -57,6 +63,8 @@ pub struct MaintenanceConfig {
     pub autonomous_pulse_sec: u64,
     pub turn_stall_alert_sec: u64,
     pub node_offline_debounce_sec: u64,
+    pub node_online_debounce_sec: u64,
+    pub node_startup_grace_sec: u64,
     pub node_flap_window_sec: u64,
     pub node_flap_threshold: usize,
     pub node_flap_cooldown_sec: u64,
@@ -72,6 +80,8 @@ impl Default for MaintenanceConfig {
             autonomous_pulse_sec: DEFAULT_AUTONOMOUS_PULSE_SEC,
             turn_stall_alert_sec: DEFAULT_TURN_STALL_ALERT_SEC,
             node_offline_debounce_sec: DEFAULT_NODE_OFFLINE_DEBOUNCE_SEC,
+            node_online_debounce_sec: DEFAULT_NODE_ONLINE_DEBOUNCE_SEC,
+            node_startup_grace_sec: DEFAULT_NODE_STARTUP_GRACE_SEC,
             node_flap_window_sec: DEFAULT_NODE_FLAP_WINDOW_SEC,
             node_flap_threshold: DEFAULT_NODE_FLAP_THRESHOLD,
             node_flap_cooldown_sec: DEFAULT_NODE_FLAP_COOLDOWN_SEC,
@@ -109,6 +119,14 @@ impl MaintenanceConfig {
             env::var("KHORA_NODE_OFFLINE_DEBOUNCE_SEC").ok().as_deref(),
             DEFAULT_NODE_OFFLINE_DEBOUNCE_SEC,
         )?;
+        let node_online_debounce_sec = parse_nonneg_u64_opt(
+            env::var("KHORA_NODE_ONLINE_DEBOUNCE_SEC").ok().as_deref(),
+            DEFAULT_NODE_ONLINE_DEBOUNCE_SEC,
+        )?;
+        let node_startup_grace_sec = parse_nonneg_u64_opt(
+            env::var("KHORA_NODE_STARTUP_GRACE_SEC").ok().as_deref(),
+            DEFAULT_NODE_STARTUP_GRACE_SEC,
+        )?;
         let node_flap_window_sec = parse_positive_u64_opt(
             env::var("KHORA_NODE_FLAP_WINDOW_SEC").ok().as_deref(),
             DEFAULT_NODE_FLAP_WINDOW_SEC,
@@ -133,6 +151,8 @@ impl MaintenanceConfig {
             autonomous_pulse_sec: pulse,
             turn_stall_alert_sec: turn_stall,
             node_offline_debounce_sec,
+            node_online_debounce_sec,
+            node_startup_grace_sec,
             node_flap_window_sec,
             node_flap_threshold,
             node_flap_cooldown_sec,
@@ -172,7 +192,7 @@ pub fn spawn_maintenance_loop(state: Arc<HubState>, cfg: MaintenanceConfig) -> J
     let presence_cfg = NodePresenceGuardConfig::from_maintenance(&cfg);
     tokio::spawn(async move {
         let mut rx = bridge_state.engine().events().subscribe();
-        let mut presence_guard = NodePresenceAlertGuard::new(presence_cfg);
+        let mut presence_guard = NodePresenceAlertGuard::new(presence_cfg, bridge_state.now_ts());
         let mut presence_ticker = interval(Duration::from_secs(2));
         presence_ticker.set_missed_tick_behavior(MissedTickBehavior::Skip);
         presence_ticker.tick().await;
@@ -750,10 +770,12 @@ fn offline_reason_text(reason_code: ReasonCode) -> &'static str {
     }
 }
 
-/// Configuration for `NodePresenceAlertGuard` (offline debounce + flapping suppression).
+/// Configuration for `NodePresenceAlertGuard` (symmetric offline/online debounce + flapping suppression).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct NodePresenceGuardConfig {
     offline_debounce_sec: i64,
+    online_debounce_sec: i64,
+    startup_grace_sec: i64,
     flap_window_sec: i64,
     flap_threshold: usize,
     flap_cooldown_sec: i64,
@@ -764,6 +786,8 @@ impl NodePresenceGuardConfig {
     fn from_maintenance(cfg: &MaintenanceConfig) -> Self {
         Self {
             offline_debounce_sec: i64::try_from(cfg.node_offline_debounce_sec).unwrap_or(i64::MAX),
+            online_debounce_sec: i64::try_from(cfg.node_online_debounce_sec).unwrap_or(i64::MAX),
+            startup_grace_sec: i64::try_from(cfg.node_startup_grace_sec).unwrap_or(i64::MAX),
             flap_window_sec: i64::try_from(cfg.node_flap_window_sec).unwrap_or(i64::MAX),
             flap_threshold: cfg.node_flap_threshold,
             flap_cooldown_sec: i64::try_from(cfg.node_flap_cooldown_sec).unwrap_or(i64::MAX),
@@ -789,10 +813,18 @@ struct PendingOfflineAlert {
     reason: &'static str,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PendingOnlineAlert {
+    due_ts: i64,
+    prev_state: u8,
+    reason_code: u16,
+}
+
 #[derive(Debug, Default)]
 struct NodePresenceState {
     recent_offline_ts: VecDeque<i64>,
     pending_offline: Option<PendingOfflineAlert>,
+    pending_online: Option<PendingOnlineAlert>,
     announced_offline: bool,
     flapping: bool,
     last_flap_alert_ts: Option<i64>,
@@ -803,22 +835,27 @@ struct NodePresenceState {
 
 /// Anti-storm guard for `node_alert` and `node_online` webhooks.
 ///
-/// 1. Debounces transient disconnects (`offline_debounce_sec`) so brief restarts/upgrades
-///    produce zero channel noise (both the delayed offline alert and paired online alert are skipped).
-/// 2. Detects rapid flapping (`>= flap_threshold` disconnects within `flap_window_sec`),
+/// 1. Symmetrically debounces transient disconnects (`offline_debounce_sec`) and transient
+///    reconnects (`online_debounce_sec`) so brief restarts, upgrades, or connect-and-drop blips
+///    produce zero channel noise.
+/// 2. Suppresses false `node_online` bursts during Hub restart (`startup_grace_sec`) when
+///    already-registered nodes automatically reconnect without any prior offline alert.
+/// 3. Detects rapid flapping (`>= flap_threshold` disconnects within `flap_window_sec`),
 ///    emits a single aggregated flapping `node_alert` (rate-limited by `flap_cooldown_sec`),
 ///    and mutes individual offline/online pings until the node stays continuously online for
 ///    `flap_stable_sec`, at which point a single recovery `node_online` is emitted.
 #[derive(Debug)]
 struct NodePresenceAlertGuard {
     cfg: NodePresenceGuardConfig,
+    started_at_ts: i64,
     nodes: BTreeMap<String, NodePresenceState>,
 }
 
 impl NodePresenceAlertGuard {
-    fn new(cfg: NodePresenceGuardConfig) -> Self {
+    fn new(cfg: NodePresenceGuardConfig, started_at_ts: i64) -> Self {
         Self {
             cfg,
+            started_at_ts,
             nodes: BTreeMap::new(),
         }
     }
@@ -861,6 +898,7 @@ impl NodePresenceAlertGuard {
 
         if should_emit_node_offline_alert(prev_state, next_state, reason_code) {
             entry.online_since_ts = None;
+            let cancelled_pending_online = entry.pending_online.take().is_some();
             let cutoff = now_ts.saturating_sub(self.cfg.flap_window_sec);
             while entry
                 .recent_offline_ts
@@ -878,6 +916,7 @@ impl NodePresenceAlertGuard {
             if flap_triggered || entry.flapping {
                 entry.flapping = true;
                 entry.pending_offline = None;
+                entry.pending_online = None;
                 let cooldown_ok = entry
                     .last_flap_alert_ts
                     .is_none_or(|t| now_ts.saturating_sub(t) >= self.cfg.flap_cooldown_sec);
@@ -909,6 +948,12 @@ impl NodePresenceAlertGuard {
                 } else {
                     entry.suppressed_transitions = entry.suppressed_transitions.saturating_add(1);
                 }
+                return out;
+            }
+
+            if cancelled_pending_online {
+                // Node dropped again before its online notice matured: cancel the false online
+                // notice without emitting an unpaired or duplicate offline alert.
                 return out;
             }
 
@@ -957,18 +1002,35 @@ impl NodePresenceAlertGuard {
                 // Transient disconnect resolved inside the debounce window: stay silent.
                 return out;
             }
-            if next_state == LifecycleState::Idle {
-                entry.announced_offline = false;
-                out.push(PresenceWebhookEvent {
-                    event: "node_online",
-                    title: format!("Node {node_id} is online and ready"),
-                    summary: format!("node_id={node_id} | prev_state={}", prev_state as u8),
-                    data: json!({
-                        "node_id": node_id,
-                        "prev_state": prev_state as u8,
-                        "reason_code": reason_code as u16,
-                    }),
-                });
+            let in_startup_grace = prev_state == LifecycleState::Offline
+                && !entry.announced_offline
+                && self.cfg.startup_grace_sec > 0
+                && now_ts.saturating_sub(self.started_at_ts) < self.cfg.startup_grace_sec;
+            if in_startup_grace {
+                // Existing node reconnected right after a Hub restart (no prior offline alert):
+                // treat as silent seamless recovery instead of flooding online notices.
+                return out;
+            }
+            if matches!(next_state, LifecycleState::Idle | LifecycleState::Busy) {
+                if self.cfg.online_debounce_sec <= 0 {
+                    entry.announced_offline = false;
+                    out.push(PresenceWebhookEvent {
+                        event: "node_online",
+                        title: format!("Node {node_id} is online and ready"),
+                        summary: format!("node_id={node_id} | prev_state={}", prev_state as u8),
+                        data: json!({
+                            "node_id": node_id,
+                            "prev_state": prev_state as u8,
+                            "reason_code": reason_code as u16,
+                        }),
+                    });
+                } else {
+                    entry.pending_online = Some(PendingOnlineAlert {
+                        due_ts: now_ts.saturating_add(self.cfg.online_debounce_sec),
+                        prev_state: prev_state as u8,
+                        reason_code: reason_code as u16,
+                    });
+                }
             }
         }
 
@@ -995,6 +1057,23 @@ impl NodePresenceAlertGuard {
                         "prev_state": pending.prev_state,
                         "reason_code": pending.reason_code,
                         "reason": pending.reason,
+                    }),
+                });
+            }
+
+            if let Some(pending_on) = entry.pending_online
+                && now_ts >= pending_on.due_ts
+            {
+                entry.pending_online = None;
+                entry.announced_offline = false;
+                out.push(PresenceWebhookEvent {
+                    event: "node_online",
+                    title: format!("Node {node_id} is online and ready"),
+                    summary: format!("node_id={node_id} | prev_state={}", pending_on.prev_state),
+                    data: json!({
+                        "node_id": node_id,
+                        "prev_state": pending_on.prev_state,
+                        "reason_code": pending_on.reason_code,
                     }),
                 });
             }
@@ -1100,9 +1179,10 @@ mod tests {
 
     #[test]
     fn presence_guard_suppresses_brief_reconnect_blip_and_alerts_real_outage() {
-        let mut guard = NodePresenceAlertGuard::new(NodePresenceGuardConfig::from_maintenance(
-            &MaintenanceConfig::default(),
-        ));
+        let mut guard = NodePresenceAlertGuard::new(
+            NodePresenceGuardConfig::from_maintenance(&MaintenanceConfig::default()),
+            0,
+        );
 
         // 1) Transient 5s reconnect inside the 15s debounce window -> 0 notifications.
         assert!(
@@ -1130,7 +1210,7 @@ mod tests {
         );
         assert!(guard.flush_due(1_020).is_empty());
 
-        // 2) Persistent outage (>= 15s) -> 1 offline alert + 1 online recovery alert.
+        // 2) Persistent outage (>= 15s) -> 1 offline alert + 1 symmetrically debounced online recovery alert.
         assert!(
             guard
                 .on_node_state(
@@ -1148,23 +1228,129 @@ mod tests {
         assert_eq!(due[0].event, "node_alert");
         assert!(due[0].title.contains("n_gemini"));
 
-        let rec = guard.on_node_state(
-            "n_gemini",
-            LifecycleState::Offline,
-            LifecycleState::Idle,
-            ReasonCode::Normal,
-            2_100,
+        assert!(
+            guard
+                .on_node_state(
+                    "n_gemini",
+                    LifecycleState::Offline,
+                    LifecycleState::Idle,
+                    ReasonCode::Normal,
+                    2_100,
+                )
+                .is_empty()
         );
+        assert!(guard.flush_due(2_114).is_empty());
+        let rec = guard.flush_due(2_115);
         assert_eq!(rec.len(), 1);
         assert_eq!(rec[0].event, "node_online");
         assert!(rec[0].title.contains("n_gemini"));
     }
 
     #[test]
+    fn presence_guard_suppresses_hub_startup_reconnect_flood_and_short_online_blips() {
+        let mut guard = NodePresenceAlertGuard::new(
+            NodePresenceGuardConfig::from_maintenance(&MaintenanceConfig::default()),
+            1_000,
+        );
+
+        // 1) Existing node reconnecting within 30s of Hub restart -> 0 bogus online notices.
+        assert!(
+            guard
+                .on_node_state(
+                    "n_mac_codex",
+                    LifecycleState::Offline,
+                    LifecycleState::Idle,
+                    ReasonCode::Normal,
+                    1_003,
+                )
+                .is_empty()
+        );
+        assert!(guard.flush_due(1_050).is_empty());
+
+        // 2) Brand-new node (`Unregistered -> Idle`) is NOT suppressed by startup grace,
+        //    but still waits 15s online debounce before announcing.
+        assert!(
+            guard
+                .on_node_state(
+                    "n_brand_new",
+                    LifecycleState::Unregistered,
+                    LifecycleState::Idle,
+                    ReasonCode::Normal,
+                    1_005,
+                )
+                .is_empty()
+        );
+        assert!(guard.flush_due(1_019).is_empty());
+        let new_on = guard.flush_due(1_020);
+        assert_eq!(new_on.len(), 1);
+        assert_eq!(new_on[0].event, "node_online");
+        assert_eq!(new_on[0].data["node_id"], "n_brand_new");
+
+        // 3) Real outage -> brief 4s reconnect that drops immediately -> cancels pending online,
+        //    emitting ZERO false online notice and ZERO duplicate offline alert.
+        assert!(
+            guard
+                .on_node_state(
+                    "n_mac_codex",
+                    LifecycleState::Idle,
+                    LifecycleState::Offline,
+                    ReasonCode::HeartbeatTimeout,
+                    2_000,
+                )
+                .is_empty()
+        );
+        let off = guard.flush_due(2_015);
+        assert_eq!(off.len(), 1);
+        assert_eq!(off[0].event, "node_alert");
+
+        assert!(
+            guard
+                .on_node_state(
+                    "n_mac_codex",
+                    LifecycleState::Offline,
+                    LifecycleState::Idle,
+                    ReasonCode::Normal,
+                    2_050,
+                )
+                .is_empty()
+        );
+        assert!(
+            guard
+                .on_node_state(
+                    "n_mac_codex",
+                    LifecycleState::Idle,
+                    LifecycleState::Offline,
+                    ReasonCode::GracefulDisconnect,
+                    2_054,
+                )
+                .is_empty()
+        );
+        assert!(guard.flush_due(2_080).is_empty());
+
+        // 4) Stable reconnect later (>= 15s) -> emits 1 clean paired online notice.
+        assert!(
+            guard
+                .on_node_state(
+                    "n_mac_codex",
+                    LifecycleState::Offline,
+                    LifecycleState::Idle,
+                    ReasonCode::Normal,
+                    2_100,
+                )
+                .is_empty()
+        );
+        let recovered = guard.flush_due(2_115);
+        assert_eq!(recovered.len(), 1);
+        assert_eq!(recovered[0].event, "node_online");
+        assert_eq!(recovered[0].data["node_id"], "n_mac_codex");
+    }
+
+    #[test]
     fn presence_guard_collapses_rapid_flapping_storm_and_emits_single_recovery() {
-        let mut guard = NodePresenceAlertGuard::new(NodePresenceGuardConfig::from_maintenance(
-            &MaintenanceConfig::default(),
-        ));
+        let mut guard = NodePresenceAlertGuard::new(
+            NodePresenceGuardConfig::from_maintenance(&MaintenanceConfig::default()),
+            0,
+        );
 
         let mut emitted = Vec::new();
         // Simulate 10 rapid 4-second disconnect/reconnect cycles (20 transitions in 40s).
@@ -1228,9 +1414,10 @@ mod tests {
 
     #[test]
     fn presence_guard_rate_limits_quota_exhausted_alerts() {
-        let mut guard = NodePresenceAlertGuard::new(NodePresenceGuardConfig::from_maintenance(
-            &MaintenanceConfig::default(),
-        ));
+        let mut guard = NodePresenceAlertGuard::new(
+            NodePresenceGuardConfig::from_maintenance(&MaintenanceConfig::default()),
+            0,
+        );
 
         let first = guard.on_node_state(
             "n_deepseek",
