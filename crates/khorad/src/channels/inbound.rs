@@ -1592,7 +1592,31 @@ pub async fn execute_inbound_message_with_progress(
                             {
                                 return Some(done_out);
                             }
-                            // 2. Refresh elapsed status silently on the live streaming card.
+                            // 2. If the turn disappeared from the node's active_turns (e.g. node
+                            //    restarted, disconnected, or turn was cancelled mid-flight) without
+                            //    producing TurnDone, finalize promptly instead of hanging forever.
+                            if started_at.elapsed() >= Duration::from_secs(15) {
+                                let turn_still_active = state
+                                    .engine()
+                                    .nodes()
+                                    .get_node(&node_id)
+                                    .ok()
+                                    .flatten()
+                                    .is_some_and(|rec| {
+                                        rec.active_turns.iter().any(|t| t.turn_id == turn_id)
+                                    });
+                                if !turn_still_active {
+                                    if let Some(done_out) = lookup_completed_turn_output(
+                                        state, &node_id, &space_id, &turn_id,
+                                    ) {
+                                        return Some(done_out);
+                                    }
+                                    return Some(format!(
+                                        "Turn `{turn_id}` was interrupted before completion (node `{node_id}` restarted or disconnected). Please resend to continue."
+                                    ));
+                                }
+                            }
+                            // 3. Refresh elapsed status silently on the live streaming card.
                             if let Some(ref tx) = progress_tx {
                                 let elapsed_secs = started_at.elapsed().as_secs();
                                 let mins = elapsed_secs / 60;
