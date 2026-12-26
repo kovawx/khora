@@ -1,12 +1,13 @@
-//! Persistent CLI daemon pools with scoped session reuse for external agent backends.
+//! Persistent CLI daemon pools with subtask-scoped session reuse for external agent backends.
 //!
 //! Keeps external CLI processes (`codex app-server` and `agy acp`) and their MCP connections
-//! warm across turns while enforcing strict session boundaries to prevent unbounded context
-//! growth:
-//! - Same subtask (`subtask:{id}`) or same active chat space (`chat:{space_id}`) reuses a warm
-//!   thread/session within hard turn, context-token, and idle-TTL caps.
-//! - Unrelated tasks, background curation (`memory_consolidation_curator`), and ambient world
-//!   stimuli always run in isolated ephemeral sessions that never pollute working threads.
+//! warm across turns while keeping chat and background turns stateless:
+//! - Interactive chats, background curation (`memory_consolidation_curator`), and ambient world
+//!   stimuli always open a fresh clean thread/session on the warm daemon (zero cross-topic
+//!   context bloat or token snowballing, while eliminating process/MCP cold-start latency).
+//! - Same subtask (`subtask:{id}`, e.g. resuming after `khora_subtask_yield`) reuses its warm
+//!   thread/session and relies on the model's native context window & compaction instead of
+//!   arbitrary mid-task cutoffs, releasing cleanly on idle TTL or config change.
 //! - Concurrent turns on the same daemon are demultiplexed by `threadId` / `sessionId` over a
 //!   single warm stdio JSON-RPC connection; crashes trigger clean automatic respawn.
 
@@ -37,18 +38,18 @@ use crate::{
     spawn_report_active_model, spawn_turn_process_telemetry_reporter,
 };
 
-const DEFAULT_SESSION_MAX_TURNS: u32 = 10;
-const DEFAULT_SESSION_MAX_CONTEXT_TOKENS: u64 = 120_000;
-const DEFAULT_SESSION_IDLE_TTL_SEC: u64 = 1_800;
+const DEFAULT_SESSION_IDLE_TTL_SEC: u64 = 3_600;
 const DEFAULT_MAX_CACHED_SESSIONS: usize = 12;
 const RPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const RPC_SESSION_CREATE_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Configurable guardrails governing scoped thread/session reuse.
+/// Configurable lifecycle policy governing subtask-scoped thread/session reuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionReusePolicy {
-    pub max_turns_per_session: u32,
-    pub max_context_tokens: u64,
+    /// Optional hard turn cap (`None` = rely on model's native window & compaction).
+    pub max_turns_per_session: Option<u32>,
+    /// Optional hard context-token cap (`None` = rely on model's native window & compaction).
+    pub max_context_tokens: Option<u64>,
     pub idle_ttl: Duration,
     pub max_cached_sessions: usize,
 }
@@ -59,13 +60,11 @@ impl SessionReusePolicy {
         let max_turns = env::var("KHORA_SESSION_MAX_TURNS")
             .ok()
             .and_then(|v| v.trim().parse::<u32>().ok())
-            .unwrap_or(DEFAULT_SESSION_MAX_TURNS)
-            .clamp(1, 64);
+            .filter(|&v| v > 0);
         let max_ctx = env::var("KHORA_SESSION_MAX_CONTEXT_TOKENS")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
-            .unwrap_or(DEFAULT_SESSION_MAX_CONTEXT_TOKENS)
-            .clamp(16_000, 1_000_000);
+            .filter(|&v| v > 0);
         let idle_sec = env::var("KHORA_SESSION_IDLE_TTL_SEC")
             .ok()
             .and_then(|v| v.trim().parse::<u64>().ok())
@@ -80,10 +79,11 @@ impl SessionReusePolicy {
     }
 }
 
-/// Derives an optional bounded reuse scope key from an incoming turn dispatch.
+/// Derives an optional reuse scope key from an incoming turn dispatch.
 ///
-/// Returns `None` for ephemeral turns (memory curation, world stimuli, light reflexes)
-/// so they never reuse or pollute working sessions.
+/// Only same-subtask continuations (e.g., resuming after `khora_subtask_yield`) reuse a warm
+/// thread/session by default. Interactive chats, memory curation, and ambient world stimuli
+/// return `None` so every turn gets a clean thread on the warm daemon with zero context bloat.
 #[must_use]
 pub fn derive_session_scope(dispatch: &TurnDispatchPayload) -> Option<String> {
     let stage = dispatch
@@ -125,10 +125,6 @@ pub fn derive_session_scope(dispatch: &TurnDispatchPayload) -> Option<String> {
         }
     }
 
-    let space = dispatch.space_id.trim();
-    if !space.is_empty() && space != "sp_global" {
-        return Some(format!("chat:{space}"));
-    }
     None
 }
 
@@ -201,10 +197,16 @@ struct CachedSessionEntry {
 
 impl CachedSessionEntry {
     fn is_reusable(&self, config_hash: u64, policy: SessionReusePolicy, now: Instant) -> bool {
+        let under_turns = policy
+            .max_turns_per_session
+            .is_none_or(|cap| self.turns_used < cap);
+        let under_ctx = policy
+            .max_context_tokens
+            .is_none_or(|cap| self.last_context_tokens < cap);
         !self.in_use
             && self.config_hash == config_hash
-            && self.turns_used < policy.max_turns_per_session
-            && self.last_context_tokens < policy.max_context_tokens
+            && under_turns
+            && under_ctx
             && now.saturating_duration_since(self.last_used_at) <= policy.idle_ttl
     }
 }
@@ -294,9 +296,13 @@ impl ScopedSessionStore {
             _ => 1,
         };
 
-        if next_turns >= policy.max_turns_per_session
-            || outcome.last_context_tokens >= policy.max_context_tokens
-        {
+        let hit_turn_cap = policy
+            .max_turns_per_session
+            .is_some_and(|cap| next_turns >= cap);
+        let hit_ctx_cap = policy
+            .max_context_tokens
+            .is_some_and(|cap| outcome.last_context_tokens >= cap);
+        if hit_turn_cap || hit_ctx_cap {
             if let Some(existing) = self.by_scope.get(scope_key)
                 && existing.session_id == outcome.session_id
             {
@@ -1798,12 +1804,15 @@ mod tests {
     }
 
     #[test]
-    fn derive_session_scope_isolates_ephemeral_and_scopes_subtasks_and_chat() {
+    fn derive_session_scope_only_reuses_same_subtask_and_keeps_chat_clean() {
         let curator = sample_dispatch("sp_global", "sys", Some("memory_consolidation_curator"), "{}");
         assert_eq!(derive_session_scope(&curator), None);
 
         let stimulus = sample_dispatch("sp_global", "world_stimulus", Some("reflex_light_mode"), "hi");
         assert_eq!(derive_session_scope(&stimulus), None);
+
+        let chat = sample_dispatch("sp_zero", "admin_0", None, "hello");
+        assert_eq!(derive_session_scope(&chat), None);
 
         let subtask = sample_dispatch(
             "sp_zero",
@@ -1812,98 +1821,81 @@ mod tests {
             r#"{"kind":"goal_subtask","goal_id":"g_1","subtask_id":"st_42"}"#,
         );
         assert_eq!(derive_session_scope(&subtask).as_deref(), Some("subtask:st_42"));
-
-        let chat = sample_dispatch("sp_zero", "admin_0", None, "hello");
-        assert_eq!(derive_session_scope(&chat).as_deref(), Some("chat:sp_zero"));
     }
 
     #[test]
-    fn scoped_session_store_enforces_caps_config_invalidation_and_concurrency() {
+    fn scoped_session_store_preserves_subtask_without_artificial_cutoffs_and_guards_config() {
         let policy = SessionReusePolicy {
-            max_turns_per_session: 2,
-            max_context_tokens: 50_000,
+            max_turns_per_session: None,
+            max_context_tokens: None,
             idle_ttl: Duration::from_secs(600),
             max_cached_sessions: 2,
         };
         let mut store = ScopedSessionStore::default();
         let t0 = Instant::now();
 
-        // Store turn 1 result -> reusable.
+        // Store high-context subtask turn -> stays reusable (no artificial 120k mid-task wipe).
         let closed = store.release_or_store(
             SessionReleaseOutcome {
-                scope: Some("chat:sp_zero"),
+                scope: Some("subtask:st_42"),
                 session_id: "s1",
                 config_hash: 100,
                 success: true,
-                last_context_tokens: 18_000,
-                cumulative_totals: (18_000, 7_000, 100),
+                last_context_tokens: 180_000,
+                cumulative_totals: (180_000, 150_000, 4_000),
             },
             policy,
             t0,
         );
         assert!(closed.is_empty());
 
-        // Claim for turn 2 with same config -> hit!
-        let (claimed, _) = store.try_claim("chat:sp_zero", 100, policy, t0 + Duration::from_secs(5));
+        // Claim for yield resume with same config -> hit!
+        let (claimed, _) = store.try_claim("subtask:st_42", 100, policy, t0 + Duration::from_secs(5));
         assert_eq!(
             claimed,
             Some(ClaimedSession {
                 session_id: "s1".to_string(),
-                baseline_totals: (18_000, 7_000, 100),
+                baseline_totals: (180_000, 150_000, 4_000),
             })
         );
 
         // Concurrent claim while s1 is in_use -> miss (does not collide).
-        let (concurrent, _) = store.try_claim("chat:sp_zero", 100, policy, t0 + Duration::from_secs(6));
+        let (concurrent, _) =
+            store.try_claim("subtask:st_42", 100, policy, t0 + Duration::from_secs(6));
         assert!(concurrent.is_none());
 
-        // Release turn 2 -> hits max_turns_per_session (2), retired cleanly.
-        let closed2 = store.release_or_store(
+        // Release and verify config change invalidates it cleanly.
+        let _ = store.release_or_store(
             SessionReleaseOutcome {
-                scope: Some("chat:sp_zero"),
+                scope: Some("subtask:st_42"),
                 session_id: "s1",
                 config_hash: 100,
                 success: true,
-                last_context_tokens: 22_000,
-                cumulative_totals: (40_000, 25_000, 250),
+                last_context_tokens: 210_000,
+                cumulative_totals: (390_000, 340_000, 8_000),
             },
             policy,
             t0 + Duration::from_secs(10),
         );
-        assert_eq!(closed2, vec!["s1".to_string()]);
-
-        // Store new session and verify config change invalidates it.
-        let _ = store.release_or_store(
-            SessionReleaseOutcome {
-                scope: Some("subtask:st_1"),
-                session_id: "s2",
-                config_hash: 200,
-                success: true,
-                last_context_tokens: 10_000,
-                cumulative_totals: (10_000, 0, 50),
-            },
-            policy,
-            t0,
-        );
         let (after_cfg_change, stale) =
-            store.try_claim("subtask:st_1", 999, policy, t0 + Duration::from_secs(1));
+            store.try_claim("subtask:st_42", 999, policy, t0 + Duration::from_secs(11));
         assert!(after_cfg_change.is_none());
-        assert_eq!(stale, vec!["s2".to_string()]);
+        assert_eq!(stale, vec!["s1".to_string()]);
 
-        // Context token ceiling rotates session immediately.
-        let closed_ctx = store.release_or_store(
+        // Ephemeral turn (scope = None) is immediately returned for close.
+        let closed_ephemeral = store.release_or_store(
             SessionReleaseOutcome {
-                scope: Some("subtask:st_2"),
-                session_id: "s3",
+                scope: None,
+                session_id: "s_chat",
                 config_hash: 300,
                 success: true,
-                last_context_tokens: 60_000,
-                cumulative_totals: (60_000, 10_000, 500),
+                last_context_tokens: 18_000,
+                cumulative_totals: (18_000, 7_500, 30),
             },
             policy,
             t0,
         );
-        assert_eq!(closed_ctx, vec!["s3".to_string()]);
+        assert_eq!(closed_ephemeral, vec!["s_chat".to_string()]);
     }
 
     #[test]
