@@ -5414,6 +5414,55 @@ export default function App() {
   }, [pushToast, pushHudFeed]);
 
   const handleSendChat = (spaceId: string, nodeId: string, text: string) => {
+    const trimmedCmd = text.trim();
+    const newCmdMatch = trimmedCmd.match(/^\/(?:new|reset|clear)(?:\s+(.+))?$/i);
+    if (newCmdMatch) {
+      const explicitArg = newCmdMatch[1]?.trim();
+      const isAutoRoute = !nodeId || nodeId === '__auto__';
+      const targetNodeId = explicitArg || (isAutoRoute ? undefined : nodeId);
+      const effectiveSpace = spaceId || 'sp_zero';
+      pushHudFeed(
+        `[/new] 开启新对话 · ${targetNodeId ?? '全部在线员工'} @ ${effectiveSpace}`,
+        'emerald',
+        407,
+      );
+      if (mode === 'live') {
+        void (async () => {
+          try {
+            const client = new KhoraRestClient(hubUrlRef.current, tokenRef.current);
+            const res = await client.startNewSession(effectiveSpace, targetNodeId);
+            const resetLabel = targetNodeId
+              ? targetNodeId
+              : res.reset_nodes.length > 0
+                ? res.reset_nodes.join(', ')
+                : effectiveSpace;
+            pushToast(`✨ 已开启新对话（已重置 ${resetLabel} 的会话与上下文）`, 'emerald');
+            setMessages((prev) => [
+              ...prev,
+              {
+                id: `sys_new_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+                space_id: effectiveSpace,
+                node_id: targetNodeId ?? '__auto__',
+                role: 'assistant',
+                trigger_kind: 'system',
+                trigger_label: '新对话分界线',
+                content: `✨ 已开启新对话（已清空上下文历史并通知 ${resetLabel} 重置会话）`,
+                ts: Math.floor(Date.now() / 1000),
+              },
+            ]);
+          } catch (err) {
+            pushToast(
+              err instanceof Error ? `新开对话失败：${err.message}` : '新开对话失败，请检查引擎连接',
+              'rose',
+            );
+          }
+        })();
+      } else {
+        pushToast('✨ 已开启新对话（本地演示会话已重置）', 'emerald');
+      }
+      return;
+    }
+
     const isAutoRoute = !nodeId || nodeId === '__auto__';
     if (isAutoRoute) {
       const userMsg: ChatMessage = {

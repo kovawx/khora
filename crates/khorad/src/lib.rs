@@ -193,6 +193,7 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             patch(patch_scheduled_task).delete(cancel_scheduled_task),
         )
         .route("/v1/input", post(post_client_input))
+        .route("/v1/sessions/new", post(post_new_session))
         .route("/v1/nodes/{node_id}/wake", post(wake_node))
         .route("/v1/nodes/{node_id}/recover", post(recover_node))
         .route("/v1/nodes/{node_id}/drain", post(drain_node_handler))
@@ -1176,6 +1177,59 @@ async fn cancel_scheduled_task(
         space_id: None,
         status_code: 0,
     }))
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct NewSessionRequest {
+    #[serde(default)]
+    space_id: Option<String>,
+    #[serde(default)]
+    node_id: Option<String>,
+}
+
+async fn post_new_session(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    let principal = state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin, TokenRole::Client])
+        .map_err(|code| DaemonError::new(code, "new_session_auth"))?;
+
+    let req: NewSessionRequest = if body.is_empty() {
+        NewSessionRequest::default()
+    } else {
+        parse_json_body(&body, "new_session_body")?
+    };
+    let now_ts = state.now_ts();
+    let target_node = req
+        .node_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    let space_id = req
+        .space_id
+        .as_deref()
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("sp_zero");
+
+    let reset_nodes = state
+        .reset_conversation_sessions(space_id, &principal.id, target_node, now_ts)
+        .map_err(|code| DaemonError::new(code, "new_session_reset"))?;
+    if space_id != "sp_global" {
+        let _ = state
+            .engine()
+            .reset_space_conversation("sp_global", &principal.id, target_node, now_ts);
+    }
+
+    Ok(Json(json!({
+        "ok": true,
+        "space_id": space_id,
+        "node_id": target_node,
+        "reset_nodes": reset_nodes,
+    })))
 }
 
 async fn post_client_input(

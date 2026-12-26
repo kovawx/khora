@@ -381,6 +381,22 @@ impl ScopedSessionStore {
         ids
     }
 
+    fn drain_idle_session_ids(&mut self) -> Vec<String> {
+        let idle_keys: Vec<String> = self
+            .by_scope
+            .iter()
+            .filter(|(_, e)| !e.in_use)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let mut ids = Vec::new();
+        for key in idle_keys {
+            if let Some(entry) = self.by_scope.remove(&key) {
+                ids.push(entry.session_id);
+            }
+        }
+        ids
+    }
+
     fn clear_all(&mut self) {
         self.by_scope.clear();
     }
@@ -514,6 +530,12 @@ impl CodexAppServerPool {
                 sessions: ScopedSessionStore::default(),
             })),
         }
+    }
+
+    /// Clears all cached idle Codex threads while keeping the warm `codex app-server` daemon alive.
+    pub async fn reset_sessions(&self) {
+        let mut guard = self.inner.lock().await;
+        let _ = guard.sessions.drain_idle_session_ids();
     }
 
     async fn ensure_transport(
@@ -1234,6 +1256,18 @@ impl AgyAcpPool {
                 launch_fingerprint: 0,
                 sessions: ScopedSessionStore::default(),
             })),
+        }
+    }
+
+    /// Closes and clears all cached idle AGY ACP sessions while keeping the warm `agy acp` daemon alive.
+    pub async fn reset_sessions(&self) {
+        let (transport, to_close) = {
+            let mut guard = self.inner.lock().await;
+            let ids = guard.sessions.drain_idle_session_ids();
+            (guard.transport.clone(), ids)
+        };
+        if let Some(tx) = transport {
+            Self::spawn_close_sessions(tx, to_close);
         }
     }
 

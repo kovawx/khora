@@ -550,6 +550,47 @@ impl HubState {
         self.send_node_envelope(&ctrl.node_id, OpCode::NodeControl, ctrl)
     }
 
+    /// Starts a fresh conversation boundary in `space_id` (clearing subsequent Hub
+    /// `recent_history`) and notifies the target connected node(s) via `op=106`
+    /// (`action="reset_session"`) to clear any cached agent sessions/threads.
+    pub fn reset_conversation_sessions(
+        &self,
+        space_id: &str,
+        actor_id: &str,
+        target_node_id: Option<&str>,
+        now_ts: i64,
+    ) -> Result<Vec<String>, ErrCode> {
+        let _ = self
+            .engine()
+            .reset_space_conversation(space_id, actor_id, target_node_id, now_ts)?;
+        let targets: Vec<String> = match target_node_id.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(nid) => vec![nid.to_string()],
+            None => self.connected_node_ids(),
+        };
+        let mut notified = Vec::new();
+        for nid in targets {
+            let ctrl = NodeControlPayload {
+                node_id: nid.clone(),
+                command_id: format!("reset_session:{nid}:{now_ts}:{}", self.next_seq()),
+                action: "reset_session".to_string(),
+                target_version: None,
+                download_path: None,
+                sha256: None,
+                source_commit: None,
+                allow_source_build: false,
+                force: false,
+                adapter_policy: None,
+                target_turn_id: None,
+                recovery_request_id: None,
+                expected_progress_seq: None,
+            };
+            if self.send_node_control(&ctrl).is_ok() {
+                notified.push(nid);
+            }
+        }
+        Ok(notified)
+    }
+
     /// Best-effort hot-push of an `op=105` (`NodeMetaSync`) frame to a live node, logging and
     /// ignoring if the node is currently offline.
     pub fn push_meta_sync(&self, node_id: &str, sync: &MetaSyncPayload) {

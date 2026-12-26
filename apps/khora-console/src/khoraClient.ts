@@ -841,6 +841,19 @@ export class KhoraRestClient {
     });
   }
 
+  async startNewSession(
+    spaceId?: string,
+    nodeId?: string,
+  ): Promise<{ ok: boolean; space_id: string; node_id?: string | null; reset_nodes: string[] }> {
+    return this.request('/v1/sessions/new', {
+      method: 'POST',
+      body: JSON.stringify({
+        ...(spaceId ? { space_id: spaceId } : {}),
+        ...(nodeId ? { node_id: nodeId } : {}),
+      }),
+    });
+  }
+
   // Unified Media & Attachment Capability (`/v1/files`)
   async uploadMediaFile(
     file: File | Blob,

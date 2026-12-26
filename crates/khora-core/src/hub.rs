@@ -16502,6 +16502,36 @@ Immediate handover checklist:\n\
         Ok(dispatches)
     }
 
+    /// Records a persisted conversation reset boundary (`session_reset`) for `space_id` so
+    /// subsequent turns in that space start with empty `recent_history`.
+    pub fn reset_space_conversation(
+        &self,
+        space_id: &str,
+        actor_id: &str,
+        target_node_id: Option<&str>,
+        now_ts: i64,
+    ) -> Result<String, ErrCode> {
+        let space = space_id.trim();
+        if space.is_empty() {
+            return Err(ErrCode::InvalidPayload);
+        }
+        let event_id = self.next_event_id();
+        let payload = serde_json::json!({
+            "trajectory_kind": "session_reset",
+            "space_id": space,
+            "node_id": target_node_id,
+        });
+        self.append_event_log(&EventLogRecord {
+            event_id: event_id.clone(),
+            space_id: Some(space.to_string()),
+            actor_id: actor_id.to_string(),
+            op: OpCode::WorldStimulus,
+            payload,
+            ts: now_ts,
+        })?;
+        Ok(event_id)
+    }
+
     fn collect_recent_history(
         &self,
         space_id: &str,
@@ -16544,6 +16574,13 @@ Immediate handover checklist:\n\
                             from_id: ev.actor_id,
                             content: done.output,
                         });
+                    }
+                }
+                OpCode::WorldStimulus => {
+                    if ev.payload.get("trajectory_kind").and_then(Value::as_str)
+                        == Some("session_reset")
+                    {
+                        candidates.clear();
                     }
                 }
                 _ => {}
@@ -19509,6 +19546,21 @@ mod tests {
         )?;
         assert_eq!(d4.payload.recent_history.len(), 1);
         assert_eq!(d4.payload.recent_history[0].content, "msg_3");
+
+        // Explicit `/new` reset clears prior space history for subsequent turns.
+        hub.set_history_token_budget(1024);
+        let _ = hub.reset_space_conversation("sp_hist", "client_1", Some("n_a"), 107)?;
+        let d5 = hub.submit_client_input(
+            "client_1",
+            ClientInputPayload {
+                space_id: "sp_hist".to_string(),
+                target_node_id: Some("n_a".to_string()),
+                input_type: 0,
+                content: "fresh_after_new".to_string(),
+            },
+            108,
+        )?;
+        assert!(d5.payload.recent_history.is_empty());
         Ok(())
     }
 

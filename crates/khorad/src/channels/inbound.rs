@@ -386,6 +386,7 @@ pub struct InboundReply {
 pub enum BotCommand {
     Help,
     Status,
+    NewSession(Option<String>),
     Pause,
     Resume,
     Wake(Option<String>),
@@ -423,6 +424,14 @@ pub fn parse_bot_command(raw: &str) -> BotCommand {
         return match cmd.as_str() {
             "help" | "h" | "?" => BotCommand::Help,
             "status" | "st" => BotCommand::Status,
+            "new" | "reset" | "clear" => {
+                let nid = if arg.is_empty() {
+                    None
+                } else {
+                    Some(arg.to_string())
+                };
+                BotCommand::NewSession(nid)
+            }
             "pause" => BotCommand::Pause,
             "resume" | "go" => BotCommand::Resume,
             "wake" => {
@@ -752,6 +761,7 @@ pub async fn execute_inbound_message_with_progress(
             markdown: [
                 "### Khora Channel Commands",
                 "- `/status` — Fleet state, active goals, and daily cost",
+                "- `/new [node]` — Start a fresh conversation (clears IM thread history & resets agent session; aliases: `/reset`, `/clear`)",
                 "- `/pause` | `/resume` — Toggle global autonomy guardrails",
                 "- `/wake [node]` — Wake sleeping agent(s) and advance boards",
                 "- `/drain <node> [reason]` | `/undrain <node>` — Gracefully hand off work before a node goes offline (aliases: `/offwork`, `/handover`, `/rejoin`)",
@@ -776,6 +786,64 @@ pub async fn execute_inbound_message_with_progress(
             node_id: None,
             turn_id: None,
         },
+        BotCommand::NewSession(maybe_node) => {
+            let resolved_target = maybe_node
+                .as_deref()
+                .map(|raw| resolve_live_node_id(state, raw))
+                .filter(|s| !s.is_empty());
+            if let Some(ref tk) = thread_key_for_cmd {
+                save_channel_thread(
+                    state,
+                    tk,
+                    &ChannelThreadDoc {
+                        entries: Vec::new(),
+                        updated_at: now_ts,
+                    },
+                    now_ts,
+                );
+            }
+            let space_id = resolve_engine_space_id(
+                state,
+                msg.explicit_space_id.as_deref(),
+                resolved_target.as_deref(),
+            );
+            let actor_id = format!("admin_ch_{}", msg.channel_id.trim());
+            let reset_nodes = state
+                .reset_conversation_sessions(
+                    &space_id,
+                    &actor_id,
+                    resolved_target.as_deref(),
+                    now_ts,
+                )
+                .unwrap_or_default();
+            if space_id != "sp_global" {
+                let _ = state.engine().reset_space_conversation(
+                    "sp_global",
+                    &actor_id,
+                    resolved_target.as_deref(),
+                    now_ts,
+                );
+            }
+            let scope_label = match resolved_target.as_deref() {
+                Some(nid) => format!("`{nid}`"),
+                None if reset_nodes.is_empty() => format!("space `{space_id}`"),
+                None => reset_nodes
+                    .iter()
+                    .map(|n| format!("`{n}`"))
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            };
+            InboundReply {
+                title: "New Conversation".to_string(),
+                markdown: format!(
+                    "Started a fresh conversation for {scope_label} (cleared IM history & reset agent session)."
+                ),
+                command_kind: "new_session".to_string(),
+                authorized: true,
+                node_id: resolved_target,
+                turn_id: None,
+            }
+        }
         BotCommand::Pause => {
             let text = match state.engine().set_autonomy_paused(true, now_ts) {
                 Ok(_) => "Autonomy is now **PAUSED** (`autonomy_paused=true`).".to_string(),
@@ -2537,6 +2605,12 @@ mod tests {
     #[test]
     fn parse_bot_commands_is_generic_and_provider_agnostic() {
         assert_eq!(parse_bot_command("/status"), BotCommand::Status);
+        assert_eq!(parse_bot_command("/NEW"), BotCommand::NewSession(None));
+        assert_eq!(
+            parse_bot_command("/new codex"),
+            BotCommand::NewSession(Some("codex".to_string()))
+        );
+        assert_eq!(parse_bot_command("/reset"), BotCommand::NewSession(None));
         assert_eq!(parse_bot_command("/pause"), BotCommand::Pause);
         assert_eq!(parse_bot_command("/resume"), BotCommand::Resume);
         assert_eq!(

@@ -1719,6 +1719,11 @@ pub trait ExternalBackend: Send + Sync {
         core_payload: Option<CorePayload>,
         chunk_tx: mpsc::UnboundedSender<BackendChunk>,
     ) -> BackendFuture<'a, Result<BackendOutput, AdapterError>>;
+
+    /// Clears any cached idle agent sessions/threads in response to `/new` (`reset_session`).
+    fn reset_sessions(&self) -> BackendFuture<'_, ()> {
+        Box::pin(async {})
+    }
 }
 
 /// Real OS subprocess backend spawning an external CLI (e.g., `codex`, `claude`, `gemini`, `aider`).
@@ -2486,6 +2491,13 @@ fn build_codex_turn_prompt(
 }
 
 impl ExternalBackend for SubprocessBackend {
+    fn reset_sessions(&self) -> BackendFuture<'_, ()> {
+        Box::pin(async move {
+            self.codex_pool.reset_sessions().await;
+            self.agy_pool.reset_sessions().await;
+        })
+    }
+
     fn execute_turn<'a>(
         &'a self,
         dispatch: TurnDispatchPayload,
@@ -4246,6 +4258,9 @@ where
                                             .await;
                                             current_state = LifecycleState::Idle;
                                         }
+                                    }
+                                    "reset_session" => {
+                                        backend.reset_sessions().await;
                                     }
                                     _ => {}
                                 }
