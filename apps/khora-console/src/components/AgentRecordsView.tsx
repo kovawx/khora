@@ -263,11 +263,28 @@ export function AgentRecordsView({
     setExpandedJson({});
   }, [node.node_id]);
 
-  // Active streaming messages for live thinking banner
-  const streamingMessages = useMemo(
-    () => messages.filter((m) => m.node_id === node.node_id && m.role === 'assistant' && m.streaming),
-    [messages, node.node_id],
-  );
+  // Active streaming messages for live thinking banner:
+  // Never display stale streaming cards once the node has left Busy/WaitingApproval
+  // or once a persisted op=204 TurnDone record already exists for that turn_id.
+  const streamingMessages = useMemo(() => {
+    if (node.lifecycle_state !== 3 && node.lifecycle_state !== 4) {
+      return [];
+    }
+    const completedTurnIds = new Set<string>();
+    for (const r of records) {
+      if (r.op === 204) {
+        const tid = asString(r.payload.turn_id);
+        if (tid) completedTurnIds.add(tid);
+      }
+    }
+    return messages.filter(
+      (m) =>
+        m.node_id === node.node_id &&
+        m.role === 'assistant' &&
+        m.streaming &&
+        (!m.turn_id || !completedTurnIds.has(m.turn_id)),
+    );
+  }, [messages, records, node.node_id, node.lifecycle_state]);
 
   // Merge backend/demo records with any completed session ChatMessages not yet represented by op=204
   const mergedRecords = useMemo<NodeRecordItem[]>(() => {

@@ -2722,6 +2722,28 @@ export default function App() {
                 : n,
             ),
           );
+          // Reconcile any stale live-streaming UI state when a node leaves Busy/WaitingApproval
+          // (e.g. if a WS disconnect caused the console to miss the TurnDone stream frame).
+          if (p.next_state !== 3 && p.next_state !== 4) {
+            setActivePhaseByNode((prev) => {
+              if (prev[p.node_id] === undefined) return prev;
+              const next = { ...prev };
+              delete next[p.node_id];
+              return next;
+            });
+            setActiveTurnByNode((prev) => {
+              if (prev[p.node_id] === undefined) return prev;
+              const next = { ...prev };
+              delete next[p.node_id];
+              return next;
+            });
+            setMessages((prev) => {
+              if (!prev.some((m) => m.node_id === p.node_id && m.streaming)) return prev;
+              return prev.map((m) =>
+                m.node_id === p.node_id && m.streaming ? { ...m, streaming: false } : m,
+              );
+            });
+          }
           if (p.prev_state === 4 && p.next_state !== 4) {
             setApprovals((prev) => prev.filter((a) => a.node_id !== p.node_id));
             if (modeRef.current === 'live') {
@@ -3057,7 +3079,12 @@ export default function App() {
               const lastPhase = cache.phases[cache.phases.length - 1];
               if (lastPhase && lastPhase.phase_code === p.phase_code) {
                 if (lastPhase.content.length < 4096) {
-                  lastPhase.content += p.delta;
+                  const needsNewline =
+                    p.phase_code === 2 &&
+                    lastPhase.content.length > 0 &&
+                    !lastPhase.content.endsWith('\n') &&
+                    !p.delta.startsWith('\n');
+                  lastPhase.content += needsNewline ? `\n${p.delta}` : p.delta;
                 }
               } else {
                 cache.phases.push({ phase_code: p.phase_code, content: p.delta });
@@ -5080,6 +5107,45 @@ export default function App() {
         const client = new KhoraRestClient(hubUrlRef.current, tokenRef.current);
         const fetchedNodes = await client.listNodes();
         setNodes(fetchedNodes);
+        const inactiveNodeIds = new Set(
+          fetchedNodes
+            .filter((n) => n.lifecycle_state !== 3 && n.lifecycle_state !== 4)
+            .map((n) => n.node_id),
+        );
+        if (inactiveNodeIds.size > 0) {
+          setActivePhaseByNode((prev) => {
+            let changed = false;
+            const next = { ...prev };
+            for (const nid of inactiveNodeIds) {
+              if (next[nid] !== undefined) {
+                delete next[nid];
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+          setActiveTurnByNode((prev) => {
+            let changed = false;
+            const next = { ...prev };
+            for (const nid of inactiveNodeIds) {
+              if (next[nid] !== undefined) {
+                delete next[nid];
+                changed = true;
+              }
+            }
+            return changed ? next : prev;
+          });
+          setMessages((prev) => {
+            if (!prev.some((m) => m.streaming && m.node_id && inactiveNodeIds.has(m.node_id))) {
+              return prev;
+            }
+            return prev.map((m) =>
+              m.streaming && m.node_id && inactiveNodeIds.has(m.node_id)
+                ? { ...m, streaming: false }
+                : m,
+            );
+          });
+        }
         const idsToFetch =
           targetNodeIds && targetNodeIds.length > 0
             ? targetNodeIds
