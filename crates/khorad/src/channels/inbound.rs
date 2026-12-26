@@ -2280,6 +2280,25 @@ fn build_routing_hint_text(
     user_text.to_string()
 }
 
+fn is_operational_noise_alert(entry: &ChannelThreadEntry) -> bool {
+    if entry.role != "alert" {
+        return false;
+    }
+    let Some(kind) = entry.event_kind.as_deref().map(str::trim) else {
+        return false;
+    };
+    matches!(
+        kind,
+        "node_alert"
+            | "node_online"
+            | "node_offline"
+            | "node_upgrade_started"
+            | "node_upgrade_completed"
+            | "node_upgrade_failed"
+    ) || kind.starts_with("node_upgrade_")
+        || kind.starts_with("node_presence_")
+}
+
 /// Composes the inbound prompt with native IM quote-reply context and isolated IM conversation
 /// thread history so multi-turn chats retain context even when background goals run in the space.
 #[must_use]
@@ -2292,12 +2311,14 @@ fn build_channel_context_prompt(
 ) -> String {
     let mut sections: Vec<String> = Vec::new();
 
-    // 1. Recent IM thread exchanges (isolated from background goal/stimulus noise)
-    let start_idx = thread
+    // 1. Recent IM thread exchanges (isolated from background goal/stimulus & ops alert noise)
+    let filtered: Vec<&ChannelThreadEntry> = thread
         .entries
-        .len()
-        .saturating_sub(MAX_INJECTED_THREAD_EXCHANGES);
-    let recent = &thread.entries[start_idx..];
+        .iter()
+        .filter(|e| !is_operational_noise_alert(e))
+        .collect();
+    let start_idx = filtered.len().saturating_sub(MAX_INJECTED_THREAD_EXCHANGES);
+    let recent = &filtered[start_idx..];
     if !recent.is_empty() {
         let mut hist_lines: Vec<String> = Vec::new();
         let mut used_chars: usize = 0;
@@ -2653,6 +2674,72 @@ mod tests {
         assert!(prompt.contains("[Quoted Message from worker_a (turn t_10)]"));
         assert!(prompt.contains("78% disk usage"));
         assert!(prompt.contains("[Current User Message]\nPlease clean old backups too"));
+    }
+
+    #[test]
+    fn operational_noise_alerts_are_omitted_from_im_history_while_agent_alerts_stay() {
+        let doc = ChannelThreadDoc {
+            entries: vec![
+                ChannelThreadEntry {
+                    message_ids: vec!["alert:node_upgrade_completed:1".to_string()],
+                    role: "alert".to_string(),
+                    actor: "n_gemini".to_string(),
+                    node_id: Some("n_gemini".to_string()),
+                    turn_id: None,
+                    event_kind: Some("node_upgrade_completed".to_string()),
+                    goal_id: None,
+                    subtask_id: None,
+                    approval_id: None,
+                    text: "[Alert:node_upgrade_completed] upgraded".to_string(),
+                    ts: 1,
+                },
+                ChannelThreadEntry {
+                    message_ids: vec!["alert:node_alert:2".to_string()],
+                    role: "alert".to_string(),
+                    actor: "n_gemini".to_string(),
+                    node_id: Some("n_gemini".to_string()),
+                    turn_id: None,
+                    event_kind: Some("node_alert".to_string()),
+                    goal_id: None,
+                    subtask_id: None,
+                    approval_id: None,
+                    text: "[Alert:node_alert] flapping".to_string(),
+                    ts: 2,
+                },
+                ChannelThreadEntry {
+                    message_ids: vec!["alert:agent_notify_human:3".to_string()],
+                    role: "alert".to_string(),
+                    actor: "worker_a".to_string(),
+                    node_id: Some("worker_a".to_string()),
+                    turn_id: None,
+                    event_kind: Some("agent_notify_human".to_string()),
+                    goal_id: None,
+                    subtask_id: None,
+                    approval_id: None,
+                    text: "Needs your approval on release PR".to_string(),
+                    ts: 3,
+                },
+                ChannelThreadEntry {
+                    message_ids: vec!["msg_4".to_string()],
+                    role: "user".to_string(),
+                    actor: "boss".to_string(),
+                    node_id: None,
+                    turn_id: None,
+                    event_kind: None,
+                    goal_id: None,
+                    subtask_id: None,
+                    approval_id: None,
+                    text: "hi".to_string(),
+                    ts: 4,
+                },
+            ],
+            updated_at: 4,
+        };
+        let prompt = build_channel_context_prompt(&doc, None, None, None, "hello");
+        assert!(!prompt.contains("node_upgrade_completed"));
+        assert!(!prompt.contains("flapping"));
+        assert!(prompt.contains("Needs your approval on release PR"));
+        assert!(prompt.contains("- user: hi"));
     }
 
     #[test]

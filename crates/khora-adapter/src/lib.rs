@@ -3,6 +3,7 @@
 //! Bridges any external autonomous CLI agent (e.g., Codex / Claude Code) to `khorad`
 //! over the canonical WS `/v1/ws/node` wire protocol with zero LLM loops or orchestration.
 
+pub mod persistent;
 pub mod sync;
 pub mod upgrade;
 
@@ -1728,6 +1729,8 @@ pub struct SubprocessBackend {
     pub extra_env: Vec<(String, String)>,
     pub output_format: BackendOutputFormat,
     pub preset: Option<ExternalAgentPreset>,
+    codex_pool: persistent::CodexAppServerPool,
+    agy_pool: persistent::AgyAcpPool,
 }
 
 /// Translates Khora's [`SecurityPolicy`] directly into native permission/approval flags for
@@ -1822,10 +1825,8 @@ pub fn extract_effective_service_tier(rc: Option<&RuntimeControl>) -> Option<Str
         let trimmed = arg.trim();
         let kv = if matches!(trimmed, "-c" | "--config") {
             iter.next().map(|s| s.trim())
-        } else if let Some(rest) = trimmed.strip_prefix("--config=") {
-            Some(rest.trim())
         } else {
-            None
+            trimmed.strip_prefix("--config=").map(str::trim)
         };
         if let Some(pair) = kv
             && let Some((k, v)) = pair.split_once('=')
@@ -1942,6 +1943,8 @@ impl SubprocessBackend {
             extra_env: Vec::new(),
             output_format: BackendOutputFormat::Raw,
             preset: None,
+            codex_pool: persistent::CodexAppServerPool::new(),
+            agy_pool: persistent::AgyAcpPool::new(),
         }
     }
 
@@ -2496,6 +2499,41 @@ impl ExternalBackend for SubprocessBackend {
             append_local_attachments_hint(&mut dispatch.input.content, &local_attachments);
 
             let codex_mode = env::var("KHORA_CODEX_MODE").unwrap_or_default();
+            if self.preset == Some(ExternalAgentPreset::Codex)
+                && !codex_mode.eq_ignore_ascii_case("exec")
+                && persistent::persistent_daemon_enabled()
+            {
+                return self
+                    .codex_pool
+                    .execute_turn(persistent::PersistentTurnContext {
+                        program: &self.program,
+                        extra_env: &self.extra_env,
+                        dispatch,
+                        core_payload,
+                        local_attachments,
+                        chunk_tx,
+                        start,
+                    })
+                    .await;
+            }
+            let agy_mode = env::var("KHORA_AGY_MODE").unwrap_or_default();
+            if self.preset == Some(ExternalAgentPreset::Antigravity)
+                && !agy_mode.eq_ignore_ascii_case("oneshot")
+                && persistent::persistent_daemon_enabled()
+            {
+                return self
+                    .agy_pool
+                    .execute_turn(persistent::PersistentTurnContext {
+                        program: &self.program,
+                        extra_env: &self.extra_env,
+                        dispatch,
+                        core_payload,
+                        local_attachments,
+                        chunk_tx,
+                        start,
+                    })
+                    .await;
+            }
             let use_codex_app_server = self.preset == Some(ExternalAgentPreset::Codex)
                 && !codex_mode.eq_ignore_ascii_case("exec")
                 && (codex_mode.eq_ignore_ascii_case("app_server")
