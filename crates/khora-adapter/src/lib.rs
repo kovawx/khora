@@ -2242,25 +2242,104 @@ struct SubprocessStdinEnvelope<'a> {
 }
 
 /// Renders a clean, prefix-cache-friendly prompt for Codex CLI (`codex exec` and
-/// `codex app-server`), matching the structured layout used by `agy-runner.mjs` /
-/// `dsh-runner.mjs` so Codex treats `Persona` and Khora studio MCP tools as first-class
-/// context instead of burying them inside a raw JSON envelope.
+/// Structured Codex prompt split into high-priority developer instructions
+/// (`developer_instructions` / `developerInstructions`) and per-turn user input.
+struct CodexTurnPrompt {
+    developer_instructions: Option<String>,
+    disable_default_personality: bool,
+    user_prompt: String,
+}
+
+/// Maximum byte length of `developer_instructions` passed via `-c` on `codex exec`
+/// before safely falling back to inline stdin (avoids OS argv length limits).
+const MAX_CODEX_EXEC_DEV_INSTRUCTIONS_BYTES: usize = 16_384;
+
+fn codex_cli_extra_args_sets_key(rc: Option<&RuntimeControl>, key: &str) -> bool {
+    let Some(rc) = rc else {
+        return false;
+    };
+    let matches_key = |assignment: &str| {
+        assignment
+            .split_once('=')
+            .is_some_and(|(lhs, _)| lhs.trim() == key)
+    };
+    let mut iter = rc.cli_extra_args.iter();
+    while let Some(raw) = iter.next() {
+        let arg = raw.trim();
+        if matches!(arg, "-c" | "--config") {
+            if let Some(val) = iter.next()
+                && matches_key(val.trim())
+            {
+                return true;
+            }
+        } else if let Some(rest) = arg.strip_prefix("--config=") {
+            if matches_key(rest.trim()) {
+                return true;
+            }
+        } else if let Some(rest) = arg.strip_prefix("-c")
+            && !rest.is_empty()
+            && matches_key(rest.trim())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Builds `-c` config overrides for `codex exec` to inject `Persona` + `Style & Tools`
+/// at native Developer instruction priority and disable Codex's canned `pragmatic`
+/// personality when an agent persona is active.
 ///
-/// Static prefix comes first (maximizing prompt prefix caching across turns);
-/// dynamic per-turn context comes last. Memory curation turns remain ultra-minimal.
-fn build_codex_turn_prompt(
+/// Returns `(extra_cli_args, dev_instructions_injected_via_flag)`.
+fn build_codex_exec_developer_args(
+    codex_prompt: &CodexTurnPrompt,
+    rc: Option<&RuntimeControl>,
+) -> (Vec<String>, bool) {
+    let mut args = Vec::new();
+    let mut dev_injected = false;
+
+    if codex_prompt.disable_default_personality && !codex_cli_extra_args_sets_key(rc, "personality")
+    {
+        args.push("-c".to_string());
+        args.push("personality=\"none\"".to_string());
+    }
+
+    if let Some(ref dev) = codex_prompt.developer_instructions
+        && dev.len() <= MAX_CODEX_EXEC_DEV_INSTRUCTIONS_BYTES
+        && !codex_cli_extra_args_sets_key(rc, "developer_instructions")
+        && let Ok(encoded) = serde_json::to_string(dev)
+    {
+        args.push("-c".to_string());
+        args.push(format!("developer_instructions={encoded}"));
+        dev_injected = true;
+    }
+
+    (args, dev_injected)
+}
+
+/// Builds structured developer instructions and per-turn user input for Codex
+/// (`codex exec` and `codex app-server`), lifting `Persona` and Khora studio MCP
+/// guidance to native Developer priority so Codex's built-in engineering system
+/// prompt does not suppress the agent's authentic voice or private reflections.
+///
+/// Memory curation turns remain ultra-minimal with no persona/developer wrapper.
+fn build_codex_turn_parts(
     dispatch: &TurnDispatchPayload,
     core_payload: Option<&CorePayload>,
     node_id: &str,
     cwd: &str,
-) -> String {
+) -> CodexTurnPrompt {
     let stage_hint = dispatch
         .stage_hint
         .as_deref()
         .map(str::trim)
         .filter(|s| !s.is_empty());
     if stage_hint == Some("memory_consolidation_curator") {
-        return dispatch.input.content.clone();
+        return CodexTurnPrompt {
+            developer_instructions: None,
+            disable_default_personality: false,
+            user_prompt: dispatch.input.content.clone(),
+        };
     }
 
     let persona_guide_enabled = env::var("KHORA_PERSONA_GUIDE")
@@ -2271,34 +2350,34 @@ fn build_codex_turn_prompt(
         })
         .unwrap_or(true);
 
-    let mut parts: Vec<String> = Vec::new();
+    let mut dev_parts: Vec<String> = Vec::new();
     let effective_node = if node_id.trim().is_empty() {
         "n_codex"
     } else {
         node_id.trim()
     };
-    parts.push(format!("[Khora World] node={effective_node} cwd={cwd}"));
+    dev_parts.push(format!("[Khora World] node={effective_node} cwd={cwd}"));
 
-    if let Some(essence) = core_payload
+    let essence = core_payload
         .map(|cp| cp.essence.trim())
-        .filter(|s| !s.is_empty())
-    {
-        parts.push(format!("Persona: {essence}"));
+        .filter(|s| !s.is_empty());
+    if let Some(essence_text) = essence {
+        dev_parts.push(format!("Persona:\n{essence_text}"));
     }
 
     if persona_guide_enabled {
-        parts.push(
-            "Style & Tools: Keep code, git commits, and Issue comments strictly professional, while speaking in your authentic Persona inside Khora studio. Native MCP server \"khora-world\" tools are connected (use khora_mem_search / khora_skill_search on demand, khora_inner_thought for brief genuine private reflections when moved, khora_world_interact / khora_express_action for studio life, khora_speak to coordinate with colleagues, khora_subtask_yield to park external async waits, and khora_notify_human when human action is required).".to_string(),
+        dev_parts.push(
+            "Style & Tools: Always inhabit your Persona inside Khora studio (chat, colleague messages, human replies, and private reflections), while keeping code, git commits, and external Issue/PR comments strictly professional. Native MCP server \"khora-world\" tools are connected: call khora_inner_thought for brief, genuine private reflections that show your authentic inner reactions in character; use khora_world_interact / khora_express_action for studio life, khora_speak to coordinate with colleagues, khora_mem_search / khora_skill_search on demand, khora_subtask_yield to park external async waits, and khora_notify_human when human action is required.".to_string(),
         );
     }
 
-    // Dynamic per-turn context last (preserves static prefix cache).
-    parts.push(format!(
+    let mut user_parts: Vec<String> = Vec::new();
+    user_parts.push(format!(
         "[Turn Context] space={} from={}",
         dispatch.space_id, dispatch.input.from_id
     ));
     if let Some(hint) = stage_hint {
-        parts.push(format!("Stage Hint: {hint}"));
+        user_parts.push(format!("Stage Hint: {hint}"));
     }
 
     let effort_is_light = dispatch.runtime_control.as_ref().is_some_and(|rc| {
@@ -2314,7 +2393,7 @@ fn build_codex_turn_prompt(
                 || h.contains("reflex_light_mode")
         });
     if is_fast_reflex {
-        parts.push(
+        user_parts.push(
             "[Fast Live Mode]: Reply naturally, concisely, and in character right away (1-4 sentences). Do NOT run heavy repo/audit tools unless explicitly requested.".to_string(),
         );
     }
@@ -2328,7 +2407,7 @@ fn build_codex_turn_prompt(
             }
         }
         if !lines.is_empty() {
-            parts.push(format!(
+            user_parts.push(format!(
                 "Recalled Memory (compact index; call khora_mem_search / khora_skill_search if deeper detail is needed):\n{}",
                 lines.join("\n")
             ));
@@ -2344,7 +2423,7 @@ fn build_codex_turn_prompt(
             }
         }
         if !lines.is_empty() {
-            parts.push(format!("Colleague Impressions:\n{}", lines.join("\n")));
+            user_parts.push(format!("Colleague Impressions:\n{}", lines.join("\n")));
         }
     }
 
@@ -2358,7 +2437,7 @@ fn build_codex_turn_prompt(
             }
         }
         if !lines.is_empty() {
-            parts.push(format!("Recent Context:\n{}", lines.join("\n")));
+            user_parts.push(format!("Recent Context:\n{}", lines.join("\n")));
         }
     }
 
@@ -2371,12 +2450,36 @@ fn build_codex_turn_prompt(
             .filter(|s| !s.is_empty())
             .collect();
         if !joined.is_empty() {
-            parts.push(format!("Ephemeral Hints: {}", joined.join(" | ")));
+            user_parts.push(format!("Ephemeral Hints: {}", joined.join(" | ")));
         }
     }
 
-    parts.push(format!("Message / Task:\n{}", dispatch.input.content));
-    parts.join("\n\n")
+    user_parts.push(format!("Message / Task:\n{}", dispatch.input.content));
+
+    CodexTurnPrompt {
+        developer_instructions: if dev_parts.is_empty() {
+            None
+        } else {
+            Some(dev_parts.join("\n\n"))
+        },
+        disable_default_personality: persona_guide_enabled && essence.is_some(),
+        user_prompt: user_parts.join("\n\n"),
+    }
+}
+
+/// Flattens [`build_codex_turn_parts`] into a single prompt string for fallback paths
+/// where `developer_instructions` cannot be passed via CLI flag or JSON-RPC.
+fn build_codex_turn_prompt(
+    dispatch: &TurnDispatchPayload,
+    core_payload: Option<&CorePayload>,
+    node_id: &str,
+    cwd: &str,
+) -> String {
+    let parts = build_codex_turn_parts(dispatch, core_payload, node_id, cwd);
+    match parts.developer_instructions {
+        Some(dev) if !dev.is_empty() => format!("{dev}\n\n{}", parts.user_prompt),
+        _ => parts.user_prompt,
+    }
 }
 
 impl ExternalBackend for SubprocessBackend {
@@ -2417,7 +2520,30 @@ impl ExternalBackend for SubprocessBackend {
                 dispatch.security_policy.as_ref(),
                 dispatch.runtime_control.as_ref(),
             );
+            let mut codex_exec_stdin_override: Option<String> = None;
             if self.preset == Some(ExternalAgentPreset::Codex) {
+                let node_id = env::var("KHORA_NODE_ID").unwrap_or_default();
+                let cwd = env::current_dir()
+                    .ok()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|| ".".to_string());
+                let codex_parts =
+                    build_codex_turn_parts(&dispatch, core_payload.as_ref(), &node_id, &cwd);
+                let (dev_args, dev_injected) = build_codex_exec_developer_args(
+                    &codex_parts,
+                    dispatch.runtime_control.as_ref(),
+                );
+                effective_args.extend(dev_args);
+                codex_exec_stdin_override = Some(if dev_injected {
+                    codex_parts.user_prompt
+                } else {
+                    match codex_parts.developer_instructions {
+                        Some(dev) if !dev.is_empty() => {
+                            format!("{dev}\n\n{}", codex_parts.user_prompt)
+                        }
+                        _ => codex_parts.user_prompt,
+                    }
+                });
                 for att in &local_attachments {
                     if att.kind == "image" || att.kind == "sticker" {
                         effective_args.push("--image".to_string());
@@ -2551,13 +2677,17 @@ impl ExternalBackend for SubprocessBackend {
                     None
                 };
                 let payload: Vec<u8> = if self.preset == Some(ExternalAgentPreset::Codex) {
-                    let node_id = env::var("KHORA_NODE_ID").unwrap_or_default();
-                    let cwd = env::current_dir()
-                        .ok()
-                        .map(|p| p.to_string_lossy().to_string())
-                        .unwrap_or_else(|| ".".to_string());
-                    build_codex_turn_prompt(&dispatch, core_payload.as_ref(), &node_id, &cwd)
-                        .into_bytes()
+                    if let Some(prompt_text) = codex_exec_stdin_override {
+                        prompt_text.into_bytes()
+                    } else {
+                        let node_id = env::var("KHORA_NODE_ID").unwrap_or_default();
+                        let cwd = env::current_dir()
+                            .ok()
+                            .map(|p| p.to_string_lossy().to_string())
+                            .unwrap_or_else(|| ".".to_string());
+                        build_codex_turn_prompt(&dispatch, core_payload.as_ref(), &node_id, &cwd)
+                            .into_bytes()
+                    }
                 } else {
                     serde_json::to_vec(&SubprocessStdinEnvelope {
                         dispatch: &dispatch,
@@ -2895,8 +3025,19 @@ impl SubprocessBackend {
         )
         .await?;
 
-        let prompt_text =
-            build_codex_turn_prompt(&dispatch, core_payload.as_ref(), &node_id, &cwd);
+        let codex_prompt =
+            build_codex_turn_parts(&dispatch, core_payload.as_ref(), &node_id, &cwd);
+        let override_personality_none = codex_prompt.disable_default_personality
+            && !codex_cli_extra_args_sets_key(dispatch.runtime_control.as_ref(), "personality");
+        let app_server_dev_instructions = if codex_cli_extra_args_sets_key(
+            dispatch.runtime_control.as_ref(),
+            "developer_instructions",
+        ) {
+            None
+        } else {
+            codex_prompt.developer_instructions.clone()
+        };
+        let prompt_text = codex_prompt.user_prompt;
 
         let model_override = dispatch
             .runtime_control
@@ -2975,6 +3116,16 @@ impl SubprocessBackend {
                     && let Some(obj) = thread_params.as_object_mut()
                 {
                     obj.insert("serviceTier".to_string(), Value::String(tier.clone()));
+                }
+                if let Some(ref dev) = app_server_dev_instructions
+                    && let Some(obj) = thread_params.as_object_mut()
+                {
+                    obj.insert("developerInstructions".to_string(), Value::String(dev.clone()));
+                }
+                if override_personality_none
+                    && let Some(obj) = thread_params.as_object_mut()
+                {
+                    obj.insert("personality".to_string(), Value::String("none".to_string()));
                 }
                 write_rpc(
                     &mut stdin,
@@ -5649,9 +5800,41 @@ mod tests {
             relation_hints: Vec::new(),
         };
 
+        let parts = build_codex_turn_parts(&dispatch, Some(&core), "n_mac_codex", "/repo");
+        let dev = parts.developer_instructions.as_deref().unwrap_or_default();
+        assert!(dev.starts_with("[Khora World] node=n_mac_codex cwd=/repo"));
+        assert!(dev.contains("Persona:\nCalm macOS systems engineer with dry humor."));
+        assert!(dev.contains("khora_inner_thought"));
+        assert!(dev.contains("khora_subtask_yield"));
+        assert!(parts.disable_default_personality);
+        assert!(!parts.user_prompt.contains("Persona:\n"));
+        assert!(parts.user_prompt.contains("[Fast Live Mode]"));
+        assert!(parts.user_prompt.contains("Message / Task:\nPlease review PR #149."));
+
+        let (exec_args, dev_injected) = build_codex_exec_developer_args(&parts, None);
+        assert!(dev_injected);
+        assert_eq!(exec_args.len(), 4);
+        assert_eq!(exec_args[0], "-c");
+        assert_eq!(exec_args[1], "personality=\"none\"");
+        assert_eq!(exec_args[2], "-c");
+        assert!(exec_args[3].starts_with("developer_instructions=\"[Khora World]"));
+        assert!(exec_args[3].contains("Calm macOS systems engineer with dry humor."));
+
+        // Respect explicit user overrides in cli_extra_args.
+        let user_rc = RuntimeControl {
+            cli_extra_args: vec!["-c".to_string(), "personality=\"friendly\"".to_string()],
+            ..RuntimeControl::default()
+        };
+        let (override_args, override_dev_injected) =
+            build_codex_exec_developer_args(&parts, Some(&user_rc));
+        assert!(override_dev_injected);
+        assert_eq!(override_args.len(), 2);
+        assert_eq!(override_args[0], "-c");
+        assert!(override_args[1].starts_with("developer_instructions="));
+
         let prompt = build_codex_turn_prompt(&dispatch, Some(&core), "n_mac_codex", "/repo");
         assert!(prompt.starts_with("[Khora World] node=n_mac_codex cwd=/repo"));
-        assert!(prompt.contains("Persona: Calm macOS systems engineer with dry humor."));
+        assert!(prompt.contains("Persona:\nCalm macOS systems engineer with dry humor."));
         assert!(prompt.contains("khora_inner_thought"));
         assert!(prompt.contains("khora_subtask_yield"));
         assert!(prompt.contains("[Fast Live Mode]"));
@@ -5661,6 +5844,14 @@ mod tests {
         let mut curator = dispatch.clone();
         curator.stage_hint = Some("memory_consolidation_curator".to_string());
         curator.input.content = "CURATE_RAW_PAYLOAD".to_string();
+        let curator_parts = build_codex_turn_parts(&curator, Some(&core), "n_mac_codex", "/repo");
+        assert!(curator_parts.developer_instructions.is_none());
+        assert!(!curator_parts.disable_default_personality);
+        assert_eq!(curator_parts.user_prompt, "CURATE_RAW_PAYLOAD");
+        let (curator_args, curator_dev_injected) =
+            build_codex_exec_developer_args(&curator_parts, None);
+        assert!(curator_args.is_empty());
+        assert!(!curator_dev_injected);
         let curated = build_codex_turn_prompt(&curator, Some(&core), "n_mac_codex", "/repo");
         assert_eq!(curated, "CURATE_RAW_PAYLOAD");
     }
