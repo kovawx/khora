@@ -306,7 +306,7 @@ async fn openai_compat_consolidator_distills_via_http_and_falls_back_on_error() 
     ))?;
     let ruled = fallback_consolidator.consolidate("node_a", &events, 201)?;
     assert_eq!(ruled.len(), 1);
-    assert!(ruled[0].summary.contains("201:fix db timeout"));
+    assert!(ruled[0].summary.contains("fix db timeout"));
 
     srv.abort();
     Ok(())

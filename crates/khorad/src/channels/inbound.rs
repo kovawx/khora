@@ -1410,7 +1410,7 @@ pub async fn execute_inbound_message_with_progress(
                     space_id: space_id.clone(),
                     target_node_id: Some(node_id.clone()),
                     input_type: 0,
-                    content: composed_content,
+                    content: composed_content.clone(),
                 },
                 now_ts,
             ) {
@@ -1442,7 +1442,7 @@ pub async fn execute_inbound_message_with_progress(
                     };
                 }
             };
-            let turn_id = dispatch.payload.turn_id.clone();
+            let mut active_turn_id = dispatch.payload.turn_id.clone();
 
             // Persist the inbound user message into the channel thread ledger immediately.
             if let Some(ref tkey) = thread_key {
@@ -1463,7 +1463,7 @@ pub async fn execute_inbound_message_with_progress(
                             msg.sender_id.clone()
                         },
                         node_id: Some(node_id.clone()),
-                        turn_id: Some(turn_id.clone()),
+                        turn_id: Some(active_turn_id.clone()),
                         event_kind: None,
                         goal_id: None,
                         subtask_id: None,
@@ -1478,7 +1478,7 @@ pub async fn execute_inbound_message_with_progress(
             if let Some(ref tx) = progress_tx {
                 let _ = tx.send(InboundProgress::Accepted {
                     node_id: node_id.clone(),
-                    turn_id: turn_id.clone(),
+                    turn_id: active_turn_id.clone(),
                     space_id: space_id.clone(),
                     attachment_count,
                     queued_behind_busy: target_busy_before_dispatch,
@@ -1487,12 +1487,12 @@ pub async fn execute_inbound_message_with_progress(
             }
 
             let is_async_channel = progress_tx.is_some();
-            let _live_waiter_guard = if is_async_channel {
-                state.mark_channel_waiter_active(&turn_id);
+            let mut live_waiter_guard = if is_async_channel {
+                state.mark_channel_waiter_active(&active_turn_id);
                 persist_pending_channel_reply(
                     state,
                     &PendingChannelReply {
-                        turn_id: turn_id.clone(),
+                        turn_id: active_turn_id.clone(),
                         channel_id: msg.channel_id.clone(),
                         provider: msg.provider.clone(),
                         thread_key: thread_key.clone(),
@@ -1507,7 +1507,7 @@ pub async fn execute_inbound_message_with_progress(
                 );
                 Some(LiveChannelWaiterGuard {
                     state,
-                    turn_id: turn_id.clone(),
+                    turn_id: active_turn_id.clone(),
                 })
             } else {
                 None
@@ -1522,6 +1522,8 @@ pub async fn execute_inbound_message_with_progress(
             let reply = tokio::time::timeout(Duration::from_secs(timeout_secs), async {
                 let mut accumulated = String::new();
                 let mut last_phase_label = String::from("Working");
+                let mut turn_dispatched_at = Instant::now();
+                let mut auto_retried = false;
                 let mut keepalive =
                     tokio::time::interval(Duration::from_secs(ASYNC_KEEPALIVE_INTERVAL_SECS));
                 keepalive.tick().await;
@@ -1530,7 +1532,7 @@ pub async fn execute_inbound_message_with_progress(
                     tokio::select! {
                         recv_res = rx.recv() => {
                             match recv_res {
-                                Ok(HubEvent::TurnStream(ev)) if ev.turn_id == turn_id => {
+                                Ok(HubEvent::TurnStream(ev)) if ev.turn_id == active_turn_id => {
                                     match ev.event_kind {
                                         StreamEventKind::Done => {
                                             let final_text = if !ev.delta.trim().is_empty() {
@@ -1546,7 +1548,7 @@ pub async fn execute_inbound_message_with_progress(
                                                 if let Some(ref tx) = progress_tx {
                                                     let _ = tx.send(InboundProgress::Delta {
                                                         node_id: node_id.clone(),
-                                                        turn_id: turn_id.clone(),
+                                                        turn_id: active_turn_id.clone(),
                                                         accumulated: accumulated.clone(),
                                                     });
                                                 }
@@ -1563,7 +1565,7 @@ pub async fn execute_inbound_message_with_progress(
                                                 if let Some(ref tx) = progress_tx {
                                                     let _ = tx.send(InboundProgress::Phase {
                                                         node_id: node_id.clone(),
-                                                        turn_id: turn_id.clone(),
+                                                        turn_id: active_turn_id.clone(),
                                                         phase_code: ev.phase_code,
                                                         summary,
                                                     });
@@ -1575,9 +1577,12 @@ pub async fn execute_inbound_message_with_progress(
                                 Ok(_) => {}
                                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
                                     // Recover immediately if the Done event fell in a lagged gap.
-                                    if let Some(done_out) =
-                                        lookup_completed_turn_output(state, &node_id, &space_id, &turn_id)
-                                    {
+                                    if let Some(done_out) = lookup_completed_turn_output(
+                                        state,
+                                        &node_id,
+                                        &space_id,
+                                        &active_turn_id,
+                                    ) {
                                         return Some(done_out);
                                     }
                                     continue;
@@ -1587,15 +1592,19 @@ pub async fn execute_inbound_message_with_progress(
                         }
                         _ = keepalive.tick() => {
                             // 1. Check persisted TurnDone in case broadcast lagged or node reconnected.
-                            if let Some(done_out) =
-                                lookup_completed_turn_output(state, &node_id, &space_id, &turn_id)
-                            {
+                            if let Some(done_out) = lookup_completed_turn_output(
+                                state,
+                                &node_id,
+                                &space_id,
+                                &active_turn_id,
+                            ) {
                                 return Some(done_out);
                             }
                             // 2. If the turn disappeared from the node's active_turns (e.g. node
-                            //    restarted, disconnected, or turn was cancelled mid-flight) without
-                            //    producing TurnDone, finalize promptly instead of hanging forever.
-                            if started_at.elapsed() >= Duration::from_secs(15) {
+                            //    restarted during upgrade or disconnected mid-flight) without
+                            //    producing TurnDone, wait up to 45s for reconnect and auto-resume
+                            //    once into the same IM card before failing cleanly.
+                            if turn_dispatched_at.elapsed() >= Duration::from_secs(15) {
                                 let turn_still_active = state
                                     .engine()
                                     .nodes()
@@ -1603,16 +1612,114 @@ pub async fn execute_inbound_message_with_progress(
                                     .ok()
                                     .flatten()
                                     .is_some_and(|rec| {
-                                        rec.active_turns.iter().any(|t| t.turn_id == turn_id)
+                                        rec.active_turns
+                                            .iter()
+                                            .any(|t| t.turn_id == active_turn_id)
                                     });
                                 if !turn_still_active {
                                     if let Some(done_out) = lookup_completed_turn_output(
-                                        state, &node_id, &space_id, &turn_id,
+                                        state,
+                                        &node_id,
+                                        &space_id,
+                                        &active_turn_id,
                                     ) {
                                         return Some(done_out);
                                     }
+                                    if !auto_retried && is_async_channel {
+                                        auto_retried = true;
+                                        if let Some(ref tx) = progress_tx {
+                                            let _ = tx.send(InboundProgress::Phase {
+                                                node_id: node_id.clone(),
+                                                turn_id: active_turn_id.clone(),
+                                                phase_code: PhaseCode::ToolExec,
+                                                summary: format!(
+                                                    "Node {node_id} restarted mid-turn; waiting for reconnect to auto-resume..."
+                                                ),
+                                            });
+                                        }
+                                        let mut reconnected = state.is_node_connected(&node_id)
+                                            && !state.engine().is_node_draining(&node_id);
+                                        let wait_deadline =
+                                            Instant::now() + Duration::from_secs(45);
+                                        while !reconnected && Instant::now() < wait_deadline {
+                                            tokio::time::sleep(Duration::from_secs(2)).await;
+                                            if let Some(done_out) = lookup_completed_turn_output(
+                                                state,
+                                                &node_id,
+                                                &space_id,
+                                                &active_turn_id,
+                                            ) {
+                                                return Some(done_out);
+                                            }
+                                            reconnected = state.is_node_connected(&node_id)
+                                                && !state.engine().is_node_draining(&node_id);
+                                        }
+                                        if reconnected {
+                                            let retry_ts = state.now_ts();
+                                            let _ = state
+                                                .engine()
+                                                .wake_sleeping_node(&node_id, retry_ts);
+                                            if let Ok(retry_dispatch) =
+                                                state.engine().submit_client_input(
+                                                    &actor_id,
+                                                    ClientInputPayload {
+                                                        space_id: space_id.clone(),
+                                                        target_node_id: Some(node_id.clone()),
+                                                        input_type: 0,
+                                                        content: composed_content.clone(),
+                                                    },
+                                                    retry_ts,
+                                                )
+                                                && state.send_dispatch(&retry_dispatch).is_ok()
+                                            {
+                                                let old_turn_id = active_turn_id.clone();
+                                                delete_pending_channel_reply(state, &old_turn_id);
+                                                active_turn_id =
+                                                    retry_dispatch.payload.turn_id.clone();
+                                                turn_dispatched_at = Instant::now();
+                                                accumulated.clear();
+                                                last_phase_label = format!(
+                                                    "Resumed after reconnect ({active_turn_id})"
+                                                );
+                                                if let Some(ref mut guard) = live_waiter_guard {
+                                                    guard.switch_turn(active_turn_id.clone());
+                                                }
+                                                persist_pending_channel_reply(
+                                                    state,
+                                                    &PendingChannelReply {
+                                                        turn_id: active_turn_id.clone(),
+                                                        channel_id: msg.channel_id.clone(),
+                                                        provider: msg.provider.clone(),
+                                                        thread_key: thread_key.clone(),
+                                                        node_id: node_id.clone(),
+                                                        space_id: space_id.clone(),
+                                                        conversation_id: msg
+                                                            .conversation_id
+                                                            .clone(),
+                                                        sender_id: msg.sender_id.clone(),
+                                                        user_prompt_preview: truncate_thread_text(
+                                                            &msg_text, 140,
+                                                        ),
+                                                        created_at: retry_ts,
+                                                    },
+                                                    retry_ts,
+                                                );
+                                                if let Some(ref tx) = progress_tx {
+                                                    let _ = tx.send(InboundProgress::Phase {
+                                                        node_id: node_id.clone(),
+                                                        turn_id: active_turn_id.clone(),
+                                                        phase_code: PhaseCode::ToolExec,
+                                                        summary: format!(
+                                                            "Node {node_id} reconnected — auto-resumed {old_turn_id} -> {active_turn_id}"
+                                                        ),
+                                                    });
+                                                }
+                                                continue;
+                                            }
+                                        }
+                                    }
                                     return Some(format!(
-                                        "Turn `{turn_id}` was interrupted before completion (node `{node_id}` restarted or disconnected). Please resend to continue."
+                                        "Turn `{active_turn_id}` was interrupted before completion (node `{node_id}` restarted or disconnected). Please resend to continue."
                                     ));
                                 }
                             }
@@ -1628,7 +1735,7 @@ pub async fn execute_inbound_message_with_progress(
                                 };
                                 let _ = tx.send(InboundProgress::Phase {
                                     node_id: node_id.clone(),
-                                    turn_id: turn_id.clone(),
+                                    turn_id: active_turn_id.clone(),
                                     phase_code: PhaseCode::ToolExec,
                                     summary: format!(
                                         "Still working ({elapsed_label}) · {last_phase_label}"
@@ -1641,6 +1748,7 @@ pub async fn execute_inbound_message_with_progress(
             })
             .await;
 
+            let turn_id = active_turn_id;
             let (body, raw_reply_for_ledger, turn_finished) = match reply {
                 Ok(Some(text)) if !text.trim().is_empty() => {
                     let clean = text.trim().to_string();
@@ -1671,6 +1779,7 @@ pub async fn execute_inbound_message_with_progress(
             if is_async_channel && turn_finished {
                 delete_pending_channel_reply(state, &turn_id);
             }
+            drop(live_waiter_guard);
 
             if let (Some(tkey), Some(clean_reply)) = (thread_key.as_deref(), raw_reply_for_ledger) {
                 append_channel_thread_entry(
@@ -1733,6 +1842,14 @@ struct PendingChannelReply {
 struct LiveChannelWaiterGuard<'a> {
     state: &'a HubState,
     turn_id: String,
+}
+
+impl LiveChannelWaiterGuard<'_> {
+    fn switch_turn(&mut self, new_turn_id: String) {
+        self.state.clear_channel_waiter(&self.turn_id);
+        self.turn_id = new_turn_id;
+        self.state.mark_channel_waiter_active(&self.turn_id);
+    }
 }
 
 impl Drop for LiveChannelWaiterGuard<'_> {

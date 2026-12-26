@@ -1,13 +1,16 @@
-//! Persistent CLI daemon pools with subtask-scoped session reuse for external agent backends.
+//! Persistent CLI daemon pools with scoped session reuse for external agent backends.
 //!
 //! Keeps external CLI processes (`codex app-server` and `agy acp`) and their MCP connections
-//! warm across turns while keeping chat and background turns stateless:
-//! - Interactive chats, background curation (`memory_consolidation_curator`), and ambient world
-//!   stimuli always open a fresh clean thread/session on the warm daemon (zero cross-topic
-//!   context bloat or token snowballing, while eliminating process/MCP cold-start latency).
+//! warm across turns while cleanly scoping working memory:
+//! - Interactive conversations (`chat:{space_id}`, excluding ambient `sp_global`) reuse their
+//!   warm thread/session within an idle TTL (`KHORA_CHAT_IDLE_TTL_SEC`, default 30 min) and
+//!   reset immediately on `/new` (`reset_sessions`), preserving full multi-turn context and high
+//!   prompt cache hit without artificial mid-conversation turn/token cutoffs.
 //! - Same subtask (`subtask:{id}`, e.g. resuming after `khora_subtask_yield`) reuses its warm
-//!   thread/session and relies on the model's native context window & compaction instead of
-//!   arbitrary mid-task cutoffs, releasing cleanly on idle TTL or config change.
+//!   thread/session up to `KHORA_SESSION_IDLE_TTL_SEC` (default 60 min) with no artificial cutoff.
+//! - Background curation (`memory_consolidation_curator`), ambient `sp_global` stimuli, and
+//!   reflex/system turns always open an isolated ephemeral thread/session with MCP disabled where
+//!   supported, eliminating tool-schema overhead on sleep curation.
 //! - Concurrent turns on the same daemon are demultiplexed by `threadId` / `sessionId` over a
 //!   single warm stdio JSON-RPC connection; crashes trigger clean automatic respawn.
 
@@ -39,18 +42,22 @@ use crate::{
 };
 
 const DEFAULT_SESSION_IDLE_TTL_SEC: u64 = 3_600;
+const DEFAULT_CHAT_IDLE_TTL_SEC: u64 = 1_800;
 const DEFAULT_MAX_CACHED_SESSIONS: usize = 12;
 const RPC_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
 const RPC_SESSION_CREATE_TIMEOUT: Duration = Duration::from_secs(45);
 
-/// Configurable lifecycle policy governing subtask-scoped thread/session reuse.
+/// Configurable lifecycle policy governing scoped thread/session reuse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct SessionReusePolicy {
     /// Optional hard turn cap (`None` = rely on model's native window & compaction).
     pub max_turns_per_session: Option<u32>,
     /// Optional hard context-token cap (`None` = rely on model's native window & compaction).
     pub max_context_tokens: Option<u64>,
+    /// Idle TTL for subtask/goal sessions (`KHORA_SESSION_IDLE_TTL_SEC`, default 3600s).
     pub idle_ttl: Duration,
+    /// Idle TTL for interactive `chat:{space}` sessions (`KHORA_CHAT_IDLE_TTL_SEC`, default 1800s).
+    pub chat_idle_ttl: Duration,
     pub max_cached_sessions: usize,
 }
 
@@ -70,20 +77,37 @@ impl SessionReusePolicy {
             .and_then(|v| v.trim().parse::<u64>().ok())
             .unwrap_or(DEFAULT_SESSION_IDLE_TTL_SEC)
             .clamp(60, 86_400);
+        let chat_idle_sec = env::var("KHORA_CHAT_IDLE_TTL_SEC")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_CHAT_IDLE_TTL_SEC)
+            .clamp(60, 86_400);
         Self {
             max_turns_per_session: max_turns,
             max_context_tokens: max_ctx,
             idle_ttl: Duration::from_secs(idle_sec),
+            chat_idle_ttl: Duration::from_secs(chat_idle_sec),
             max_cached_sessions: DEFAULT_MAX_CACHED_SESSIONS,
+        }
+    }
+
+    #[must_use]
+    pub fn ttl_for_scope(&self, scope: &str) -> Duration {
+        if scope.starts_with("chat:") {
+            self.chat_idle_ttl
+        } else {
+            self.idle_ttl
         }
     }
 }
 
 /// Derives an optional reuse scope key from an incoming turn dispatch.
 ///
-/// Only same-subtask continuations (e.g., resuming after `khora_subtask_yield`) reuse a warm
-/// thread/session by default. Interactive chats, memory curation, and ambient world stimuli
-/// return `None` so every turn gets a clean thread on the warm daemon with zero context bloat.
+/// - Same-subtask continuations return `Some("subtask:{id}")` (or `Some("goal:{id}")`).
+/// - Interactive conversations outside ambient `sp_global` return `Some("chat:{space_id}")` so
+///   active troubleshooting keeps native working memory until idle TTL (30m) or `/new`.
+/// - Background memory curation, ambient world stimuli, reflex turns, and `sys_*` probes return
+///   `None` so they stay strictly ephemeral.
 #[must_use]
 pub fn derive_session_scope(dispatch: &TurnDispatchPayload) -> Option<String> {
     let stage = dispatch
@@ -95,6 +119,7 @@ pub fn derive_session_scope(dispatch: &TurnDispatchPayload) -> Option<String> {
         || stage.contains("world_stimulus")
         || stage.contains("reflex_")
         || dispatch.input.from_id == "world_stimulus"
+        || dispatch.input.from_id == "world_pulse"
     {
         return None;
     }
@@ -123,6 +148,15 @@ pub fn derive_session_scope(dispatch: &TurnDispatchPayload) -> Option<String> {
         {
             return Some(format!("goal:{goal}"));
         }
+    }
+
+    if dispatch.input.from_id.starts_with("sys_") {
+        return None;
+    }
+
+    let space = dispatch.space_id.trim();
+    if !space.is_empty() && space != "sp_global" {
+        return Some(format!("chat:{space}"));
     }
 
     None
@@ -196,7 +230,13 @@ struct CachedSessionEntry {
 }
 
 impl CachedSessionEntry {
-    fn is_reusable(&self, config_hash: u64, policy: SessionReusePolicy, now: Instant) -> bool {
+    fn is_reusable(
+        &self,
+        scope: &str,
+        config_hash: u64,
+        policy: SessionReusePolicy,
+        now: Instant,
+    ) -> bool {
         let under_turns = policy
             .max_turns_per_session
             .is_none_or(|cap| self.turns_used < cap);
@@ -207,7 +247,7 @@ impl CachedSessionEntry {
             && self.config_hash == config_hash
             && under_turns
             && under_ctx
-            && now.saturating_duration_since(self.last_used_at) <= policy.idle_ttl
+            && now.saturating_duration_since(self.last_used_at) <= policy.ttl_for_scope(scope)
     }
 }
 
@@ -245,7 +285,7 @@ impl ScopedSessionStore {
     ) -> (Option<ClaimedSession>, Vec<String>) {
         let mut stale_ids = self.prune_expired(policy, now);
         if let Some(entry) = self.by_scope.get_mut(scope) {
-            if entry.is_reusable(config_hash, policy, now) {
+            if entry.is_reusable(scope, config_hash, policy, now) {
                 entry.in_use = true;
                 entry.last_used_at = now;
                 return (
@@ -367,8 +407,9 @@ impl ScopedSessionStore {
         let expired_keys: Vec<String> = self
             .by_scope
             .iter()
-            .filter(|(_, e)| {
-                !e.in_use && now.saturating_duration_since(e.last_used_at) > policy.idle_ttl
+            .filter(|(k, e)| {
+                !e.in_use
+                    && now.saturating_duration_since(e.last_used_at) > policy.ttl_for_scope(k)
             })
             .map(|(k, _)| k.clone())
             .collect();
@@ -814,7 +855,8 @@ impl CodexAppServerPool {
             {
                 obj.insert("serviceTier".to_string(), Value::String(tier.clone()));
             }
-            if let Some(ref dev) = app_server_dev_instructions
+            if !is_curator
+                && let Some(ref dev) = app_server_dev_instructions
                 && let Some(obj) = thread_params.as_object_mut()
             {
                 obj.insert("developerInstructions".to_string(), Value::String(dev.clone()));
@@ -827,8 +869,10 @@ impl CodexAppServerPool {
             if is_curator
                 && let Some(obj) = thread_params.as_object_mut()
             {
-                // Keep curator turns strictly isolated without MCP tool overhead if supported.
+                // Keep curator turns strictly isolated, read-only, and free of MCP tool schemas.
                 obj.insert("ephemeral".to_string(), Value::Bool(true));
+                obj.insert("sandbox".to_string(), Value::String("read-only".to_string()));
+                obj.insert("config".to_string(), json!({ "mcp_servers": {} }));
             }
 
             let start_resp = transport
@@ -1575,7 +1619,8 @@ impl AgyAcpPool {
                 "cwd": cwd,
                 "mcpServers": mcp_servers,
             });
-            if let Some(ref append) = system_append
+            if !is_curator
+                && let Some(ref append) = system_append
                 && let Some(obj) = params.as_object_mut()
             {
                 obj.insert(
@@ -1838,15 +1883,18 @@ mod tests {
     }
 
     #[test]
-    fn derive_session_scope_only_reuses_same_subtask_and_keeps_chat_clean() {
+    fn derive_session_scope_reuses_chat_and_subtask_while_keeping_background_clean() {
         let curator = sample_dispatch("sp_global", "sys", Some("memory_consolidation_curator"), "{}");
         assert_eq!(derive_session_scope(&curator), None);
 
         let stimulus = sample_dispatch("sp_global", "world_stimulus", Some("reflex_light_mode"), "hi");
         assert_eq!(derive_session_scope(&stimulus), None);
 
+        let sys_probe = sample_dispatch("sp_zero", "sys_watchdog", None, "ping");
+        assert_eq!(derive_session_scope(&sys_probe), None);
+
         let chat = sample_dispatch("sp_zero", "admin_0", None, "hello");
-        assert_eq!(derive_session_scope(&chat), None);
+        assert_eq!(derive_session_scope(&chat).as_deref(), Some("chat:sp_zero"));
 
         let subtask = sample_dispatch(
             "sp_zero",
@@ -1858,12 +1906,13 @@ mod tests {
     }
 
     #[test]
-    fn scoped_session_store_preserves_subtask_without_artificial_cutoffs_and_guards_config() {
+    fn scoped_session_store_preserves_subtask_and_chat_ttl_without_artificial_cutoffs() {
         let policy = SessionReusePolicy {
             max_turns_per_session: None,
             max_context_tokens: None,
-            idle_ttl: Duration::from_secs(600),
-            max_cached_sessions: 2,
+            idle_ttl: Duration::from_secs(3_600),
+            chat_idle_ttl: Duration::from_secs(1_800),
+            max_cached_sessions: 3,
         };
         let mut store = ScopedSessionStore::default();
         let t0 = Instant::now();
@@ -1916,10 +1965,10 @@ mod tests {
         assert!(after_cfg_change.is_none());
         assert_eq!(stale, vec!["s1".to_string()]);
 
-        // Ephemeral turn (scope = None) is immediately returned for close.
-        let closed_ephemeral = store.release_or_store(
+        // Interactive chat scope reuses within 30m chat_idle_ttl and expires after 30m.
+        let _ = store.release_or_store(
             SessionReleaseOutcome {
-                scope: None,
+                scope: Some("chat:sp_zero"),
                 session_id: "s_chat",
                 config_hash: 300,
                 success: true,
@@ -1929,7 +1978,40 @@ mod tests {
             policy,
             t0,
         );
-        assert_eq!(closed_ephemeral, vec!["s_chat".to_string()]);
+        let (chat_hit, _) =
+            store.try_claim("chat:sp_zero", 300, policy, t0 + Duration::from_secs(600));
+        assert!(chat_hit.is_some());
+        let _ = store.release_or_store(
+            SessionReleaseOutcome {
+                scope: Some("chat:sp_zero"),
+                session_id: "s_chat",
+                config_hash: 300,
+                success: true,
+                last_context_tokens: 22_000,
+                cumulative_totals: (40_000, 25_000, 90),
+            },
+            policy,
+            t0 + Duration::from_secs(610),
+        );
+        let (chat_expired, expired_ids) =
+            store.try_claim("chat:sp_zero", 300, policy, t0 + Duration::from_secs(2_500));
+        assert!(chat_expired.is_none());
+        assert_eq!(expired_ids, vec!["s_chat".to_string()]);
+
+        // Ephemeral turn (scope = None) is immediately returned for close.
+        let closed_ephemeral = store.release_or_store(
+            SessionReleaseOutcome {
+                scope: None,
+                session_id: "s_curator",
+                config_hash: 400,
+                success: true,
+                last_context_tokens: 8_000,
+                cumulative_totals: (8_000, 0, 12),
+            },
+            policy,
+            t0,
+        );
+        assert_eq!(closed_ephemeral, vec!["s_curator".to_string()]);
     }
 
     #[test]

@@ -1,7 +1,7 @@
 //! Batched sleep consolidation (`FeatureFlags::SLEEP_CONSOLIDATION`):
 //! pluggable `SleepConsolidator` trait plus a 0-Token deterministic `RuleConsolidator` default.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::env;
 use std::fmt;
 use std::time::Duration;
@@ -65,13 +65,11 @@ impl SleepConsolidator for RuleConsolidator {
 
         // Group relevant TurnDone (204) / ClientInput (201) events deterministically by space_id.
         let mut grouped: BTreeMap<Option<String>, Vec<(&EventLogRecord, String)>> = BTreeMap::new();
-        for ev in events {
-            if let Some(snippet) = extract_event_snippet(ev) {
-                grouped
-                    .entry(ev.space_id.clone())
-                    .or_default()
-                    .push((ev, snippet));
-            }
+        for (ev, snippet) in extract_consolidatable_snippets(events) {
+            grouped
+                .entry(ev.space_id.clone())
+                .or_default()
+                .push((ev, snippet));
         }
 
         let batch_size = self.max_events_per_card.max(1);
@@ -385,12 +383,79 @@ impl OpenAiCompatConsolidator {
 /// human-readable long-term memory cards (returning strict JSON only).
 pub const CONSOLIDATION_SYSTEM_PROMPT: &str = "You are a strict hippocampal long-term memory curator. Distill the batch of event snippets into 0 to 3 durable, high-signal, human-readable long-term memory cards: ONLY lasting user preferences, environment/host facts, architectural principles, stable collaboration/ops rules, or reusable technical lessons/pitfalls. STRICTLY SKIP and NEVER store: ephemeral task/ticket progress, single-round verification/review checklists, one-off commit SHAs or temporary branch/tag snapshots, node version upgrade logs, transient status pings, casual greetings, raw JSON envelopes, or CLI error stacks. Compare carefully against `existing_memories`: if the same rule, workflow, preference, or lesson is already captured (even with different wording or category prefix), DO NOT emit a duplicate card — skip it! Prefer returning {\"cards\":[]} when nothing genuinely new and durable was learned. Use the same language as the events. Format each summary cleanly as '[Category] Short title: one-sentence takeaway'. Return STRICT JSON ONLY: {\"cards\":[{\"summary\":\"string\",\"entity_ids\":[\"string\"],\"source_event_ids\":[\"string\"],\"importance\":0.7}]}.";
 
-/// Extracts clean, non-noise consolidatable `(event, snippet)` pairs from raw `EventLogRecord`s.
+/// Extracts clean, non-noise consolidatable `(event, snippet)` pairs from raw `EventLogRecord`s,
+/// filtering out ambient `sp_global` world-stimulus/reflex chatter so sleep curation is never
+/// triggered solely on greetings or peer-online one-liners.
 #[must_use]
 pub fn extract_consolidatable_snippets(events: &[EventLogRecord]) -> Vec<(&EventLogRecord, String)> {
+    let mut reflex_ts_by_actor: HashMap<&str, Vec<i64>> = HashMap::new();
+    let mut has_substantive_global_input = false;
+
+    for ev in events {
+        match ev.op {
+            OpCode::WorldStimulus => {
+                let kind = ev
+                    .payload
+                    .get("trajectory_kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let is_stimulus = kind == "stimulus";
+                let is_reflex_thought = kind == "inner_thought"
+                    && (ev.payload.get("mood").and_then(Value::as_str) == Some("reflex")
+                        || ev.payload.get("auto_captured").and_then(Value::as_bool) == Some(true));
+                if is_stimulus || is_reflex_thought {
+                    reflex_ts_by_actor
+                        .entry(ev.actor_id.as_str())
+                        .or_default()
+                        .push(ev.ts);
+                    if let Some(target) = ev
+                        .payload
+                        .get("target_node_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty() && *s != ev.actor_id.as_str())
+                    {
+                        reflex_ts_by_actor.entry(target).or_default().push(ev.ts);
+                    }
+                }
+            }
+            OpCode::ClientInput => {
+                if ev.actor_id.starts_with("world_stimulus")
+                    || ev.actor_id.starts_with("world_pulse")
+                {
+                    if let Some(target) = ev
+                        .payload
+                        .get("target_node_id")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        reflex_ts_by_actor.entry(target).or_default().push(ev.ts);
+                    }
+                } else if ev.space_id.as_deref() == Some("sp_global")
+                    && extract_event_snippet(ev).is_some()
+                {
+                    has_substantive_global_input = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
     events
         .iter()
-        .filter_map(|ev| extract_event_snippet(ev).map(|s| (ev, s)))
+        .filter_map(|ev| {
+            let snippet = extract_event_snippet(ev)?;
+            if ev.op == OpCode::TurnDone && ev.space_id.as_deref() == Some("sp_global") {
+                let near_reflex = reflex_ts_by_actor
+                    .get(ev.actor_id.as_str())
+                    .is_some_and(|timestamps| {
+                        timestamps.iter().any(|&ts| (ev.ts - ts).abs() <= 120)
+                    });
+                if near_reflex || (!has_substantive_global_input && snippet.chars().count() < 160) {
+                    return None;
+                }
+            }
+            Some((ev, snippet))
+        })
         .collect()
 }
 
@@ -534,10 +599,7 @@ impl SleepConsolidator for OpenAiCompatConsolidator {
             return Err(ErrCode::InvalidPayload);
         }
 
-        let relevant: Vec<(&EventLogRecord, String)> = events
-            .iter()
-            .filter_map(|ev| extract_event_snippet(ev).map(|s| (ev, s)))
-            .collect();
+        let relevant = extract_consolidatable_snippets(events);
         if relevant.is_empty() {
             return Ok(Vec::new());
         }
@@ -792,5 +854,68 @@ mod tests {
         assert!(prompt.contains("~/.znet-observer/"));
         assert!(prompt.contains("one-off commit SHAs"));
         assert!(prompt.contains("DO NOT emit a duplicate card"));
+    }
+
+    #[test]
+    fn extract_consolidatable_snippets_filters_sp_global_reflex_replies_and_keeps_real_work() {
+        let events = vec![
+            EventLogRecord {
+                event_id: "e_stim".to_string(),
+                space_id: Some("sp_global".to_string()),
+                actor_id: "n_gemini".to_string(),
+                op: OpCode::WorldStimulus,
+                payload: json!({
+                    "trajectory_kind": "stimulus",
+                    "target_node_id": "n_gemini",
+                    "facts": { "event": "peer_online", "peer_node_id": "n_mac_codex" }
+                }),
+                ts: 1_000,
+            },
+            EventLogRecord {
+                event_id: "e_reflex_done".to_string(),
+                space_id: Some("sp_global".to_string()),
+                actor_id: "n_gemini".to_string(),
+                op: OpCode::TurnDone,
+                payload: json!({
+                    "turn_id": "t_reflex",
+                    "status_code": 0,
+                    "output": "Welcome back to the workspace, glad to see you online again!"
+                }),
+                ts: 1_012,
+            },
+            EventLogRecord {
+                event_id: "e_reflex_thought".to_string(),
+                space_id: Some("sp_global".to_string()),
+                actor_id: "n_gemini".to_string(),
+                op: OpCode::WorldStimulus,
+                payload: json!({
+                    "trajectory_kind": "inner_thought",
+                    "mood": "reflex",
+                    "auto_captured": true,
+                    "thought": "Welcome back"
+                }),
+                ts: 1_012,
+            },
+            EventLogRecord {
+                event_id: "e_real_work".to_string(),
+                space_id: Some("sp_zero".to_string()),
+                actor_id: "n_gemini".to_string(),
+                op: OpCode::TurnDone,
+                payload: json!({
+                    "turn_id": "t_work",
+                    "status_code": 0,
+                    "output": "Fixed SQLite lock contention by batching flush intervals to 2s."
+                }),
+                ts: 1_050,
+            },
+        ];
+
+        // Ambient reflex batch alone -> 0 consolidatable snippets (0-token skip!).
+        assert!(extract_consolidatable_snippets(&events[..3]).is_empty());
+
+        // Real work turn in sp_zero is preserved cleanly.
+        let extracted = extract_consolidatable_snippets(&events);
+        assert_eq!(extracted.len(), 1);
+        assert_eq!(extracted[0].0.event_id, "e_real_work");
     }
 }

@@ -276,16 +276,6 @@ fn process_node_frame(
                             }
                             state.forward_handoffs(&dispatches);
                         }
-                        state.notify_peers_of_world_event(
-                            &node_id,
-                            khora_proto::StimulusKind::PeerEnteredRoom,
-                            None,
-                            serde_json::json!({
-                                "event": "peer_online",
-                                "peer_node_id": node_id,
-                            }),
-                            300,
-                        );
                         let mut welcome_val =
                             serde_json::to_value(&welcome).map_err(|_| ErrCode::InternalError);
                         if let Ok(serde_json::Value::Object(ref mut obj)) = welcome_val {

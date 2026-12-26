@@ -202,12 +202,7 @@ pub fn spawn_maintenance_loop(state: Arc<HubState>, cfg: MaintenanceConfig) -> J
                 _ = presence_ticker.tick() => {
                     let now_ts = bridge_state.now_ts();
                     for notice in presence_guard.flush_due(now_ts) {
-                        bridge_state.emit_webhook_event(
-                            notice.event,
-                            notice.title,
-                            notice.summary,
-                            notice.data,
-                        );
+                        emit_presence_notice(&bridge_state, notice);
                     }
                     None
                 }
@@ -469,12 +464,7 @@ pub fn spawn_maintenance_loop(state: Arc<HubState>, cfg: MaintenanceConfig) -> J
                         sc.reason_code,
                         now_ts,
                     ) {
-                        bridge_state.emit_webhook_event(
-                            notice.event,
-                            notice.title,
-                            notice.summary,
-                            notice.data,
-                        );
+                        emit_presence_notice(&bridge_state, notice);
                     }
                 }
                 Ok(_) => {}
@@ -744,6 +734,34 @@ pub fn spawn_maintenance_loop(state: Arc<HubState>, cfg: MaintenanceConfig) -> J
             }
         }
     })
+}
+
+fn emit_presence_notice(state: &HubState, notice: PresenceWebhookEvent) {
+    let is_online = notice.event == "node_online";
+    let peer_node_id = notice
+        .data
+        .get("node_id")
+        .and_then(serde_json::Value::as_str)
+        .map(str::to_string);
+    state.emit_webhook_event(notice.event, notice.title, notice.summary, notice.data);
+    // Only emit peer_online world stimulus after the presence guard confirms a stable
+    // online transition (post startup grace + online debounce + flap guard) AND the node
+    // is not actively draining for handoff/offline shutdown.
+    if is_online
+        && let Some(node_id) = peer_node_id
+        && !state.engine().is_node_draining(&node_id)
+    {
+        state.notify_peers_of_world_event(
+            &node_id,
+            khora_proto::StimulusKind::PeerEnteredRoom,
+            None,
+            serde_json::json!({
+                "event": "peer_online",
+                "peer_node_id": node_id,
+            }),
+            900,
+        );
+    }
 }
 
 fn should_emit_node_offline_alert(
