@@ -142,7 +142,7 @@ jobs:
   build-macos:
     name: Build (macOS arm64 + x86_64)
     needs: resolve-meta
-    runs-on: macos-latest
+    runs-on: macos-15-intel
     continue-on-error: true
     timeout-minutes: 30
     steps:
@@ -181,7 +181,9 @@ jobs:
             for MAC_BIN in khora-adapter khorad khora-cli khora-node; do
               codesign --force --sign - "${REL}/${MAC_BIN}"
             done
-            if [ "${TARGET}" = "aarch64-apple-darwin" ]; then
+            HOST_ARCH="$(uname -m)"
+            if { [ "${HOST_ARCH}" = "arm64" ] && [ "${TARGET}" = "aarch64-apple-darwin" ]; } || \
+               { [ "${HOST_ARCH}" = "x86_64" ] && [ "${TARGET}" = "x86_64-apple-darwin" ]; }; then
               OUT="$("${BIN}" --self-check)"
               echo "self-check (${TARGET}): ${OUT}"
               echo "${OUT}" | grep -q '"ok":true'
@@ -189,7 +191,8 @@ jobs:
             else
               INFO="$(file "${BIN}")"
               echo "cross-check (${TARGET}): ${INFO}"
-              echo "${INFO}" | grep -qi 'x86_64'
+              EXPECTED_ARCH="$( [ "${TARGET}" = "aarch64-apple-darwin" ] && echo "arm64" || echo "x86_64" )"
+              echo "${INFO}" | grep -qi "${EXPECTED_ARCH}"
               python3 -c 'import sys; data=open(sys.argv[1],"rb").read(); assert sys.argv[2].encode() in data, "version missing"' "${BIN}" "${VER}"
             fi
 
