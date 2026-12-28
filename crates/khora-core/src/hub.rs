@@ -6662,6 +6662,50 @@ impl HubEngine {
         }))
     }
 
+    /// Checks whether a `world.skills` document is visible to `node_id` given its `role` and
+    /// space memberships (`member_spaces`), enforcing consistent `private` / `space` / `global`
+    /// visibility across `khora_world_observe` and `khora_skill_search`.
+    fn is_skill_visible_to(
+        &self,
+        doc_data: &Value,
+        node_id: &str,
+        role: TokenRole,
+        member_spaces: &[String],
+    ) -> bool {
+        if role == TokenRole::Admin {
+            return true;
+        }
+        let scope = doc_data
+            .get("scope")
+            .and_then(Value::as_str)
+            .unwrap_or("global");
+        let author = doc_data
+            .get("author_node_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if author == node_id {
+            return true;
+        }
+        match scope {
+            "private" => false,
+            "space" => doc_data
+                .get("space_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .is_some_and(|sid| {
+                    member_spaces.iter().any(|m| m == sid)
+                        || self
+                            .spaces
+                            .get_space(sid)
+                            .ok()
+                            .flatten()
+                            .is_some_and(|sp| sp.space_type == SpaceType::GlobalPublic)
+                }),
+            _ => true,
+        }
+    }
+
     /// 0-Token empirical Playbook selection telemetry: records whether a turn that recalled
     /// `skill_id` succeeded or failed, updating `win_rate` and `status` (`verified` / `active` /
     /// `needs_review`) on `world.skills/{skill_id}` and broadcasting `op=406`.
@@ -12614,19 +12658,7 @@ impl HubEngine {
                     .list_ext_docs(WORLD_SKILLS_EXT_NS)
                     .unwrap_or_default()
                     .into_iter()
-                    .filter(|doc| {
-                        let scope = doc
-                            .data
-                            .get("scope")
-                            .and_then(Value::as_str)
-                            .unwrap_or("global");
-                        let author = doc
-                            .data
-                            .get("author_node_id")
-                            .and_then(Value::as_str)
-                            .unwrap_or("");
-                        scope == "global" || author == node_id || role == TokenRole::Admin
-                    })
+                    .filter(|doc| self.is_skill_visible_to(&doc.data, node_id, role, &current_spaces))
                     .take(16)
                     .map(|doc| {
                         json!({
@@ -12635,6 +12667,8 @@ impl HubEngine {
                             "trigger_when": doc.data.get("trigger_when").cloned().unwrap_or(Value::Null),
                             "tags": doc.data.get("tags").cloned().unwrap_or_else(|| json!([])),
                             "author_node_id": doc.data.get("author_node_id").cloned().unwrap_or(Value::Null),
+                            "scope": doc.data.get("scope").cloned().unwrap_or_else(|| json!("global")),
+                            "space_id": doc.data.get("space_id").cloned().unwrap_or(Value::Null),
                         })
                     })
                     .collect();
@@ -14751,20 +14785,21 @@ impl HubEngine {
                     .filter(|t| !t.is_empty());
                 let limit = parsed.limit.unwrap_or(8).clamp(1, 32);
 
+                let member_spaces: Vec<String> = self
+                    .spaces
+                    .list_spaces()
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter(|sp| {
+                        sp.space_type == SpaceType::GlobalPublic
+                            || sp.member_ids.iter().any(|m| m == node_id)
+                    })
+                    .map(|sp| sp.space_id)
+                    .collect();
                 let docs = self.list_ext_docs(WORLD_SKILLS_EXT_NS).unwrap_or_default();
                 let mut matches: Vec<Value> = Vec::new();
                 for doc in docs {
-                    let scope = doc
-                        .data
-                        .get("scope")
-                        .and_then(Value::as_str)
-                        .unwrap_or("global");
-                    let author = doc
-                        .data
-                        .get("author_node_id")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if scope == "private" && author != node_id && role != TokenRole::Admin {
+                    if !self.is_skill_visible_to(&doc.data, node_id, role, &member_spaces) {
                         continue;
                     }
                     if let Some(ref want_tag) = tag {
@@ -14804,6 +14839,33 @@ impl HubEngine {
                     })
                 });
                 matches.truncate(limit);
+                // Attribute targeted active skill searches (query or tag specified) to the caller's
+                // in-flight turn so on-demand skill usage participates in outcome telemetry even
+                // when passive recall is disabled. Unfiltered directory browses are not attributed.
+                if (query.is_some() || tag.is_some()) && !matches.is_empty() && role == TokenRole::Node
+                {
+                    let resolved_turn_id = if turn_id != "mcp" && !turn_id.trim().is_empty() {
+                        Some(turn_id.to_string())
+                    } else {
+                        self.nodes
+                            .get_node(node_id)
+                            .ok()
+                            .flatten()
+                            .and_then(|rec| rec.active_turns.last().map(|t| t.turn_id.clone()))
+                    };
+                    if let Some(active_tid) = resolved_turn_id
+                        && let Ok(mut guard) = self.recalled_skills_by_turn.lock()
+                    {
+                        let entry = guard.entry(active_tid).or_default();
+                        for m in matches.iter().take(4) {
+                            if let Some(sid) = m.get("skill_id").and_then(Value::as_str)
+                                && !entry.iter().any(|existing| existing == sid)
+                            {
+                                entry.push(sid.to_string());
+                            }
+                        }
+                    }
+                }
                 Ok((
                     json!({
                         "ok": true,
@@ -23678,6 +23740,156 @@ mod tests {
         assert_eq!(done_st.status, SubtaskStatus::Done);
         let final_bundle = hub.get_goal_with_subtasks("g_rev")?;
         assert_eq!(final_bundle.goal.status, GoalStatus::Completed);
+        Ok(())
+    }
+
+    #[test]
+    fn skill_space_visibility_and_active_search_telemetry_work_with_passive_recall_off()
+    -> Result<(), ErrCode> {
+        let hub = HubEngine::new()?;
+        let mut sp_team = make_space("sp_team", vec!["n_author", "n_member"]);
+        sp_team.gov_policy = GovPolicy::Autonomous;
+        hub.create_space(sp_team)?;
+        let mut sp_other = make_space("sp_other", vec!["n_outsider"]);
+        sp_other.gov_policy = GovPolicy::Autonomous;
+        hub.create_space(sp_other)?;
+        hub.handle_node_register(make_reg("n_author"), 1_000)?;
+        hub.handle_node_register(make_reg("n_member"), 1_001)?;
+        hub.handle_node_register(make_reg("n_outsider"), 1_002)?;
+
+        // Disable passive recall completely to prove active on-demand skill_search still tracks outcomes.
+        let mut policy = hub.get_memory_policy();
+        policy.passive_recall_max_cards = 0;
+        policy.passive_recall_max_tokens = 0;
+        let _ = hub.set_memory_policy(policy, 1_005)?;
+
+        // Publish a space-scoped skill in sp_team.
+        let (pub_res, _) = hub.execute_world_tool(
+            "n_author",
+            TokenRole::Node,
+            Some("sp_team"),
+            WORLD_TOOL_SKILL_PUBLISH,
+            &json!({
+                "skill_id": "sk_team_ops",
+                "title": "Team Release Checklist",
+                "trigger_when": "running release verification in sp_team",
+                "steps": ["Run tests", "Verify checksums"],
+                "scope": "space",
+                "space_id": "sp_team",
+                "tags": ["release", "ops"]
+            }),
+            1_010,
+        )?;
+        assert_eq!(pub_res["ok"], true);
+
+        // 1. Space member sees sk_team_ops in BOTH khora_world_observe and khora_skill_search.
+        let (obs_member, _) = hub.execute_world_tool(
+            "n_member",
+            TokenRole::Node,
+            Some("sp_team"),
+            WORLD_TOOL_WORLD_OBSERVE,
+            &json!({}),
+            1_015,
+        )?;
+        assert!(
+            obs_member["available_skills"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|s| s["skill_id"] == "sk_team_ops")),
+            "space member must see space-scoped skill in world_observe"
+        );
+        let (srch_member, _) = hub.execute_world_tool(
+            "n_member",
+            TokenRole::Node,
+            Some("sp_team"),
+            WORLD_TOOL_SKILL_SEARCH,
+            &json!({ "query": "release" }),
+            1_016,
+        )?;
+        assert_eq!(srch_member["count"], 1);
+
+        // 2. Outsider NOT in sp_team cannot see sk_team_ops in either observe or search.
+        let (obs_out, _) = hub.execute_world_tool(
+            "n_outsider",
+            TokenRole::Node,
+            Some("sp_other"),
+            WORLD_TOOL_WORLD_OBSERVE,
+            &json!({}),
+            1_017,
+        )?;
+        assert!(
+            !obs_out["available_skills"]
+                .as_array()
+                .is_some_and(|arr| arr.iter().any(|s| s["skill_id"] == "sk_team_ops")),
+            "outsider must NOT see space-scoped skill in world_observe"
+        );
+        let (srch_out, _) = hub.execute_world_tool(
+            "n_outsider",
+            TokenRole::Node,
+            Some("sp_other"),
+            WORLD_TOOL_SKILL_SEARCH,
+            &json!({ "query": "release" }),
+            1_018,
+        )?;
+        assert_eq!(srch_out["count"], 0);
+
+        // 3. During an active turn on n_member (with passive recall disabled), unfiltered browse
+        //    does NOT attribute telemetry, whereas targeted query search DOES update recalled_count/win_rate.
+        let dispatch = hub.submit_client_input(
+            "admin_0",
+            ClientInputPayload {
+                space_id: "sp_team".to_string(),
+                target_node_id: Some("n_member".to_string()),
+                input_type: 0,
+                content: "Please run the release verification checklist".to_string(),
+            },
+            1_020,
+        )?;
+        assert!(dispatch.payload.recalled_cards.is_empty());
+
+        // Unfiltered browse does not attribute.
+        let _ = hub.execute_world_tool(
+            "n_member",
+            TokenRole::Node,
+            Some("sp_team"),
+            WORLD_TOOL_SKILL_SEARCH,
+            &json!({}),
+            1_022,
+        )?;
+        // Targeted query search attributes to the active turn.
+        let _ = hub.execute_world_tool(
+            "n_member",
+            TokenRole::Node,
+            Some("sp_team"),
+            WORLD_TOOL_SKILL_SEARCH,
+            &json!({ "query": "release" }),
+            1_023,
+        )?;
+        // Duplicate targeted search in the same turn must not double-count.
+        let _ = hub.execute_world_tool(
+            "n_member",
+            TokenRole::Node,
+            Some("sp_team"),
+            WORLD_TOOL_SKILL_SEARCH,
+            &json!({ "tag": "ops" }),
+            1_024,
+        )?;
+
+        let _ = hub.handle_turn_done(
+            "n_member",
+            TurnDonePayload {
+                turn_id: dispatch.payload.turn_id,
+                status_code: 0,
+                output: "Release checklist verified".to_string(),
+                usage: UsageStats::default(),
+                phases: Vec::new(),
+            },
+            1_030,
+        )?;
+
+        let doc = hub.get_ext_doc(WORLD_SKILLS_EXT_NS, "sk_team_ops")?;
+        assert_eq!(doc.data["recalled_count"], 1);
+        assert_eq!(doc.data["success_count"], 1);
+        assert_eq!(doc.data["win_rate"], 1.0);
         Ok(())
     }
 }

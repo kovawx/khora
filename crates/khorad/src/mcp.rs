@@ -1493,31 +1493,59 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "khora_skill_publish",
-            "description": "khora.skill_publish",
+            "description": "Publish or update a structured procedural Playbook in world.skills (trigger condition, ordered steps, pitfalls, verification check) and index it in memory. Unlike khora_mem_write (flat single-sentence notes), Playbooks store reusable multi-step procedures with empirical win_rate tracking. Supply an existing skill_id to update in place.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "skill_id": { "type": "string", "maxLength": 64 },
-                    "title": { "type": "string", "minLength": 1, "maxLength": 120 },
-                    "trigger_when": { "type": "string", "minLength": 1, "maxLength": 240 },
+                    "skill_id": {
+                        "type": "string",
+                        "maxLength": 64,
+                        "description": "Optional stable identifier (alphanumeric/underscore/hyphen); omit to auto-generate, or reuse an existing skill_id to update."
+                    },
+                    "title": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 120,
+                        "description": "Concise human-readable Playbook title."
+                    },
+                    "trigger_when": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 240,
+                        "description": "Conditions or task contexts where this Playbook applies."
+                    },
                     "steps": {
                         "type": "array",
                         "minItems": 1,
                         "maxItems": 12,
-                        "items": { "type": "string" }
+                        "items": { "type": "string" },
+                        "description": "Ordered executable steps (1-12 items)."
                     },
                     "pitfalls": {
                         "type": "array",
                         "maxItems": 8,
-                        "items": { "type": "string" }
+                        "items": { "type": "string" },
+                        "description": "Known failure modes or caveats to avoid (optional)."
                     },
-                    "verify_check": { "type": "string", "maxLength": 200 },
-                    "scope": { "type": "string", "enum": ["private", "space", "global"] },
-                    "space_id": { "type": "string" },
+                    "verify_check": {
+                        "type": "string",
+                        "maxLength": 200,
+                        "description": "Concrete check confirming the procedure succeeded (optional)."
+                    },
+                    "scope": {
+                        "type": "string",
+                        "enum": ["private", "space", "global"],
+                        "description": "Visibility scope: 'private' (author only), 'space' (members of space_id), or 'global' (all nodes; default)."
+                    },
+                    "space_id": {
+                        "type": "string",
+                        "description": "Target space_id when scope is 'space' (defaults to active space)."
+                    },
                     "tags": {
                         "type": "array",
                         "maxItems": 10,
-                        "items": { "type": "string" }
+                        "items": { "type": "string" },
+                        "description": "Lowercase search tags for discovery (optional)."
                     }
                 },
                 "required": ["title", "trigger_when", "steps"],
@@ -1526,13 +1554,24 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "khora_skill_search",
-            "description": "khora.skill_search",
+            "description": "Search and retrieve full procedural Playbooks (steps, pitfalls, verify_check, empirical win_rate/status) from world.skills visible to this node. Filter by keyword query and/or tag, or pass empty arguments to browse all accessible Playbooks.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "query": { "type": "string" },
-                    "tag": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 32 }
+                    "query": {
+                        "type": "string",
+                        "description": "Whitespace-separated keywords matched against Playbook fields (optional)."
+                    },
+                    "tag": {
+                        "type": "string",
+                        "description": "Exact case-insensitive tag filter (optional)."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 32,
+                        "description": "Maximum number of Playbooks to return (default 8, max 32)."
+                    }
                 },
                 "additionalProperties": false
             }

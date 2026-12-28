@@ -1499,10 +1499,10 @@ async fn procedural_skill_publish_search_automatic_recall_and_declarative_turn_m
     let d1_env = recv_ws_until_op(&mut ws_learner, OpCode::TurnDispatch).await?;
     let d1: TurnDispatchPayload = serde_json::from_value(d1_env.p)?;
     assert!(
-        d1.recalled_cards
-            .iter()
-            .any(|c| c.summary.contains("[SKILL:WAL Recovery Verification]")),
-        "expected published Playbook to be auto-recalled into TurnDispatchPayload.recalled_cards"
+        d1.recalled_cards.iter().any(|c| {
+            c.summary.contains("[Skill Index:") && c.summary.contains("WAL Recovery Verification")
+        }),
+        "expected published Playbook index to be auto-recalled into TurnDispatchPayload.recalled_cards"
     );
     assert!(d1.ephemeral_hints.is_empty());
 
@@ -1770,11 +1770,10 @@ async fn playbook_empirical_win_rate_selection_local_consumption_cost_and_world_
         let _ack = recv_ws_until_op(&mut ws_client, OpCode::Ack).await?;
         let d_env = recv_ws_until_op(&mut ws_dev, OpCode::TurnDispatch).await?;
         let disp: TurnDispatchPayload = serde_json::from_value(d_env.p)?;
-        assert!(
-            disp.recalled_cards
-                .iter()
-                .any(|c| c.summary.contains("[SKILL:BuildKit Cache Deploy]"))
-        );
+        assert!(disp.recalled_cards.iter().any(|c| {
+            c.summary.contains("[Skill Index: sk_deploy_cache]")
+                && c.summary.contains("BuildKit Cache Deploy")
+        }));
 
         send_ws_envelope(
             &mut ws_dev,
