@@ -16607,21 +16607,6 @@ impl HubEngine {
         if budget == 0 || max_cards == 0 {
             return Ok((Vec::new(), Vec::new()));
         }
-        // Anti-storm guard: short casual queries (e.g., asking the time or a quick greeting) with
-        // no explicit entity/repo/issue/node/goal reference must NOT inject passive memories or skills.
-        let trimmed_q = query.trim();
-        let q_chars = trimmed_q.chars().count();
-        let has_explicit_ref = trimmed_q.contains('@')
-            || trimmed_q.contains('/')
-            || trimmed_q.contains('#')
-            || trimmed_q.contains("goal_")
-            || trimmed_q.contains("art_")
-            || trimmed_q.contains("n_")
-            || trimmed_q.contains("sp_")
-            || trimmed_q.contains("skill");
-        if q_chars > 0 && q_chars <= 14 && !has_explicit_ref {
-            return Ok((Vec::new(), Vec::new()));
-        }
 
         let mut participants: Vec<String> = space_members
             .iter()
