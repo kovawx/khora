@@ -19,12 +19,16 @@ use crate::state::HubState;
 pub use drivers::{ChannelProviderDescriptor, builtin_providers};
 pub use inbound::{
     BotCommand, ChannelReplySink, InboundMessage, InboundProgress, InboundReply,
-    deliver_inbound_with_sink, execute_inbound_message, execute_inbound_message_with_progress,
-    parse_bot_command,
+    StreamProgressSnapshot, deliver_inbound_with_sink, execute_inbound_message,
+    execute_inbound_message_with_progress, parse_bot_command,
 };
 
 fn default_true() -> bool {
     true
+}
+
+fn default_busy_message_mode() -> String {
+    "queue".to_string()
 }
 
 /// Optional bidirectional bot transport configuration attached to any channel whose driver supports it.
@@ -62,6 +66,11 @@ pub struct ChannelBidirectionalConfig {
     /// Chat target kind (`"dm"` | `"group"`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_chat_type: Option<String>,
+    /// How incoming plain-text IM messages are handled while the target agent is busy:
+    /// `"queue"` (default: queue behind active turn with clear status notice) or
+    /// `"steer"` (interrupt active turn and apply message as a live steering instruction).
+    #[serde(default = "default_busy_message_mode")]
+    pub busy_message_mode: String,
 }
 
 /// Live runtime status tracked per `channel_id` in [`HubState`].

@@ -3243,6 +3243,7 @@ async fn post_world_channels_inbound(
                     channels::InboundProgress::Accepted { .. } => "accepted",
                     channels::InboundProgress::Phase { .. } => "phase",
                     channels::InboundProgress::Delta { .. } => "delta",
+                    channels::InboundProgress::InteractionHandoff { .. } => "interaction_handoff",
                 };
                 if let Ok(val) = serde_json::to_value(&ev) {
                     let _ = tx.send((kind.to_string(), val));

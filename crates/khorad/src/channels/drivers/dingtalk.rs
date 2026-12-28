@@ -26,8 +26,16 @@ const DINGTALK_CARD_CREATE_DELIVER_URL: &str =
     "https://api.dingtalk.com/v1.0/card/instances/createAndDeliver";
 const DINGTALK_CARD_STREAMING_URL: &str = "https://api.dingtalk.com/v1.0/card/streaming";
 const DINGTALK_CARD_UPDATE_URL: &str = "https://api.dingtalk.com/v1.0/card/instances";
+const DINGTALK_EMOTION_REPLY_URL: &str = "https://api.dingtalk.com/v1.0/robot/emotion/reply";
+const DINGTALK_EMOTION_RECALL_URL: &str = "https://api.dingtalk.com/v1.0/robot/emotion/recall";
 const DINGTALK_BOT_TOPIC: &str = "/v1.0/im/bot/messages/get";
 const DEFAULT_DINGTALK_AI_CARD_TEMPLATE_ID: &str = "02fcf2f4-5e02-4a85-b672-46d1f715543e.schema";
+const DINGTALK_TEXT_REACTION_ID: &str = "2659900";
+const DINGTALK_TEXT_REACTION_BG: &str = "im_bg_1";
+const DINGTALK_REACTION_THINKING: &str = "\u{1f914} Thinking";
+const DINGTALK_REACTION_DONE: &str = "\u{2705} Done";
+const DINGTALK_REACTION_ERROR: &str = "\u{274c} Failed";
+const DINGTALK_CARD_SEALED_TEXT: &str = "Card closed; see follow-up message below.";
 
 #[derive(Debug, Deserialize)]
 struct OpenConnectionResponse {
@@ -373,6 +381,12 @@ async fn handle_callback(
         None
     };
 
+    let open_msg_id = extracted.message_id.clone();
+    let open_conv_id = if conv_id.is_empty() {
+        None
+    } else {
+        Some(conv_id.clone())
+    };
     let inbound_msg = InboundMessage {
         channel_id: channel_id.clone(),
         provider: "dingtalk".to_string(),
@@ -397,7 +411,10 @@ async fn handle_callback(
         session_webhook: session_webhook.to_string(),
         chat_type: learned_type,
         chat_target: learned_target,
+        open_msg_id,
+        open_conversation_id: open_conv_id,
         cached_token,
+        reaction_active: false,
         card_session: None,
     };
     let _ = deliver_inbound_with_sink(state, inbound_msg, sink).await;
@@ -411,11 +428,99 @@ struct DingTalkReplySink {
     session_webhook: String,
     chat_type: Option<String>,
     chat_target: Option<String>,
+    open_msg_id: Option<String>,
+    open_conversation_id: Option<String>,
     cached_token: Option<String>,
+    reaction_active: bool,
     card_session: Option<DingTalkAiCardSession>,
 }
 
+impl DingTalkReplySink {
+    async fn ensure_token(&mut self) -> Option<String> {
+        if let Some(ref tok) = self.cached_token {
+            return Some(tok.clone());
+        }
+        let tok = fetch_dingtalk_access_token(
+            &self.http,
+            &self.cfg.client_id,
+            &self.cfg.client_secret,
+        )
+        .await
+        .ok()?;
+        self.cached_token = Some(tok.clone());
+        Some(tok)
+    }
+
+    async fn finish_reaction(&mut self, failed: bool) {
+        let (Some(msg_id), Some(conv_id)) = (
+            self.open_msg_id.clone(),
+            self.open_conversation_id.clone(),
+        ) else {
+            return;
+        };
+        let Some(token) = self.ensure_token().await else {
+            return;
+        };
+        if self.reaction_active {
+            let _ = change_dingtalk_reaction(
+                &self.http,
+                &token,
+                &self.cfg.client_id,
+                &msg_id,
+                &conv_id,
+                DINGTALK_REACTION_THINKING,
+                true,
+            )
+            .await;
+            self.reaction_active = false;
+        }
+        let final_label = if failed {
+            DINGTALK_REACTION_ERROR
+        } else {
+            DINGTALK_REACTION_DONE
+        };
+        let _ = change_dingtalk_reaction(
+            &self.http,
+            &token,
+            &self.cfg.client_id,
+            &msg_id,
+            &conv_id,
+            final_label,
+            false,
+        )
+        .await;
+    }
+}
+
 impl ChannelReplySink for DingTalkReplySink {
+    fn on_received<'a>(&'a mut self) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            let (Some(msg_id), Some(conv_id)) = (
+                self.open_msg_id.clone(),
+                self.open_conversation_id.clone(),
+            ) else {
+                return;
+            };
+            let Some(token) = self.ensure_token().await else {
+                return;
+            };
+            if change_dingtalk_reaction(
+                &self.http,
+                &token,
+                &self.cfg.client_id,
+                &msg_id,
+                &conv_id,
+                DINGTALK_REACTION_THINKING,
+                false,
+            )
+            .await
+            .is_ok()
+            {
+                self.reaction_active = true;
+            }
+        })
+    }
+
     fn on_accepted<'a>(
         &'a mut self,
         node_id: &'a str,
@@ -425,18 +530,10 @@ impl ChannelReplySink for DingTalkReplySink {
         Box::pin(async move {
             if self.cfg.streaming_enabled
                 && let (Some(ct), Some(target)) =
-                    (self.chat_type.as_deref(), self.chat_target.as_deref())
+                    (self.chat_type.clone(), self.chat_target.clone())
             {
-                if self.cached_token.is_none() {
-                    self.cached_token = fetch_dingtalk_access_token(
-                        &self.http,
-                        &self.cfg.client_id,
-                        &self.cfg.client_secret,
-                    )
-                    .await
-                    .ok();
-                }
-                if let Some(ref token) = self.cached_token {
+                let token_opt = self.ensure_token().await;
+                if let Some(ref token) = token_opt {
                     let template_id = self
                         .cfg
                         .card_template_id
@@ -456,8 +553,8 @@ impl ChannelReplySink for DingTalkReplySink {
                         &self.cfg.client_id,
                         template_id,
                         &out_track_id,
-                        ct,
-                        target,
+                        &ct,
+                        &target,
                         initial_md,
                     )
                     .await
@@ -492,9 +589,39 @@ impl ChannelReplySink for DingTalkReplySink {
             let Some(ref mut sess) = self.card_session else {
                 return false;
             };
-            stream_update_ai_card(&self.http, sess, seq, markdown, false)
+            if sess.phase != AiCardPhase::Active {
+                return false;
+            }
+            if stream_update_ai_card(&self.http, sess, seq, markdown, false)
                 .await
                 .is_ok()
+            {
+                return true;
+            }
+            // Stream update rejected or errored: seal card cleanly so on_final falls back to
+            // standalone text delivery instead of leaving a hanging card.
+            sess.phase = AiCardPhase::Failed;
+            let _ = fail_ai_card(&self.http, sess, DINGTALK_CARD_SEALED_TEXT).await;
+            false
+        })
+    }
+
+    fn on_interaction_handoff<'a>(
+        &'a mut self,
+        notice: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            if let Some(mut sess) = self.card_session.take()
+                && sess.phase == AiCardPhase::Active
+            {
+                sess.phase = AiCardPhase::Sealed;
+                let seal_md = if notice.trim().is_empty() {
+                    DINGTALK_CARD_SEALED_TEXT.to_string()
+                } else {
+                    format!("{}\n\n{DINGTALK_CARD_SEALED_TEXT}", notice.trim())
+                };
+                let _ = fail_ai_card(&self.http, &sess, &seal_md).await;
+            }
         })
     }
 
@@ -504,51 +631,67 @@ impl ChannelReplySink for DingTalkReplySink {
         reply: &'a InboundReply,
     ) -> Pin<Box<dyn Future<Output = Option<String>> + Send + 'a>> {
         Box::pin(async move {
-            if let Some(mut sess) = self.card_session.take() {
+            let mut delivered_id: Option<String> = None;
+            let mut delivered = false;
+
+            if let Some(mut sess) = self.card_session.take()
+                && sess.phase == AiCardPhase::Active
+            {
                 if finalize_ai_card(&self.http, &mut sess, seq, &reply.markdown)
                     .await
                     .is_ok()
                 {
-                    return Some(sess.out_track_id);
-                }
-                // Long-running turns may outlive the initial OAuth token; refresh once and retry.
-                if let Ok(fresh_tok) = fetch_dingtalk_access_token(
+                    sess.phase = AiCardPhase::Finished;
+                    delivered_id = Some(sess.out_track_id.clone());
+                    delivered = true;
+                } else if let Ok(fresh_tok) = fetch_dingtalk_access_token(
                     &self.http,
                     &self.cfg.client_id,
                     &self.cfg.client_secret,
                 )
                 .await
                 {
+                    // Long-running turns may outlive the initial OAuth token; refresh once and retry.
                     self.cached_token = Some(fresh_tok.clone());
                     sess.access_token = fresh_tok;
                     if finalize_ai_card(&self.http, &mut sess, seq.saturating_add(1), &reply.markdown)
                         .await
                         .is_ok()
                     {
-                        return Some(sess.out_track_id);
+                        sess.phase = AiCardPhase::Finished;
+                        delivered_id = Some(sess.out_track_id.clone());
+                        delivered = true;
                     }
                 }
-                tracing::warn!(
-                    channel_id = %self.channel_id,
-                    out_track_id = %sess.out_track_id,
-                    "dingtalk_ai_card_finalize_failed_falling_back_to_session_webhook"
-                );
+                if !delivered {
+                    sess.phase = AiCardPhase::Failed;
+                    let _ = fail_ai_card(&self.http, &sess, DINGTALK_CARD_SEALED_TEXT).await;
+                    tracing::warn!(
+                        channel_id = %self.channel_id,
+                        out_track_id = %sess.out_track_id,
+                        "dingtalk_ai_card_finalize_failed_falling_back_to_standalone_text"
+                    );
+                }
             }
-            if reply_session_webhook(
-                &self.http,
-                &self.session_webhook,
-                &reply.title,
-                &reply.markdown,
-            )
-            .await
-            .is_ok()
+
+            if !delivered
+                && reply_session_webhook(
+                    &self.http,
+                    &self.session_webhook,
+                    &reply.title,
+                    &reply.markdown,
+                )
+                .await
+                .is_ok()
             {
-                return None;
+                delivered = true;
             }
+
             // Tier-3 guaranteed delivery: if sessionWebhook expired during a long engineering turn,
             // fall back to DingTalk Enterprise Bot OpenAPI proactive send (`oToMessages` / `groupMessages`).
-            if let (Some(ct), Some(target)) =
-                (self.chat_type.as_deref(), self.chat_target.as_deref())
+            if !delivered
+                && let (Some(ct), Some(target)) =
+                    (self.chat_type.as_deref(), self.chat_target.as_deref())
             {
                 match send_dingtalk_openapi_markdown(
                     &self.http,
@@ -561,7 +704,10 @@ impl ChannelReplySink for DingTalkReplySink {
                 )
                 .await
                 {
-                    Ok(msg_key) => return msg_key,
+                    Ok(msg_key) => {
+                        delivered_id = msg_key;
+                        delivered = true;
+                    }
                     Err(err) => {
                         tracing::warn!(
                             channel_id = %self.channel_id,
@@ -571,7 +717,9 @@ impl ChannelReplySink for DingTalkReplySink {
                     }
                 }
             }
-            None
+
+            self.finish_reaction(reply.is_error() || !delivered).await;
+            delivered_id
         })
     }
 }
@@ -983,12 +1131,118 @@ async fn download_dingtalk_media_item(
     .map_err(|e| format!("media_store_error: {e:?}"))
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AiCardPhase {
+    Active,
+    Sealed,
+    Finished,
+    Failed,
+}
+
 #[derive(Debug, Clone)]
 struct DingTalkAiCardSession {
     access_token: String,
     out_track_id: String,
     uses_flow_status: bool,
     input_started: bool,
+    phase: AiCardPhase,
+}
+
+/// Checks whether a DingTalk HTTP 200 JSON body actually carries a business-level rejection
+/// (`success: false`, non-zero `errcode` / `code`, or failed `deliverResults`).
+fn check_dingtalk_api_rejection(body: &str) -> Option<String> {
+    let val = serde_json::from_str::<Value>(body).ok()?;
+    if val.get("success").and_then(Value::as_bool) == Some(false) {
+        return Some(
+            val.get("message")
+                .or_else(|| val.get("code"))
+                .and_then(Value::as_str)
+                .unwrap_or("success=false")
+                .to_string(),
+        );
+    }
+    for key in ["errcode", "code"] {
+        if let Some(v) = val.get(key) {
+            let is_zero = v.as_i64() == Some(0)
+                || v.as_str().is_some_and(|s| s.trim() == "0" || s.trim().is_empty());
+            if !is_zero && !v.is_null() {
+                return Some(format!("{key}={v}"));
+            }
+        }
+    }
+    if let Some(results) = val
+        .get("result")
+        .and_then(|r| r.get("deliverResults"))
+        .and_then(Value::as_array)
+    {
+        for dr in results {
+            if dr.get("success").and_then(Value::as_bool) == Some(false) {
+                let err_msg = dr
+                    .get("errorMsg")
+                    .and_then(Value::as_str)
+                    .unwrap_or("deliver_failed");
+                return Some(format!("deliver_rejected:{err_msg}"));
+            }
+        }
+    }
+    None
+}
+
+async fn change_dingtalk_reaction(
+    http: &reqwest::Client,
+    access_token: &str,
+    robot_code: &str,
+    open_msg_id: &str,
+    open_conversation_id: &str,
+    emotion_name: &str,
+    recall: bool,
+) -> Result<(), String> {
+    let url = if recall {
+        DINGTALK_EMOTION_RECALL_URL
+    } else {
+        DINGTALK_EMOTION_REPLY_URL
+    };
+    let resp = http
+        .post(url)
+        .timeout(Duration::from_secs(5))
+        .header("x-acs-dingtalk-access-token", access_token)
+        .json(&json!({
+            "robotCode": robot_code.trim(),
+            "openMsgId": open_msg_id.trim(),
+            "openConversationId": open_conversation_id.trim(),
+            "emotionType": 2,
+            "emotionName": emotion_name,
+            "textEmotion": {
+                "emotionId": DINGTALK_TEXT_REACTION_ID,
+                "emotionName": emotion_name,
+                "text": emotion_name,
+                "backgroundId": DINGTALK_TEXT_REACTION_BG,
+            },
+        }))
+        .send()
+        .await
+        .map_err(|e| format!("reaction_http_error: {e}"))?;
+    let code = resp.status().as_u16();
+    let text = resp.text().await.unwrap_or_default();
+    if code != 200 {
+        return Err(format!("reaction_api_{code}"));
+    }
+    if let Some(rej) = check_dingtalk_api_rejection(&text) {
+        return Err(format!("reaction_rejected: {rej}"));
+    }
+    Ok(())
+}
+
+async fn fail_ai_card(
+    http: &reqwest::Client,
+    sess: &DingTalkAiCardSession,
+    seal_md: &str,
+) -> Result<(), String> {
+    let status = if sess.uses_flow_status { "5" } else { "3" };
+    if update_ai_card_flow(http, sess, status, seal_md).await.is_ok() {
+        return Ok(());
+    }
+    update_ai_card_flow(http, sess, "3", seal_md).await
 }
 
 fn build_ai_flow_params(status: &str, content: &str) -> Value {
@@ -1036,6 +1290,9 @@ async fn update_ai_card_flow(
     if code != 200 {
         let snippet: String = text.trim().chars().take(160).collect();
         return Err(format!("card_flow_api_{code}: {snippet}"));
+    }
+    if let Some(rej) = check_dingtalk_api_rejection(&text) {
+        return Err(format!("card_flow_rejected: {rej}"));
     }
     Ok(())
 }
@@ -1087,7 +1344,11 @@ async fn create_and_deliver_ai_card(
         } else {
             obj.insert(
                 "imRobotOpenDeliverModel".to_string(),
-                json!({ "spaceType": "IM_ROBOT", "robotCode": robot_code.trim() }),
+                json!({
+                    "spaceType": "IM_ROBOT",
+                    "robotCode": robot_code.trim(),
+                    "extension": { "dynamicSummary": "true" },
+                }),
             );
         }
     }
@@ -1105,21 +1366,8 @@ async fn create_and_deliver_ai_card(
         let snippet: String = text.trim().chars().take(180).collect();
         return Err(format!("card_create_api_{}: {snippet}", status.as_u16()));
     }
-    if let Ok(parsed) = serde_json::from_str::<Value>(&text)
-        && let Some(results) = parsed
-            .get("result")
-            .and_then(|r| r.get("deliverResults"))
-            .and_then(Value::as_array)
-    {
-        for dr in results {
-            if dr.get("success").and_then(Value::as_bool) == Some(false) {
-                let err_msg = dr
-                    .get("errorMsg")
-                    .and_then(Value::as_str)
-                    .unwrap_or("deliver_failed");
-                return Err(format!("card_deliver_rejected: {err_msg}"));
-            }
-        }
+    if let Some(rej) = check_dingtalk_api_rejection(&text) {
+        return Err(format!("card_create_rejected: {rej}"));
     }
 
     let mut sess = DingTalkAiCardSession {
@@ -1127,6 +1375,7 @@ async fn create_and_deliver_ai_card(
         out_track_id: out_track_id.to_string(),
         uses_flow_status,
         input_started: false,
+        phase: AiCardPhase::Active,
     };
     if uses_flow_status {
         if update_ai_card_flow(http, &sess, "2", initial_md).await.is_ok() {
@@ -1171,9 +1420,10 @@ async fn stream_update_ai_card(
         .send()
         .await
         .map_err(|e| format!("card_stream_http_error: {e}"))?;
-    if !resp.status().is_success() {
-        let code = resp.status().as_u16();
-        let text = resp.text().await.unwrap_or_default();
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let code = status.as_u16();
         let snippet: String = text.trim().chars().take(160).collect();
         tracing::warn!(
             out_track_id = %sess.out_track_id,
@@ -1182,6 +1432,14 @@ async fn stream_update_ai_card(
             "dingtalk_ai_card_stream_update_failed"
         );
         return Err(format!("card_stream_api_{code}: {snippet}"));
+    }
+    if let Some(rej) = check_dingtalk_api_rejection(&text) {
+        tracing::warn!(
+            out_track_id = %sess.out_track_id,
+            rejection = %rej,
+            "dingtalk_ai_card_stream_update_rejected"
+        );
+        return Err(format!("card_stream_rejected: {rej}"));
     }
     Ok(())
 }
@@ -1626,5 +1884,18 @@ mod tests {
         let msg = invalid_err.err().unwrap_or_default();
         assert!(msg.contains("invalid=[bad_u]"));
         assert!(msg.contains("filtered=[muted_u]"));
+    }
+
+    #[test]
+    fn check_dingtalk_api_rejection_catches_business_errors_on_http_200() {
+        assert_eq!(check_dingtalk_api_rejection(r#"{"success":true,"errcode":0}"#), None);
+        assert!(check_dingtalk_api_rejection(r#"{"success":false,"message":"denied"}"#).is_some());
+        assert!(check_dingtalk_api_rejection(r#"{"errcode":40035,"errmsg":"bad param"}"#).is_some());
+        assert!(
+            check_dingtalk_api_rejection(
+                r#"{"result":{"deliverResults":[{"success":false,"errorMsg":"quota"}]}}"#
+            )
+            .is_some()
+        );
     }
 }

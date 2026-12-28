@@ -10,7 +10,8 @@ use serde_json::{Value, json};
 
 use crate::channels::ChannelBidirectionalConfig;
 use crate::channels::inbound::{
-    ChannelReplySink, InboundMessage, InboundReply, deliver_inbound_with_sink,
+    ChannelReplySink, InboundMessage, InboundReply, StreamProgressSnapshot,
+    deliver_inbound_with_sink,
 };
 use crate::media::{MediaRecord, save_media_bytes};
 use crate::state::HubState;
@@ -212,6 +213,9 @@ pub fn handle_feishu_event_webhook(
             reply_to_message_id: message_id,
             tenant_token,
             live_card_message_id: None,
+            live_card_title: "Khora".to_string(),
+            last_snapshot: None,
+            card_sealed: false,
         };
         let _ = deliver_inbound_with_sink(state, inbound_msg, sink).await;
     });
@@ -383,6 +387,9 @@ struct FeishuReplySink {
     reply_to_message_id: String,
     tenant_token: Option<String>,
     live_card_message_id: Option<String>,
+    live_card_title: String,
+    last_snapshot: Option<StreamProgressSnapshot>,
+    card_sealed: bool,
 }
 
 impl ChannelReplySink for FeishuReplySink {
@@ -400,15 +407,16 @@ impl ChannelReplySink for FeishuReplySink {
                 return false;
             };
             let title = format!("Khora - {node_id}");
+            self.live_card_title = title.clone();
             if self.cfg.streaming_enabled {
-                match reply_feishu_interactive_card(
-                    &self.http,
-                    token,
-                    &self.reply_to_message_id,
+                let card_json = build_feishu_process_card_json(
                     &title,
+                    FeishuCardMode::Running,
+                    None,
                     initial_md,
-                )
-                .await
+                );
+                match reply_feishu_card_raw(&self.http, token, &self.reply_to_message_id, &card_json)
+                    .await
                 {
                     Ok(card_msg_id) if !card_msg_id.is_empty() => {
                         self.live_card_message_id = Some(card_msg_id);
@@ -435,14 +443,88 @@ impl ChannelReplySink for FeishuReplySink {
         markdown: &'a str,
     ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
         Box::pin(async move {
-            let (Some(token), Some(card_id)) =
-                (self.tenant_token.as_deref(), self.live_card_message_id.as_deref())
-            else {
+            if self.card_sealed {
+                return false;
+            }
+            let (Some(token), Some(card_id)) = (
+                self.tenant_token.as_deref(),
+                self.live_card_message_id.as_deref(),
+            ) else {
                 return false;
             };
-            patch_feishu_interactive_card(&self.http, token, card_id, "Khora", markdown)
+            let card_json = build_feishu_process_card_json(
+                &self.live_card_title,
+                FeishuCardMode::Running,
+                None,
+                markdown,
+            );
+            patch_feishu_card_raw(&self.http, token, card_id, &card_json)
                 .await
                 .is_ok()
+        })
+    }
+
+    fn on_process_update<'a>(
+        &'a mut self,
+        _seq: u64,
+        snapshot: &'a StreamProgressSnapshot,
+    ) -> Pin<Box<dyn Future<Output = bool> + Send + 'a>> {
+        Box::pin(async move {
+            self.last_snapshot = Some(snapshot.clone());
+            if self.card_sealed {
+                return false;
+            }
+            let (Some(token), Some(card_id)) = (
+                self.tenant_token.as_deref(),
+                self.live_card_message_id.as_deref(),
+            ) else {
+                return false;
+            };
+            let body_md = if snapshot.accumulated.trim().is_empty() {
+                snapshot
+                    .phase_label
+                    .as_deref()
+                    .map(|p| format!("> {p}"))
+                    .unwrap_or_else(|| "> Thinking...".to_string())
+            } else {
+                snapshot.accumulated.trim().to_string()
+            };
+            let card_json = build_feishu_process_card_json(
+                &self.live_card_title,
+                FeishuCardMode::Running,
+                Some(snapshot),
+                &body_md,
+            );
+            patch_feishu_card_raw(&self.http, token, card_id, &card_json)
+                .await
+                .is_ok()
+        })
+    }
+
+    fn on_interaction_handoff<'a>(
+        &'a mut self,
+        notice: &'a str,
+    ) -> Pin<Box<dyn Future<Output = ()> + Send + 'a>> {
+        Box::pin(async move {
+            self.card_sealed = true;
+            if let (Some(token), Some(card_id)) = (
+                self.tenant_token.as_deref(),
+                self.live_card_message_id.take(),
+            ) {
+                let seal_md = if notice.trim().is_empty() {
+                    "Interaction pending below; final answer will arrive in a follow-up message."
+                        .to_string()
+                } else {
+                    notice.trim().to_string()
+                };
+                let card_json = build_feishu_process_card_json(
+                    &self.live_card_title,
+                    FeishuCardMode::Completed,
+                    self.last_snapshot.as_ref(),
+                    &seal_md,
+                );
+                let _ = patch_feishu_card_raw(&self.http, token, &card_id, &card_json).await;
+            }
         })
     }
 
@@ -470,16 +552,23 @@ impl ChannelReplySink for FeishuReplySink {
             let Some(mut token) = self.tenant_token.clone() else {
                 return None;
             };
-            if let Some(card_id) = self.live_card_message_id.take() {
-                if patch_feishu_interactive_card(
-                    &self.http,
-                    &token,
-                    &card_id,
-                    &reply.title,
-                    &reply.markdown,
-                )
-                .await
-                .is_ok()
+            let mode = if reply.is_error() {
+                FeishuCardMode::Failed
+            } else {
+                FeishuCardMode::Completed
+            };
+            let final_card_json = build_feishu_process_card_json(
+                &reply.title,
+                mode,
+                self.last_snapshot.as_ref(),
+                &reply.markdown,
+            );
+            if !self.card_sealed
+                && let Some(card_id) = self.live_card_message_id.take()
+            {
+                if patch_feishu_card_raw(&self.http, &token, &card_id, &final_card_json)
+                    .await
+                    .is_ok()
                 {
                     return Some(card_id);
                 }
@@ -492,26 +581,19 @@ impl ChannelReplySink for FeishuReplySink {
                 {
                     token = fresh.clone();
                     self.tenant_token = Some(fresh);
-                    if patch_feishu_interactive_card(
-                        &self.http,
-                        &token,
-                        &card_id,
-                        &reply.title,
-                        &reply.markdown,
-                    )
-                    .await
-                    .is_ok()
+                    if patch_feishu_card_raw(&self.http, &token, &card_id, &final_card_json)
+                        .await
+                        .is_ok()
                     {
                         return Some(card_id);
                     }
                 }
             }
-            match reply_feishu_interactive_card(
+            match reply_feishu_card_raw(
                 &self.http,
                 &token,
                 &self.reply_to_message_id,
-                &reply.title,
-                &reply.markdown,
+                &final_card_json,
             )
             .await
             {
@@ -612,26 +694,126 @@ async fn download_feishu_media_resource(
     .map_err(|e| format!("media_store_error: {e:?}"))
 }
 
-fn build_feishu_card_json(title: &str, markdown: &str) -> String {
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FeishuCardMode {
+    Running,
+    Completed,
+    Failed,
+}
+
+fn build_collapsible_panel(title: &str, body_md: &str, expanded: bool) -> Value {
     json!({
-        "config": { "wide_screen_mode": true, "update_multi": true },
+        "tag": "collapsible_panel",
+        "expanded": expanded,
         "header": {
-            "template": "blue",
-            "title": { "tag": "plain_text", "content": title }
+            "title": {
+                "tag": "plain_text",
+                "content": title
+            }
         },
         "elements": [
-            { "tag": "markdown", "content": markdown }
+            {
+                "tag": "markdown",
+                "content": body_md
+            }
         ]
+    })
+}
+
+/// Builds a Feishu Card Schema 2.0 payload separating live process traces (Thinking collapsed,
+/// Tools expanded while running; unified collapsed Process Details on completion) from the
+/// clean final answer Markdown (modeled on dsh-im Issue #326).
+fn build_feishu_process_card_json(
+    title: &str,
+    mode: FeishuCardMode,
+    snapshot: Option<&StreamProgressSnapshot>,
+    body_markdown: &str,
+) -> String {
+    let template = match mode {
+        FeishuCardMode::Running => "blue",
+        FeishuCardMode::Completed => "green",
+        FeishuCardMode::Failed => "red",
+    };
+    let mut elements: Vec<Value> = Vec::new();
+
+    match mode {
+        FeishuCardMode::Running => {
+            if let Some(snap) = snapshot {
+                if !snap.thinking_lines.is_empty() {
+                    let md = snap
+                        .thinking_lines
+                        .iter()
+                        .map(|s| format!("- {s}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    elements.push(build_collapsible_panel("Thinking", &md, false));
+                }
+                if !snap.tool_steps.is_empty() {
+                    let md = snap
+                        .tool_steps
+                        .iter()
+                        .map(|s| format!("- {s}"))
+                        .collect::<Vec<_>>()
+                        .join("\n");
+                    elements.push(build_collapsible_panel("Tools", &md, true));
+                }
+            }
+            elements.push(json!({ "tag": "markdown", "content": body_markdown }));
+        }
+        FeishuCardMode::Completed | FeishuCardMode::Failed => {
+            elements.push(json!({ "tag": "markdown", "content": body_markdown }));
+            if let Some(snap) = snapshot {
+                let mut detail_sections: Vec<String> = Vec::new();
+                if !snap.thinking_lines.is_empty() {
+                    detail_sections.push(format!(
+                        "**Thinking**\n{}",
+                        snap.thinking_lines
+                            .iter()
+                            .map(|s| format!("- {s}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ));
+                }
+                if !snap.tool_steps.is_empty() {
+                    detail_sections.push(format!(
+                        "**Tools**\n{}",
+                        snap.tool_steps
+                            .iter()
+                            .map(|s| format!("- {s}"))
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    ));
+                }
+                if !detail_sections.is_empty() {
+                    elements.push(build_collapsible_panel(
+                        "Process Details",
+                        &detail_sections.join("\n\n"),
+                        false,
+                    ));
+                }
+            }
+        }
+    }
+
+    json!({
+        "schema": "2.0",
+        "config": { "wide_screen_mode": true, "update_multi": true },
+        "header": {
+            "template": template,
+            "title": { "tag": "plain_text", "content": title }
+        },
+        "body": {
+            "elements": elements
+        }
     })
     .to_string()
 }
 
-async fn reply_feishu_interactive_card(
+async fn reply_feishu_card_raw(
     http: &reqwest::Client,
     tenant_token: &str,
     message_id: &str,
-    title: &str,
-    markdown: &str,
+    card_json: &str,
 ) -> Result<String, String> {
     let reply_url = format!(
         "https://open.feishu.cn/open-apis/im/v1/messages/{}/reply",
@@ -642,7 +824,7 @@ async fn reply_feishu_interactive_card(
         .bearer_auth(tenant_token)
         .json(&json!({
             "msg_type": "interactive",
-            "content": build_feishu_card_json(title, markdown),
+            "content": card_json,
         }))
         .send()
         .await
@@ -654,7 +836,10 @@ async fn reply_feishu_interactive_card(
     }
     let val = serde_json::from_str::<Value>(&text).unwrap_or(Value::Null);
     if val.get("code").and_then(Value::as_i64).unwrap_or(0) != 0 {
-        return Err(format!("feishu_card_reply_api: {}", text.chars().take(160).collect::<String>()));
+        return Err(format!(
+            "feishu_card_reply_api: {}",
+            text.chars().take(160).collect::<String>()
+        ));
     }
     Ok(val
         .get("data")
@@ -664,12 +849,11 @@ async fn reply_feishu_interactive_card(
         .to_string())
 }
 
-async fn patch_feishu_interactive_card(
+async fn patch_feishu_card_raw(
     http: &reqwest::Client,
     tenant_token: &str,
     card_message_id: &str,
-    title: &str,
-    markdown: &str,
+    card_json: &str,
 ) -> Result<(), String> {
     let url = format!(
         "https://open.feishu.cn/open-apis/im/v1/messages/{}",
@@ -679,13 +863,23 @@ async fn patch_feishu_interactive_card(
         .patch(&url)
         .bearer_auth(tenant_token)
         .json(&json!({
-            "content": build_feishu_card_json(title, markdown),
+            "content": card_json,
         }))
         .send()
         .await
         .map_err(|e| format!("feishu_card_patch_http_error: {e}"))?;
-    if !resp.status().is_success() {
-        return Err(format!("feishu_card_patch_http_{}", resp.status().as_u16()));
+    let status = resp.status();
+    let text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        return Err(format!("feishu_card_patch_http_{}", status.as_u16()));
+    }
+    if let Ok(val) = serde_json::from_str::<Value>(&text)
+        && val.get("code").and_then(Value::as_i64).unwrap_or(0) != 0
+    {
+        return Err(format!(
+            "feishu_card_patch_api: {}",
+            text.chars().take(160).collect::<String>()
+        ));
     }
     Ok(())
 }
@@ -757,5 +951,48 @@ mod tests {
         assert_eq!(post.text, "Bug see screenshot");
         assert_eq!(post.media_items.len(), 1);
         assert_eq!(post.media_items[0].file_key, "img_post_1");
+    }
+
+    #[test]
+    fn feishu_process_card_separates_running_and_completed_collapsible_panels() {
+        let snap = StreamProgressSnapshot {
+            node_id: "n_gemini".to_string(),
+            turn_id: "t_99".to_string(),
+            phase_label: Some("Tool: cargo test".to_string()),
+            thinking_lines: vec!["Analyzing build output".to_string()],
+            tool_steps: vec!["cargo test".to_string()],
+            accumulated: "Working on it".to_string(),
+        };
+
+        let running_raw = build_feishu_process_card_json(
+            "Khora - n_gemini",
+            FeishuCardMode::Running,
+            Some(&snap),
+            "Working on it",
+        );
+        let running: Value = serde_json::from_str(&running_raw).unwrap_or(Value::Null);
+        assert_eq!(running["schema"], "2.0");
+        assert_eq!(running["header"]["template"], "blue");
+        let r_elems = running["body"]["elements"].as_array().cloned().unwrap_or_default();
+        assert_eq!(r_elems.len(), 3);
+        assert_eq!(r_elems[0]["header"]["title"]["content"], "Thinking");
+        assert_eq!(r_elems[0]["expanded"], false);
+        assert_eq!(r_elems[1]["header"]["title"]["content"], "Tools");
+        assert_eq!(r_elems[1]["expanded"], true);
+
+        let done_raw = build_feishu_process_card_json(
+            "Khora - n_gemini",
+            FeishuCardMode::Completed,
+            Some(&snap),
+            "All 25 tests passed.",
+        );
+        let done: Value = serde_json::from_str(&done_raw).unwrap_or(Value::Null);
+        assert_eq!(done["header"]["template"], "green");
+        let d_elems = done["body"]["elements"].as_array().cloned().unwrap_or_default();
+        assert_eq!(d_elems.len(), 2);
+        assert_eq!(d_elems[0]["tag"], "markdown");
+        assert_eq!(d_elems[0]["content"], "All 25 tests passed.");
+        assert_eq!(d_elems[1]["header"]["title"]["content"], "Process Details");
+        assert_eq!(d_elems[1]["expanded"], false);
     }
 }
