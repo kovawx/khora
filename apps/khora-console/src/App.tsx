@@ -230,6 +230,7 @@ import {
   uploadGlbModelToTransport,
 } from './three/glbModelStore';
 import { SpritePackManagerModal } from './components/SpritePackManagerModal';
+import { isLowMemoryMobileBrowser } from './mobileRuntime';
 
 const LS_HUB_URL = 'khora_console_hub_url';
 const LS_TOKEN = 'khora_console_token';
@@ -963,7 +964,9 @@ export default function App() {
   }, [theme]);
 
   // Hydrate user-imported Local Sprite-Sheet Action Packs & External .glb 3D Models from IndexedDB on mount
+  // Skip eager multi-100MB 5K sprite-blob & GLB hydration on mobile/iOS WebKit to avoid Jetsam OOM crash loops.
   useEffect(() => {
+    if (isLowMemoryMobileBrowser()) return;
     let active = true;
     void (async () => {
       const [packs, models] = await Promise.all([listSpritePacks(), listGlbModels()]);
@@ -1361,12 +1364,14 @@ export default function App() {
     async (
       clientOverride?: KhoraRestClient,
       onlyNamespace?: 'world.objects' | 'world.skills' | 'world.artifacts' | 'world.subtask_progress',
+      skipArtifacts = false,
     ) => {
       try {
         const client = clientOverride ?? new KhoraRestClient(hubUrlRef.current, tokenRef.current);
         const wantObjects = !onlyNamespace || onlyNamespace === 'world.objects';
         const wantSkills = !onlyNamespace || onlyNamespace === 'world.skills';
-        const wantArtifacts = !onlyNamespace || onlyNamespace === 'world.artifacts';
+        const wantArtifacts =
+          onlyNamespace === 'world.artifacts' || (!onlyNamespace && !skipArtifacts);
         const wantProgress = !onlyNamespace || onlyNamespace === 'world.subtask_progress';
 
         const [objsRes, skillsRes, artifactsRes, progressRes] = await Promise.allSettled([
@@ -1759,7 +1764,7 @@ export default function App() {
   const [drainingNodeIds, setDrainingNodeIds] = useState<Record<string, boolean>>({});
 
   const refreshDrainingNodes = useCallback(async () => {
-    if (modeRef.current !== 'live') return;
+    if (modeRef.current !== 'live' || !tokenRef.current.trim()) return;
     try {
       const client = new KhoraRestClient(hubUrlRef.current, tokenRef.current);
       const docs = await client.listExtDocs('world.node_drain');
@@ -1776,10 +1781,10 @@ export default function App() {
   }, []);
 
   useEffect(() => {
-    if (mode === 'live') {
+    if (mode === 'live' && liveAuthed) {
       void refreshDrainingNodes();
     }
-  }, [mode, refreshDrainingNodes, usageRefreshSeq]);
+  }, [mode, liveAuthed, refreshDrainingNodes, usageRefreshSeq]);
 
   const handleDrainNode = useCallback(
     async (nodeId: string) => {
@@ -3492,6 +3497,7 @@ export default function App() {
             p.key === SPRITE_PACKS_MANIFEST_KEY
           ) {
             if (
+              !isLowMemoryMobileBrowser() &&
               !p.deleted &&
               p.version > spriteManifestVersionRef.current &&
               modeRef.current === 'live'
@@ -3505,6 +3511,7 @@ export default function App() {
             p.key === GLB_MODELS_MANIFEST_KEY
           ) {
             if (
+              !isLowMemoryMobileBrowser() &&
               !p.deleted &&
               p.version > glbManifestVersionRef.current &&
               modeRef.current === 'live'
@@ -4080,6 +4087,8 @@ export default function App() {
         glbManifestVersionRef.current = 0;
 
         // Load lightweight persisted layout & avatar metadata first (< 4 KB), then connect WS immediately!
+        // Defer multi-MB `world.artifacts` out of initial connect burst to keep mobile auth fast and low-RAM.
+        const isMobileClient = isLowMemoryMobileBrowser();
         const liveTransport = createLiveExtTransport(client);
         await Promise.all([
           reloadShelterFromEngine(normalized, targetToken, false),
@@ -4089,7 +4098,7 @@ export default function App() {
           client.getWorldGuardrails().then((snap) => setWorldGuardrails(snap)).catch(() => {}),
           client.getWorldWebhooks().then((wh) => setWorldWebhooks(wh.webhooks ?? [])).catch(() => {}),
           client.getWorldDigest(24).then((snap) => setWorldDigest(snap)).catch(() => {}),
-          reloadWorldObjectsAndSkills(client),
+          reloadWorldObjectsAndSkills(client, undefined, true),
         ]);
 
         wsRef.current.connect(normalized, targetToken, {
@@ -4105,18 +4114,22 @@ export default function App() {
           onEnvelope: handleIncomingEnvelope,
         });
 
-        // Sync heavy multi-MB sprite packs & 3D GLB assets asynchronously in the background
-        // (active bound packs hydrate progressively first without blocking connect or WS)
-        void syncSpritePacksNow({
-          transport: liveTransport,
-          silent: false,
-          force: true,
-        });
-        void syncGlbModelsNow({
-          transport: liveTransport,
-          silent: false,
-          force: true,
-        });
+        // Sync heavy multi-MB sprite packs, 3D GLB assets & artifacts only on desktop;
+        // mobile browsers use lightweight 512x512 built-in 3-pose rigs & lazy on-demand artifacts
+        // so iOS WebKit never hits Jetsam OOM kills right after authenticating.
+        if (!isMobileClient) {
+          void reloadWorldObjectsAndSkills(client, 'world.artifacts');
+          void syncSpritePacksNow({
+            transport: liveTransport,
+            silent: false,
+            force: true,
+          });
+          void syncGlbModelsNow({
+            transport: liveTransport,
+            silent: false,
+            force: true,
+          });
+        }
 
         setLiveAuthed(true);
         setAuthGateError(null);

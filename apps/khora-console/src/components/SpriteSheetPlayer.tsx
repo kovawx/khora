@@ -1,6 +1,7 @@
 import { memo, useEffect, useRef } from 'react';
 import type { CSSProperties } from 'react';
 import type { SpriteSheetClipMeta } from '../spritePacks';
+import { isLowMemoryMobileBrowser } from '../mobileRuntime';
 
 interface BakedSpriteSheet {
   source: CanvasImageSource;
@@ -9,11 +10,28 @@ interface BakedSpriteSheet {
   close?: () => void;
 }
 
-// Cap baked sprite sheets to <= 1024px on the longest edge so 5120x2880 (59MB RGBA!) sheets
-// shrink to ~1024x576 (~2.3MB) off the main thread via createImageBitmap — crisp at 96-140px
-// on-screen character size while cutting GPU texture bandwidth by ~60%.
-const MAX_BAKED_SHEET_EDGE = 1024;
-const MAX_CACHED_SHEETS = 20;
+// Cap baked sprite sheets to <= 1024px on desktop (512px on mobile) so 5120x5400 (110MB RGBA!)
+// sheets shrink to ~2-4MB off the main thread via createImageBitmap — crisp at 96-140px
+// on-screen character size while cutting GPU/IOSurface memory pressure dramatically.
+function getMaxBakedSheetEdge(): number {
+  return isLowMemoryMobileBrowser() ? 512 : 1024;
+}
+
+function getMaxCachedSheets(): number {
+  return isLowMemoryMobileBrowser() ? 4 : 20;
+}
+
+// Serialize heavy 5K sprite-sheet decodes (concurrency = 1) so multiple actors never allocate
+// multiple 110MB full-resolution RGBA intermediate bitmaps simultaneously.
+let decodeChain: Promise<void> = Promise.resolve();
+function runSerializedDecode<T>(task: () => Promise<T>): Promise<T> {
+  const next = decodeChain.then(task, task);
+  decodeChain = next.then(
+    () => undefined,
+    () => undefined,
+  );
+  return next;
+}
 
 // Module-level LRU cache of decoded & GPU-sized sprite sheets for 0ms instant swaps
 const spriteImageCache = new Map<string, BakedSpriteSheet>();
@@ -34,7 +52,8 @@ function cacheSet(src: string, entry: BakedSpriteSheet): void {
     spriteImageCache.delete(src);
   }
   spriteImageCache.set(src, entry);
-  while (spriteImageCache.size > MAX_CACHED_SHEETS) {
+  const maxCached = getMaxCachedSheets();
+  while (spriteImageCache.size > maxCached) {
     const oldestKey = spriteImageCache.keys().next().value;
     if (!oldestKey) break;
     const evicted = spriteImageCache.get(oldestKey);
@@ -49,7 +68,8 @@ async function bakeSpriteSheetAsync(img: HTMLImageElement): Promise<BakedSpriteS
   const natW = img.naturalWidth || 1;
   const natH = img.naturalHeight || 1;
   const maxEdge = Math.max(natW, natH);
-  const scale = maxEdge > MAX_BAKED_SHEET_EDGE ? MAX_BAKED_SHEET_EDGE / maxEdge : 1;
+  const bakedEdgeLimit = getMaxBakedSheetEdge();
+  const scale = maxEdge > bakedEdgeLimit ? bakedEdgeLimit / maxEdge : 1;
   const targetW = Math.max(1, Math.round(natW * scale));
   const targetH = Math.max(1, Math.round(natH * scale));
 
@@ -104,34 +124,56 @@ function loadSpriteImageAsync(src: string): Promise<BakedSpriteSheet | null> {
   const inflight = spriteLoadingPromises.get(src);
   if (inflight) return inflight;
 
-  const promise = new Promise<BakedSpriteSheet | null>((resolve) => {
-    const img = new Image();
-    img.decoding = 'async';
-    img.onload = () => {
-      const finalize = () => {
-        if (img.naturalWidth > 0) {
-          void bakeSpriteSheetAsync(img).then((baked) => {
-            cacheSet(src, baked);
-            spriteLoadingPromises.delete(src);
-            resolve(baked);
-          });
-        } else {
+  const promise = runSerializedDecode(
+    () =>
+      new Promise<BakedSpriteSheet | null>((resolve) => {
+        const img = new Image();
+        img.decoding = 'async';
+        const releaseTempImg = (baked: BakedSpriteSheet | null) => {
+          // Detach full-resolution HTMLImageElement unless it is directly returned as fallback
+          if (!baked || baked.source !== img) {
+            img.onload = null;
+            img.onerror = null;
+            try {
+              img.src = '';
+            } catch {}
+          }
+        };
+        img.onload = () => {
+          const finalize = () => {
+            if (img.naturalWidth > 0) {
+              void bakeSpriteSheetAsync(img)
+                .then((baked) => {
+                  releaseTempImg(baked);
+                  cacheSet(src, baked);
+                  spriteLoadingPromises.delete(src);
+                  resolve(baked);
+                })
+                .catch(() => {
+                  releaseTempImg(null);
+                  spriteLoadingPromises.delete(src);
+                  resolve(null);
+                });
+            } else {
+              releaseTempImg(null);
+              spriteLoadingPromises.delete(src);
+              resolve(null);
+            }
+          };
+          if (typeof img.decode === 'function') {
+            img.decode().catch(() => {}).finally(finalize);
+          } else {
+            finalize();
+          }
+        };
+        img.onerror = () => {
+          releaseTempImg(null);
           spriteLoadingPromises.delete(src);
           resolve(null);
-        }
-      };
-      if (typeof img.decode === 'function') {
-        img.decode().catch(() => {}).finally(finalize);
-      } else {
-        finalize();
-      }
-    };
-    img.onerror = () => {
-      spriteLoadingPromises.delete(src);
-      resolve(null);
-    };
-    img.src = src;
-  });
+        };
+        img.src = src;
+      }),
+  );
 
   spriteLoadingPromises.set(src, promise);
   return promise;
@@ -139,7 +181,7 @@ function loadSpriteImageAsync(src: string): Promise<BakedSpriteSheet | null> {
 
 /** Warm up a single sprite-sheet URL in background (load + async decode + bake) without blocking UI. */
 export function preloadSpriteImage(src: string): void {
-  if (!src) return;
+  if (!src || isLowMemoryMobileBrowser()) return;
   if (cacheGet(src)) return;
   if (spriteLoadingPromises.has(src)) return;
   void loadSpriteImageAsync(src);
@@ -151,6 +193,9 @@ export function preloadSpriteImage(src: string): void {
  * and subsequent action switches are 0ms instant without saturating VRAM.
  */
 export function preloadSpriteUrls(urls: string[], staggerMs = 240): () => void {
+  if (isLowMemoryMobileBrowser()) {
+    return () => {};
+  }
   const uniquePending: string[] = [];
   const seen = new Set<string>();
   for (const url of urls) {

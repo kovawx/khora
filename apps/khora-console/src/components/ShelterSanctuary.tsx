@@ -24,6 +24,10 @@ import {
   resolveAvatarSelection,
 } from '../avatarPresets';
 import {
+  inferBuiltInPresetIdForFallback,
+  isLowMemoryMobileBrowser,
+} from '../mobileRuntime';
+import {
   resolvePackClipVariant,
   type SpriteActionPack,
   type SpriteActionSlot,
@@ -3639,18 +3643,32 @@ export function ShelterSanctuary({
                 avatarBindings[node.node_id]?.display_name ||
                 profile.shortName ||
                 node.node_id;
-              const preset = getAvatarPresetById(selection.presetId);
+              const mobileLightweightMode = isLowMemoryMobileBrowser();
+              const mobileFallbackPresetId = mobileLightweightMode
+                ? inferBuiltInPresetIdForFallback(
+                    selection.presetId,
+                    selection.spritePackId,
+                    node.node_id,
+                  )
+                : null;
+              const effectivePresetId = mobileFallbackPresetId ?? selection.presetId;
+              const effectiveIsBuiltIn = Boolean(mobileFallbackPresetId) || selection.isBuiltIn;
+              const preset = getAvatarPresetById(effectivePresetId);
               const accent = preset?.accent || profile.accentColor || '#0284C7';
               const autoPackId =
-                selection.isBuiltIn && selection.presetId && selection.presetId !== 'none'
+                !mobileLightweightMode &&
+                selection.isBuiltIn &&
+                selection.presetId &&
+                selection.presetId !== 'none'
                   ? `sp_aigengtu_${selection.presetId}`
                   : null;
-              const spritePack =
-                (selection.spritePackId
-                  ? spritePacks.find((p) => p.id === selection.spritePackId)
-                  : null) ??
-                (autoPackId ? spritePacks.find((p) => p.id === autoPackId) : null) ??
-                null;
+              const spritePack = mobileLightweightMode
+                ? null
+                : (selection.spritePackId
+                    ? spritePacks.find((p) => p.id === selection.spritePackId)
+                    : null) ??
+                  (autoPackId ? spritePacks.find((p) => p.id === autoPackId) : null) ??
+                  null;
 
               const motionDisp = motionDisplayMap[node.node_id] ?? {
                 facing: assigned.facing,
@@ -3808,8 +3826,8 @@ export function ShelterSanctuary({
                     nodeId={node.node_id}
                     displayName={displayName}
                     accent={accent}
-                    presetId={selection.presetId}
-                    isBuiltIn={selection.isBuiltIn}
+                    presetId={effectivePresetId}
+                    isBuiltIn={effectiveIsBuiltIn}
                     customUrl={selection.customUrl}
                     spritePack={spritePack}
                     spriteClipUrls={spriteClipUrls}

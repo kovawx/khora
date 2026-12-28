@@ -11,6 +11,7 @@ import {
   type SpriteActionSlot,
 } from '../spritePacks';
 import { SpriteSheetPlayer, preloadSpriteUrls } from './SpriteSheetPlayer';
+import { isLowMemoryMobileBrowser } from '../mobileRuntime';
 import './ShelterActor.css';
 
 export interface ShelterActorProps {
@@ -397,9 +398,10 @@ export const ShelterActor = memo(function ShelterActor({
     setCustomImgFailed(false);
   }, [customUrl]);
 
-  // Lazily warm up ONLY the 6 core primary action slots (0th variant) so VRAM stays light (~30MB/actor instead of 2GB!)
+  // Lazily warm up ONLY the 6 core primary action slots (0th variant) on desktop so VRAM stays light.
+  // Skip background preloading completely on mobile/iOS WebKit to prevent Jetsam OOM kills.
   useEffect(() => {
-    if (!spritePack) return;
+    if (!spritePack || isLowMemoryMobileBrowser()) return;
     const coreSlots: SpriteActionSlot[] = ['idle', 'walking', 'working', 'thinking', 'click', 'sleeping'];
     const urls: string[] = [];
     for (const slot of coreSlots) {
