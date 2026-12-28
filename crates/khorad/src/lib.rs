@@ -163,6 +163,14 @@ pub fn build_router(state: Arc<HubState>) -> Router {
             post(accept_subtask_override_handler),
         )
         .route(
+            "/v1/subtasks/{subtask_id}/continue",
+            post(continue_subtask_decision_handler),
+        )
+        .route(
+            "/v1/subtasks/{subtask_id}/drop",
+            post(drop_subtask_decision_handler),
+        )
+        .route(
             "/v1/subtasks/{subtask_id}/resume",
             post(resume_subtask_handler),
         )
@@ -4511,6 +4519,85 @@ async fn accept_subtask_override_handler(
         .engine()
         .accept_subtask_override(&subtask_id, req.note, state.now_ts())
         .map_err(|code| DaemonError::new(code, "subtask_accept"))?;
+    let dispatched = dispatches.len();
+    for inst in dispatches {
+        let _ = state.send_dispatch(&inst);
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "subtask": subtask,
+        "dispatched": dispatched,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ContinueSubtaskBody {
+    #[serde(default)]
+    extra_rounds: Option<u8>,
+    #[serde(default)]
+    directive: Option<String>,
+}
+
+async fn continue_subtask_decision_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(subtask_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "subtask_continue_auth"))?;
+    let req: ContinueSubtaskBody = if body.is_empty() {
+        ContinueSubtaskBody::default()
+    } else {
+        parse_json_body(&body, "subtask_continue_body")?
+    };
+    let (subtask, dispatches) = state
+        .engine()
+        .continue_subtask_decision(
+            &subtask_id,
+            req.extra_rounds.unwrap_or(2),
+            req.directive,
+            state.now_ts(),
+        )
+        .map_err(|code| DaemonError::new(code, "subtask_continue"))?;
+    let dispatched = dispatches.len();
+    for inst in dispatches {
+        let _ = state.send_dispatch(&inst);
+    }
+    Ok(Json(json!({
+        "ok": true,
+        "subtask": subtask,
+        "dispatched": dispatched,
+    })))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct DropSubtaskBody {
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+async fn drop_subtask_decision_handler(
+    State(state): State<Arc<HubState>>,
+    headers: HeaderMap,
+    Path(subtask_id): Path<String>,
+    body: Bytes,
+) -> Result<Json<Value>, DaemonError> {
+    state
+        .tokens()
+        .authorize(&headers, &[TokenRole::Admin])
+        .map_err(|code| DaemonError::new(code, "subtask_drop_auth"))?;
+    let req: DropSubtaskBody = if body.is_empty() {
+        DropSubtaskBody::default()
+    } else {
+        parse_json_body(&body, "subtask_drop_body")?
+    };
+    let (subtask, dispatches) = state
+        .engine()
+        .drop_subtask_decision(&subtask_id, req.reason, state.now_ts())
+        .map_err(|code| DaemonError::new(code, "subtask_drop"))?;
     let dispatched = dispatches.len();
     for inst in dispatches {
         let _ = state.send_dispatch(&inst);

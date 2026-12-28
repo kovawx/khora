@@ -283,6 +283,9 @@ pub enum SubtaskStatus {
     /// (such as CI builds, remote compilation, or an external callback) so the node
     /// releases its scheduling slot until `wait_until_ts` or an explicit resume.
     Waiting = 6,
+    /// Paused at a peer-review round checkpoint awaiting human decision (continue with extra
+    /// rounds + optional directive, accept as Done, or drop as Failed). Distinct from `Failed (5)`.
+    NeedsDecision = 7,
 }
 
 impl TryFrom<u8> for SubtaskStatus {
@@ -297,6 +300,7 @@ impl TryFrom<u8> for SubtaskStatus {
             4 => Ok(Self::Done),
             5 => Ok(Self::Failed),
             6 => Ok(Self::Waiting),
+            7 => Ok(Self::NeedsDecision),
             _ => Err(ErrCode::InvalidPayload),
         }
     }

@@ -1339,6 +1339,7 @@ impl HubState {
                 khora_proto::SubtaskStatus::Done => "done",
                 khora_proto::SubtaskStatus::Failed => "failed",
                 khora_proto::SubtaskStatus::Waiting => "waiting",
+                khora_proto::SubtaskStatus::NeedsDecision => "needs_decision",
             };
             let owner = st.owner_node_id.as_deref().unwrap_or("unassigned");
             let raw_note = st

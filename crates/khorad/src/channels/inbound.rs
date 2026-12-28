@@ -505,7 +505,19 @@ pub enum BotCommand {
     },
     Undrain(Option<String>),
     RetrySubtask(Option<String>),
-    AcceptSubtask(Option<String>),
+    ContinueSubtask {
+        subtask_id: Option<String>,
+        extra_rounds: u8,
+        directive: Option<String>,
+    },
+    DropSubtask {
+        subtask_id: Option<String>,
+        reason: Option<String>,
+    },
+    AcceptSubtask {
+        subtask_id: Option<String>,
+        note: Option<String>,
+    },
     Approve {
         approval_id: Option<String>,
         decision: ApprovalDecision,
@@ -632,6 +644,86 @@ pub fn parse_bot_command(raw: &str) -> BotCommand {
                 };
                 BotCommand::Undrain(nid)
             }
+            "continue" | "cont" => {
+                let mut tokens = arg.splitn(3, char::is_whitespace);
+                let first = tokens.next().map(str::trim).filter(|s| !s.is_empty());
+                let second = tokens.next().map(str::trim).filter(|s| !s.is_empty());
+                let third = tokens.next().map(str::trim).filter(|s| !s.is_empty());
+                match first {
+                    None => BotCommand::ContinueSubtask {
+                        subtask_id: None,
+                        extra_rounds: 2,
+                        directive: None,
+                    },
+                    Some(tok) if tok.trim_start_matches('+').parse::<u8>().is_ok() => {
+                        let rounds = tok
+                            .trim_start_matches('+')
+                            .parse::<u8>()
+                            .unwrap_or(2)
+                            .clamp(1, 10);
+                        let dir = match (second, third) {
+                            (Some(b), Some(c)) => Some(format!("{b} {c}")),
+                            (Some(b), None) => Some(b.to_string()),
+                            _ => None,
+                        };
+                        BotCommand::ContinueSubtask {
+                            subtask_id: None,
+                            extra_rounds: rounds,
+                            directive: dir,
+                        }
+                    }
+                    Some(tok) if tok.starts_with("st_") || tok.contains('-') => {
+                        if let Some(sec) = second
+                            && let Ok(rounds) = sec.trim_start_matches('+').parse::<u8>()
+                        {
+                            BotCommand::ContinueSubtask {
+                                subtask_id: Some(tok.to_string()),
+                                extra_rounds: rounds.clamp(1, 10),
+                                directive: third.map(str::to_string),
+                            }
+                        } else {
+                            let dir = match (second, third) {
+                                (Some(b), Some(c)) => Some(format!("{b} {c}")),
+                                (Some(b), None) => Some(b.to_string()),
+                                _ => None,
+                            };
+                            BotCommand::ContinueSubtask {
+                                subtask_id: Some(tok.to_string()),
+                                extra_rounds: 2,
+                                directive: dir,
+                            }
+                        }
+                    }
+                    Some(_) => BotCommand::ContinueSubtask {
+                        subtask_id: None,
+                        extra_rounds: 2,
+                        directive: Some(arg.to_string()),
+                    },
+                }
+            }
+            "drop" => {
+                if arg.is_empty() {
+                    BotCommand::DropSubtask {
+                        subtask_id: None,
+                        reason: None,
+                    }
+                } else {
+                    let mut parts = arg.splitn(2, char::is_whitespace);
+                    let first = parts.next().unwrap_or("").trim();
+                    let rest = parts.next().map(str::trim).filter(|s| !s.is_empty());
+                    if first.starts_with("st_") || first.contains('-') {
+                        BotCommand::DropSubtask {
+                            subtask_id: Some(first.to_string()),
+                            reason: rest.map(str::to_string),
+                        }
+                    } else {
+                        BotCommand::DropSubtask {
+                            subtask_id: None,
+                            reason: Some(arg.to_string()),
+                        }
+                    }
+                }
+            }
             "retry" => {
                 let sid = if arg.is_empty() {
                     None
@@ -641,12 +733,27 @@ pub fn parse_bot_command(raw: &str) -> BotCommand {
                 BotCommand::RetrySubtask(sid)
             }
             "accept" => {
-                let sid = if arg.is_empty() {
-                    None
+                if arg.is_empty() {
+                    BotCommand::AcceptSubtask {
+                        subtask_id: None,
+                        note: None,
+                    }
                 } else {
-                    Some(arg.to_string())
-                };
-                BotCommand::AcceptSubtask(sid)
+                    let mut parts = arg.splitn(2, char::is_whitespace);
+                    let first = parts.next().unwrap_or("").trim();
+                    let rest = parts.next().map(str::trim).filter(|s| !s.is_empty());
+                    if first.starts_with("st_") || first.contains('-') {
+                        BotCommand::AcceptSubtask {
+                            subtask_id: Some(first.to_string()),
+                            note: rest.map(str::to_string),
+                        }
+                    } else {
+                        BotCommand::AcceptSubtask {
+                            subtask_id: None,
+                            note: Some(arg.to_string()),
+                        }
+                    }
+                }
             }
             "approve" | "allow" | "deny" => {
                 let mut tokens = arg.split_whitespace();
@@ -921,7 +1028,9 @@ pub async fn execute_inbound_message_with_progress(
                 "- `/wake [node]` — Wake sleeping agent(s) and advance boards",
                 "- `/drain <node> [reason]` | `/undrain <node>` — Gracefully hand off work before a node goes offline (aliases: `/offwork`, `/handover`, `/rejoin`)",
                 "- `/recover [node]` — Recover stalled/blocked node (auto-fills from quoted alert)",
-                "- `/retry [subtask_id]` | `/accept [subtask_id]` — Unblock a failed subtask (auto-fills from quoted alert)",
+                "- `/continue [rounds] [directive]` — Resume a review-paused subtask (+2 rounds by default) with an optional 1-line tie-breaker directive",
+                "- `/accept [note]` | `/drop [reason]` — Approve or stop a review-paused/blocked subtask (auto-resolves active NeedsDecision subtask)",
+                "- `/retry [subtask_id]` — Re-queue a failed subtask",
                 "- `/approve [id] [once|space|deny]` | `/deny [id]` — Resolve pending approval",
                 "- `/goal [objective]` | `/followup [note]` — Turn quoted alert or text into a tracked Goal immediately",
                 "- `@<node> <message>` / `/<node> <message>` or quote any alert/reply to follow up directly",
@@ -1423,22 +1532,113 @@ pub async fn execute_inbound_message_with_progress(
                 turn_id: None,
             }
         }
+        BotCommand::ContinueSubtask {
+            subtask_id,
+            extra_rounds,
+            directive,
+        } => {
+            let resolved = subtask_id
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| quoted_for_cmd.as_ref().and_then(|e| e.subtask_id.clone()))
+                .or_else(|| {
+                    state
+                        .engine()
+                        .list_subtasks_needing_decision()
+                        .ok()
+                        .and_then(|list| list.into_iter().next().map(|s| s.subtask_id))
+                });
+            let text = match resolved {
+                Some(st_id) => match state.engine().continue_subtask_decision(
+                    &st_id,
+                    extra_rounds,
+                    directive.clone(),
+                    now_ts,
+                ) {
+                    Ok((st, dispatches)) => {
+                        let dispatched = dispatches.len();
+                        state.forward_handoffs(&dispatches);
+                        let dir_note = directive
+                            .as_deref()
+                            .map(|d| format!(" with directive: \"{d}\""))
+                            .unwrap_or_default();
+                        format!(
+                            "Granted +{extra_rounds} review round(s) to **`{}`** (now `{}/{}`){dir_note}; re-queued & dispatched `{dispatched}` turn(s).",
+                            st.subtask_id, st.review_rounds, st.max_review_rounds
+                        )
+                    }
+                    Err(e) => format!("Continue failed for subtask `{st_id}`: `{e:?}`"),
+                },
+                None => "No review-paused subtask found. Specify `/continue <subtask_id> [rounds] [directive]` or quote a Decision Brief.".to_string(),
+            };
+            InboundReply {
+                title: "Khora Continue Decision".to_string(),
+                markdown: text,
+                command_kind: "continue_subtask".to_string(),
+                authorized: true,
+                node_id: None,
+                turn_id: None,
+            }
+        }
+        BotCommand::DropSubtask { subtask_id, reason } => {
+            let resolved = subtask_id
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| quoted_for_cmd.as_ref().and_then(|e| e.subtask_id.clone()))
+                .or_else(|| {
+                    state
+                        .engine()
+                        .list_subtasks_needing_decision()
+                        .ok()
+                        .and_then(|list| list.into_iter().next().map(|s| s.subtask_id))
+                });
+            let text = match resolved {
+                Some(st_id) => match state.engine().drop_subtask_decision(
+                    &st_id,
+                    reason.or_else(|| Some(format!("Stopped via IM ({actor_id})"))),
+                    now_ts,
+                ) {
+                    Ok((st, dispatches)) => {
+                        state.forward_handoffs(&dispatches);
+                        format!(
+                            "Stopped subtask **`{}`** (goal `{}`) and marked it Failed as requested.",
+                            st.subtask_id, st.goal_id
+                        )
+                    }
+                    Err(e) => format!("Drop failed for subtask `{st_id}`: `{e:?}`"),
+                },
+                None => "No review-paused subtask found. Specify `/drop <subtask_id> [reason]`.".to_string(),
+            };
+            InboundReply {
+                title: "Khora Drop Decision".to_string(),
+                markdown: text,
+                command_kind: "drop_subtask".to_string(),
+                authorized: true,
+                node_id: None,
+                turn_id: None,
+            }
+        }
         BotCommand::RetrySubtask(maybe_subtask_id) => {
             let resolved = maybe_subtask_id
                 .filter(|s| !s.trim().is_empty())
-                .or_else(|| quoted_for_cmd.as_ref().and_then(|e| e.subtask_id.clone()));
+                .or_else(|| quoted_for_cmd.as_ref().and_then(|e| e.subtask_id.clone()))
+                .or_else(|| {
+                    state
+                        .engine()
+                        .list_subtasks_needing_decision()
+                        .ok()
+                        .and_then(|list| list.into_iter().next().map(|s| s.subtask_id))
+                });
             let text = match resolved {
                 Some(st_id) => match state.engine().retry_failed_subtask(
                     &st_id,
-                    1,
-                    Some(format!("Retried via IM channel command ({actor_id})")),
+                    2,
+                    Some(format!("Resumed via IM channel command ({actor_id})")),
                     now_ts,
                 ) {
                     Ok((st, dispatches)) => {
                         let dispatched = dispatches.len();
                         state.forward_handoffs(&dispatches);
                         format!(
-                            "Re-queued subtask `{}` (goal `{}`); dispatched `{dispatched}` turn(s).",
+                            "Resumed subtask `{}` (goal `{}`); dispatched `{dispatched}` turn(s).",
                             st.subtask_id, st.goal_id
                         )
                     }
@@ -1455,27 +1655,34 @@ pub async fn execute_inbound_message_with_progress(
                 turn_id: None,
             }
         }
-        BotCommand::AcceptSubtask(maybe_subtask_id) => {
-            let resolved = maybe_subtask_id
+        BotCommand::AcceptSubtask { subtask_id, note } => {
+            let resolved = subtask_id
                 .filter(|s| !s.trim().is_empty())
-                .or_else(|| quoted_for_cmd.as_ref().and_then(|e| e.subtask_id.clone()));
+                .or_else(|| quoted_for_cmd.as_ref().and_then(|e| e.subtask_id.clone()))
+                .or_else(|| {
+                    state
+                        .engine()
+                        .list_subtasks_needing_decision()
+                        .ok()
+                        .and_then(|list| list.into_iter().next().map(|s| s.subtask_id))
+                });
             let text = match resolved {
                 Some(st_id) => match state.engine().accept_subtask_override(
                     &st_id,
-                    Some(format!("Accepted via IM channel command ({actor_id})")),
+                    note.or_else(|| Some(format!("Accepted via IM channel command ({actor_id})"))),
                     now_ts,
                 ) {
                     Ok((st, dispatches)) => {
                         let dispatched = dispatches.len();
                         state.forward_handoffs(&dispatches);
                         format!(
-                            "Accepted subtask `{}` (goal `{}`); unblocked & dispatched `{dispatched}` downstream turn(s).",
+                            "Accepted subtask **`{}`** as Done (goal `{}`, remaining remarks archived as follow-ups); unblocked & dispatched `{dispatched}` downstream turn(s).",
                             st.subtask_id, st.goal_id
                         )
                     }
                     Err(e) => format!("Accept override failed for subtask `{st_id}`: `{e:?}`"),
                 },
-                None => "Specify a subtask (`/accept <subtask_id>`) or quote a blocked-subtask alert.".to_string(),
+                None => "Specify a subtask (`/accept <subtask_id>`) or quote a Decision Brief.".to_string(),
             };
             InboundReply {
                 title: "Khora Accept".to_string(),
@@ -3095,6 +3302,21 @@ fn build_channel_menu_markdown(
             lines.push(format!("- `{}` — {st} ({model}) · `/use {}`", n.node_id, n.node_id));
         }
     }
+    if let Ok(pending_decisions) = state.engine().list_subtasks_needing_decision()
+        && !pending_decisions.is_empty()
+    {
+        lines.push(String::new());
+        lines.push(format!(
+            "**Pending Review Decisions ({})**",
+            pending_decisions.len()
+        ));
+        for st in pending_decisions.iter().take(3) {
+            lines.push(format!(
+                "- `{}` (R{}/{}) · `/continue 2 [directive]` | `/accept` | `/drop`",
+                st.subtask_id, st.review_rounds, st.max_review_rounds
+            ));
+        }
+    }
     lines.push(String::new());
     lines.push("**Quick Actions**".to_string());
     lines.push("- `/new` — Fresh session (clear thread + reset agent context)".to_string());
@@ -3298,7 +3520,36 @@ mod tests {
             BotCommand::Undrain(Some("codex".to_string()))
         );
         assert_eq!(parse_bot_command("/retry"), BotCommand::RetrySubtask(None));
-        assert_eq!(parse_bot_command("/accept st_1"), BotCommand::AcceptSubtask(Some("st_1".to_string())));
+        assert_eq!(
+            parse_bot_command("/continue"),
+            BotCommand::ContinueSubtask {
+                subtask_id: None,
+                extra_rounds: 2,
+                directive: None,
+            }
+        );
+        assert_eq!(
+            parse_bot_command("/continue 3 focus on core tests only"),
+            BotCommand::ContinueSubtask {
+                subtask_id: None,
+                extra_rounds: 3,
+                directive: Some("focus on core tests only".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_bot_command("/drop no longer needed"),
+            BotCommand::DropSubtask {
+                subtask_id: None,
+                reason: Some("no longer needed".to_string()),
+            }
+        );
+        assert_eq!(
+            parse_bot_command("/accept st_1"),
+            BotCommand::AcceptSubtask {
+                subtask_id: Some("st_1".to_string()),
+                note: None,
+            }
+        );
         assert_eq!(parse_bot_command("/followup"), BotCommand::CreateGoal(String::new()));
         assert_eq!(
             parse_bot_command("/approve ap_1 space"),

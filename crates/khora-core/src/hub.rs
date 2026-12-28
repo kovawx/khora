@@ -25,13 +25,14 @@ use khora_proto::{
     NodeMetaPatchPayload, NodePricing, NodeRecordsResponse, OffboardReqPayload, OffboardResPayload,
     OpCode, PatchScheduledTaskBody, PersonaSyncReq, PersonaSyncRes, PhaseCode, ProposalStatus,
     ProvisionNodeRequest, ReasonCode, ReasoningEffort, RecalledCardSlice, RegisterPayload,
-    RelationImpression, RelationUpsertBody, ScheduledTask, SecurityPolicy, SecurityTier, Space,
-    SpaceType, StateChangePayload, StreamEventKind, SubtaskRecord, SubtaskStatus, SyncMode,
-    SyncResolution, TokenRole, ToolExecReqPayload, ToolExecResPayload, ToolMountReqPayload,
-    ToolMountResPayload, TurnChunkPayload, TurnDispatchPayload, TurnDonePayload, TurnInputRef,
-    TurnStreamPayload, UsageStats, WelcomePayload, WorldStimulusBroadcastPayload,
-    WorldStimulusRequest, WorldStimulusResponse, compute_core_payload_hash,
-    compute_stable_hash_hex, default_goal_max_retries,
+    RelationImpression, RelationUpsertBody, ReviewRoundRecord, ScheduledTask, SecurityPolicy,
+    SecurityTier, Space, SpaceType, StateChangePayload, StreamEventKind, SubtaskRecord,
+    SubtaskStatus, SyncMode, SyncResolution, TokenRole, ToolExecReqPayload, ToolExecResPayload,
+    ToolMountReqPayload, ToolMountResPayload, TurnChunkPayload, TurnDispatchPayload,
+    TurnDonePayload, TurnInputRef, TurnStreamPayload, UsageStats, WelcomePayload,
+    WorldStimulusBroadcastPayload, WorldStimulusRequest, WorldStimulusResponse,
+    compute_core_payload_hash, compute_stable_hash_hex, default_goal_max_retries,
+    default_subtask_max_review_rounds,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -99,6 +100,184 @@ pub const WORLD_GOAL_BUDGETS_EXT_NS: &str = "world.goal_budgets";
 
 /// Engine-owned external document namespace for non-blocking follow-up items filed during conditional verification.
 pub const WORLD_FOLLOWUPS_EXT_NS: &str = "world.followups";
+/// Engine-owned external document namespace persisting per-subtask peer-review revision ledgers,
+/// human tie-breaker directives, and structured decision briefs.
+pub const WORLD_SUBTASK_REVIEWS_EXT_NS: &str = "world.subtask_reviews";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SubtaskReviewState {
+    #[serde(default)]
+    review_rounds: u8,
+    #[serde(default = "default_subtask_max_review_rounds")]
+    max_review_rounds: u8,
+    #[serde(default)]
+    review_history: Vec<ReviewRoundRecord>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    human_directive: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    decision_brief: Option<String>,
+}
+
+impl Default for SubtaskReviewState {
+    fn default() -> Self {
+        Self {
+            review_rounds: 0,
+            max_review_rounds: default_subtask_max_review_rounds(),
+            review_history: Vec::new(),
+            human_directive: None,
+            decision_brief: None,
+        }
+    }
+}
+
+fn compact_brief_text(raw: &str, max_chars: usize) -> String {
+    let cleaned = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for (idx, ch) in cleaned.chars().enumerate() {
+        if idx >= max_chars {
+            out.push_str("...");
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn review_feedback_overlap_ratio(prev: &str, curr: &str) -> f64 {
+    let tok = |s: &str| -> HashSet<String> {
+        s.to_ascii_lowercase()
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .filter(|w| w.chars().count() >= 2)
+            .map(str::to_string)
+            .collect()
+    };
+    let a = tok(prev);
+    let b = tok(curr);
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let inter = a.intersection(&b).count() as f64;
+    let union = a.union(&b).count() as f64;
+    if union <= 0.0 { 0.0 } else { inter / union }
+}
+
+/// Builds a complete, structured human-readable Decision Brief when peer review reaches its
+/// automatic round checkpoint (`SubtaskStatus::NeedsDecision`), returning `(brief_markdown, signal)`.
+fn build_review_decision_brief(
+    goal: Option<&GoalRecord>,
+    st: &SubtaskRecord,
+    review: &SubtaskReviewState,
+) -> (String, &'static str) {
+    let owner = st.owner_node_id.as_deref().unwrap_or("unassigned");
+    let verifier = review
+        .review_history
+        .last()
+        .map(|r| r.verifier_node_id.as_str())
+        .or(st.verifier_node_id.as_deref())
+        .unwrap_or("verifier");
+
+    let (signal, recommendation) = if review.review_history.len() >= 2 {
+        let prev = &review.review_history[review.review_history.len() - 2];
+        let curr = &review.review_history[review.review_history.len() - 1];
+        let overlap = review_feedback_overlap_ratio(&prev.feedback, &curr.feedback);
+        if overlap >= 0.45 {
+            (
+                "possible_deadlock",
+                "Possible deadlock (similar objection repeated across rounds): recommend giving a 1-line tie-breaker via `/continue 2 <directive>`, or `/accept` if the remaining objection is non-blocking.",
+            )
+        } else {
+            (
+                "converging",
+                "Active convergence (each round addressed prior defects and surfaced new concrete findings): recommend `/continue 2` to let them finish cleanly.",
+            )
+        }
+    } else {
+        (
+            "checkpoint",
+            "Review checkpoint reached: inspect the objection below and reply `/continue 2 [directive]`, `/accept`, or `/drop`.",
+        )
+    };
+
+    let mut lines: Vec<String> = Vec::new();
+    lines.push(format!(
+        "### Review Checkpoint — Human Decision Needed (`{}`)",
+        st.subtask_id
+    ));
+    if let Some(g) = goal {
+        lines.push(format!(
+            "- **Goal**: `{}` — {}",
+            g.goal_id,
+            compact_brief_text(&g.objective, 140)
+        ));
+    }
+    lines.push(format!(
+        "- **Subtask**: {}",
+        compact_brief_text(&st.content, 180)
+    ));
+    lines.push(format!(
+        "- **Review Rounds**: `{}/{}` (Owner: `{owner}` · Verifier: `{verifier}` · NOT marked Failed)",
+        review.review_rounds, review.max_review_rounds
+    ));
+
+    if !review.review_history.is_empty() {
+        lines.push(String::new());
+        lines.push("**Round-by-Round Progression**".to_string());
+        for rec in &review.review_history {
+            let verdict = if rec.approved { "Approved" } else { "Revision Requested" };
+            let owner_note = rec
+                .owner_summary
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(|s| format!("Owner: {} | ", compact_brief_text(s, 110)))
+                .unwrap_or_default();
+            lines.push(format!(
+                "- **R{}** ({}, {}): {}{}",
+                rec.round,
+                rec.verifier_node_id,
+                verdict,
+                owner_note,
+                compact_brief_text(&rec.feedback, 180)
+            ));
+        }
+    }
+
+    lines.push(String::new());
+    lines.push("**Current Disagreement**".to_string());
+    if let Some(ref summary) = st.result_summary
+        && !summary.trim().is_empty()
+    {
+        lines.push(format!(
+            "- **Latest Delivery (`{owner}`)**: {}",
+            compact_brief_text(summary, 360)
+        ));
+    }
+    if let Some(last) = review.review_history.last() {
+        lines.push(format!(
+            "- **Latest Objection (`{verifier}`)**: {}",
+            compact_brief_text(&last.feedback, 520)
+        ));
+    }
+
+    lines.push(String::new());
+    lines.push(format!("**Diagnosis & Recommendation**: {recommendation}"));
+    lines.push(String::new());
+    lines.push("**Reply Directly in IM (no Console needed)**".to_string());
+    lines.push(
+        "- `/continue [rounds] [directive]` — Grant +2 review rounds & inject your tie-breaker guidance"
+            .to_string(),
+    );
+    lines.push(
+        "- `/accept [note]` — Approve as Done & archive remaining remarks as follow-ups".to_string(),
+    );
+    lines.push("- `/drop [reason]` — Stop this subtask & mark Failed".to_string());
+    lines.push(
+        "- Or quote this card and ask any plain question (e.g. \"Explain in plain terms why verifier blocked this?\")"
+            .to_string(),
+    );
+
+    (lines.join("\n"), signal)
+}
 
 /// Non-blocking follow-up item recorded when a verifier approves a milestone with edge-case follow-ups
 /// (or when System One adjudicates a Round 2+ re-verification impasse so main-path delivery never deadlocks).
@@ -3051,9 +3230,15 @@ impl HubEngine {
 
     /// Fetches a single [`GoalRecord`] along with its ordered [`SubtaskRecord`] DAG.
     pub fn get_goal_with_subtasks(&self, goal_id: &str) -> Result<GoalWithSubtasks, ErrCode> {
-        let store = self.lock_memory()?;
-        let goal = store.get_goal(goal_id)?.ok_or(ErrCode::InvalidPayload)?;
-        let subtasks = store.list_subtasks_for_goal(goal_id)?;
+        let (goal, mut subtasks) = {
+            let store = self.lock_memory()?;
+            let goal = store.get_goal(goal_id)?.ok_or(ErrCode::InvalidPayload)?;
+            let subtasks = store.list_subtasks_for_goal(goal_id)?;
+            (goal, subtasks)
+        };
+        for st in &mut subtasks {
+            self.hydrate_subtask_review_state(st);
+        }
         Ok(GoalWithSubtasks { goal, subtasks })
     }
 
@@ -3151,6 +3336,11 @@ impl HubEngine {
             status: SubtaskStatus::Pending,
             retries: 0,
             max_retries,
+            review_rounds: 0,
+            max_review_rounds: default_subtask_max_review_rounds(),
+            review_history: Vec::new(),
+            human_directive: None,
+            decision_brief: None,
             active_turn_id: None,
             last_feedback: None,
             result_summary: None,
@@ -3237,15 +3427,22 @@ impl HubEngine {
                 continue;
             }
 
-            // DAG Fault Isolation: a single Failed subtask ONLY blocks subtasks that transitively
-            // depend on it. Independent parallel branches keep running to completion so one stuck
-            // branch never aborts partial delivery. Only mark the Goal Failed once zero runnable,
-            // running, or in-review subtasks remain.
+            // DAG Fault & Review-Checkpoint Isolation: a Failed or NeedsDecision subtask ONLY
+            // blocks subtasks that transitively depend on it. Independent parallel branches keep
+            // running to completion. Once zero runnable/running/in-review/waiting subtasks remain:
+            // - Any `Failed` subtask transitions the Goal to `GoalStatus::Failed`.
+            // - Otherwise any `NeedsDecision` subtask transitions the Goal to `GoalStatus::Blocked`
+            //   (awaiting human decision, NOT a system failure).
             let has_failed = subtasks.iter().any(|s| s.status == SubtaskStatus::Failed);
-            if has_failed {
+            let has_needs_decision = subtasks
+                .iter()
+                .any(|s| s.status == SubtaskStatus::NeedsDecision);
+            if has_failed || has_needs_decision {
                 let mut blocked_ids: HashSet<String> = subtasks
                     .iter()
-                    .filter(|s| s.status == SubtaskStatus::Failed)
+                    .filter(|s| {
+                        matches!(s.status, SubtaskStatus::Failed | SubtaskStatus::NeedsDecision)
+                    })
                     .map(|s| s.subtask_id.clone())
                     .collect();
                 let mut changed = true;
@@ -3271,11 +3468,17 @@ impl HubEngine {
                         && !blocked_ids.contains(&s.subtask_id))
                 });
                 if !has_remaining_work {
-                    goal.status = GoalStatus::Failed;
+                    goal.status = if has_failed {
+                        GoalStatus::Failed
+                    } else {
+                        GoalStatus::Blocked
+                    };
                     goal.updated_at = now_ts;
                     let mut store = self.lock_memory()?;
                     store.upsert_goal(&goal)?;
-                    outcome.failed_goal_ids.push(goal.goal_id);
+                    if has_failed {
+                        outcome.failed_goal_ids.push(goal.goal_id);
+                    }
                     continue;
                 }
             }
@@ -3805,6 +4008,7 @@ impl HubEngine {
                         st.verifier_node_id = maybe_verifier;
                     }
                 }
+                self.hydrate_subtask_review_state(st);
                 let mut prompt_obj = json!({
                     "kind": "goal_subtask",
                     "goal_id": goal.goal_id,
@@ -3814,12 +4018,17 @@ impl HubEngine {
                     "content": st.content,
                     "retry": st.retries,
                     "max_retries": st.max_retries,
+                    "review_round": st.review_rounds,
+                    "max_review_rounds": st.max_review_rounds,
                     "last_feedback": st.last_feedback,
                     "complete_tool": WORLD_TOOL_SUBTASK_COMPLETE,
                     "yield_tool": WORLD_TOOL_SUBTASK_YIELD,
                     "artifact_tool": WORLD_TOOL_ARTIFACT_PUT,
                 });
                 if let Some(obj) = prompt_obj.as_object_mut() {
+                    if let Some(ref dir) = st.human_directive {
+                        obj.insert("human_decision_directive".to_string(), json!(dir));
+                    }
                     if let Some(ref cp) = st.checkpoint {
                         obj.insert("resume_checkpoint".to_string(), json!(cp));
                     }
@@ -4095,8 +4304,59 @@ impl HubEngine {
     /// Records the independent verifier's decision (`approved = true/false`) on an `InReview (3)`
     /// Fetches a single persisted subtask by `subtask_id`.
     pub fn get_subtask(&self, subtask_id: &str) -> Result<Option<SubtaskRecord>, ErrCode> {
-        let store = self.lock_memory()?;
-        store.get_subtask(subtask_id)
+        let mut st = {
+            let store = self.lock_memory()?;
+            store.get_subtask(subtask_id)?
+        };
+        if let Some(ref mut rec) = st {
+            self.hydrate_subtask_review_state(rec);
+        }
+        Ok(st)
+    }
+
+    /// Lists all subtasks currently paused in `SubtaskStatus::NeedsDecision (7)`, newest first,
+    /// hydrated with their full review history and decision brief.
+    pub fn list_subtasks_needing_decision(&self) -> Result<Vec<SubtaskRecord>, ErrCode> {
+        let mut items: Vec<SubtaskRecord> = {
+            let store = self.lock_memory()?;
+            store
+                .list_all_subtasks()?
+                .into_iter()
+                .filter(|s| s.status == SubtaskStatus::NeedsDecision)
+                .collect()
+        };
+        for st in &mut items {
+            self.hydrate_subtask_review_state(st);
+        }
+        items.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        Ok(items)
+    }
+
+    fn load_subtask_review_state(&self, subtask_id: &str) -> SubtaskReviewState {
+        self.get_ext_doc(WORLD_SUBTASK_REVIEWS_EXT_NS, subtask_id)
+            .ok()
+            .and_then(|d| serde_json::from_value::<SubtaskReviewState>(d.data).ok())
+            .unwrap_or_default()
+    }
+
+    fn save_subtask_review_state(
+        &self,
+        subtask_id: &str,
+        review: &SubtaskReviewState,
+        now_ts: i64,
+    ) {
+        if let Ok(val) = serde_json::to_value(review) {
+            let _ = self.put_ext_doc(WORLD_SUBTASK_REVIEWS_EXT_NS, subtask_id, val, now_ts);
+        }
+    }
+
+    fn hydrate_subtask_review_state(&self, st: &mut SubtaskRecord) {
+        let review = self.load_subtask_review_state(&st.subtask_id);
+        st.review_rounds = review.review_rounds;
+        st.max_review_rounds = review.max_review_rounds.max(1);
+        st.review_history = review.review_history;
+        st.human_directive = review.human_directive;
+        st.decision_brief = review.decision_brief;
     }
 
     /// Lists non-blocking follow-up items recorded under `world.followups/<goal_id>`.
@@ -4213,6 +4473,19 @@ impl HubEngine {
         st.updated_at = now_ts;
 
         if approved {
+            let mut review = self.load_subtask_review_state(&st.subtask_id);
+            let round_num = review.review_rounds.saturating_add(1);
+            review.review_history.push(ReviewRoundRecord {
+                round: round_num,
+                verifier_node_id: verifier_id.to_string(),
+                approved: true,
+                owner_summary: st.result_summary.clone(),
+                feedback: feedback.clone(),
+                ts: now_ts,
+            });
+            review.decision_brief = None;
+            self.save_subtask_review_state(&st.subtask_id, &review, now_ts);
+
             st.status = SubtaskStatus::Done;
             if !feedback.trim().is_empty() {
                 st.last_feedback = Some(feedback);
@@ -4232,11 +4505,96 @@ impl HubEngine {
                 store.upsert_subtask(&st)?;
             }
             let sweep = self.sweep_goal_boards(now_ts)?;
+            self.hydrate_subtask_review_state(&mut st);
             return Ok((st, sweep.dispatches, recorded_followups));
         }
 
-        let (latest, dispatches) = self.handle_subtask_failure_or_rejection(st, feedback, now_ts)?;
+        let (latest, dispatches) =
+            self.handle_subtask_review_rejection(st, verifier_id, feedback, now_ts)?;
         Ok((latest, dispatches, Vec::new()))
+    }
+
+    /// Handles a peer-review rejection separately from execution failures:
+    /// - Increments `review_rounds` (never execution `retries`).
+    /// - Records the full round (owner delivery + verifier feedback) into `review_history`.
+    /// - While under `max_review_rounds`, returns the subtask to `Ready` for another revision.
+    /// - At `max_review_rounds`, pauses cleanly in `SubtaskStatus::NeedsDecision (7)` (NOT `Failed`),
+    ///   generates a complete human-readable Decision Brief, and publishes `subtask_needs_decision`.
+    fn handle_subtask_review_rejection(
+        &self,
+        mut st: SubtaskRecord,
+        verifier_id: &str,
+        feedback: String,
+        now_ts: i64,
+    ) -> Result<(SubtaskRecord, Vec<DispatchInstruction>), ErrCode> {
+        let subtask_id = st.subtask_id.clone();
+        let mut review = self.load_subtask_review_state(&subtask_id);
+        review.review_rounds = review.review_rounds.saturating_add(1);
+        review.review_history.push(ReviewRoundRecord {
+            round: review.review_rounds,
+            verifier_node_id: verifier_id.to_string(),
+            approved: false,
+            owner_summary: st.result_summary.clone(),
+            feedback: feedback.clone(),
+            ts: now_ts,
+        });
+
+        st.active_turn_id = None;
+        st.last_feedback = Some(feedback.clone());
+        st.updated_at = now_ts;
+
+        if review.review_rounds < review.max_review_rounds {
+            review.decision_brief = None;
+            st.status = SubtaskStatus::Ready;
+            self.save_subtask_review_state(&subtask_id, &review, now_ts);
+        } else {
+            st.status = SubtaskStatus::NeedsDecision;
+            let goal_opt = self
+                .lock_memory()
+                .ok()
+                .and_then(|s| s.get_goal(&st.goal_id).ok().flatten());
+            let (brief, convergence_signal) =
+                build_review_decision_brief(goal_opt.as_ref(), &st, &review);
+            review.decision_brief = Some(brief.clone());
+            self.save_subtask_review_state(&subtask_id, &review, now_ts);
+
+            self.events
+                .publish_world_stimulus(WorldStimulusBroadcastPayload {
+                    event_id: self.next_event_id(),
+                    target_node_id: st
+                        .owner_node_id
+                        .clone()
+                        .unwrap_or_else(|| "admin".to_string()),
+                    source_node_id: Some(WORLD_RULE_ACTOR_ID.to_string()),
+                    stimulus_kind: None,
+                    trajectory_kind: "subtask_needs_decision".to_string(),
+                    room_id: Some(st.space_id.clone()),
+                    data: json!({
+                        "goal_id": st.goal_id,
+                        "subtask_id": st.subtask_id,
+                        "owner_node_id": st.owner_node_id,
+                        "verifier_node_id": verifier_id,
+                        "review_rounds": review.review_rounds,
+                        "max_review_rounds": review.max_review_rounds,
+                        "convergence_signal": convergence_signal,
+                        "owner_summary": st.result_summary,
+                        "feedback": feedback,
+                        "decision_brief": brief,
+                        "review_history": review.review_history,
+                    }),
+                });
+        }
+        {
+            let mut store = self.lock_memory()?;
+            store.upsert_subtask(&st)?;
+        }
+        let sweep = self.sweep_goal_boards(now_ts)?;
+        let mut latest = {
+            let store = self.lock_memory()?;
+            store.get_subtask(&subtask_id)?.unwrap_or(st)
+        };
+        self.hydrate_subtask_review_state(&mut latest);
+        Ok((latest, sweep.dispatches))
     }
 
     fn handle_subtask_failure_or_rejection(
@@ -4376,13 +4734,14 @@ impl HubEngine {
         }
     }
 
-    /// Admin recovery: grants extra retries to a `Failed` subtask, resets it to `Ready`,
-    /// reactivates a `Failed` parent goal, and immediately sweeps the goal board.
-    pub fn retry_failed_subtask(
+    /// Human decision: grant extra peer-review revision rounds (and an optional 1-line tie-breaker
+    /// directive injected into subsequent owner & verifier turns) to a `NeedsDecision`, `Failed`,
+    /// or `InReview` subtask, reactivating a `Blocked`/`Failed` parent goal immediately.
+    pub fn continue_subtask_decision(
         &self,
         subtask_id: &str,
-        extra_retries: u32,
-        note: Option<String>,
+        extra_rounds: u8,
+        directive: Option<String>,
         now_ts: i64,
     ) -> Result<(SubtaskRecord, Vec<DispatchInstruction>), ErrCode> {
         let mut st = {
@@ -4391,7 +4750,117 @@ impl HubEngine {
                 .get_subtask(subtask_id)?
                 .ok_or(ErrCode::InvalidPayload)?
         };
+        let bump = extra_rounds.clamp(1, 10);
+        let mut review = self.load_subtask_review_state(subtask_id);
+        review.max_review_rounds = review
+            .max_review_rounds
+            .max(review.review_rounds)
+            .saturating_add(bump);
+        review.decision_brief = None;
+        if let Some(dir) = directive.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            review.human_directive = Some(dir.to_string());
+            let existing = st.last_feedback.as_deref().unwrap_or("").trim();
+            st.last_feedback = Some(if existing.is_empty() {
+                format!("[Human Decision Directive] {dir}")
+            } else {
+                format!("[Human Decision Directive] {dir}\n\n[Previous Verifier Feedback] {existing}")
+            });
+        }
+        self.save_subtask_review_state(subtask_id, &review, now_ts);
+
+        if st.status == SubtaskStatus::Failed {
+            st.max_retries = st.max_retries.saturating_add(bump);
+        }
+        st.status = SubtaskStatus::Ready;
+        st.active_turn_id = None;
+        st.updated_at = now_ts;
+        let goal_id = st.goal_id.clone();
+        {
+            let mut store = self.lock_memory()?;
+            store.upsert_subtask(&st)?;
+            if let Some(mut goal) = store.get_goal(&goal_id)?
+                && matches!(goal.status, GoalStatus::Failed | GoalStatus::Blocked)
+            {
+                goal.status = GoalStatus::Active;
+                goal.updated_at = now_ts;
+                store.upsert_goal(&goal)?;
+            }
+        }
+        let sweep = self.sweep_goal_boards(now_ts)?;
+        let mut latest = {
+            let store = self.lock_memory()?;
+            store.get_subtask(subtask_id)?.unwrap_or(st)
+        };
+        self.hydrate_subtask_review_state(&mut latest);
+        Ok((latest, sweep.dispatches))
+    }
+
+    /// Human decision: explicitly stop/abandon a paused or active subtask as `Failed (5)` so it
+    /// stops spending tokens and lets the DAG settle cleanly.
+    pub fn drop_subtask_decision(
+        &self,
+        subtask_id: &str,
+        reason: Option<String>,
+        now_ts: i64,
+    ) -> Result<(SubtaskRecord, Vec<DispatchInstruction>), ErrCode> {
+        let mut st = {
+            let store = self.lock_memory()?;
+            store
+                .get_subtask(subtask_id)?
+                .ok_or(ErrCode::InvalidPayload)?
+        };
+        let mut review = self.load_subtask_review_state(subtask_id);
+        review.decision_brief = None;
+        self.save_subtask_review_state(subtask_id, &review, now_ts);
+
+        let clean_reason = reason
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("stopped_by_human_decision");
+        st.status = SubtaskStatus::Failed;
+        st.active_turn_id = None;
+        st.last_feedback = Some(format!("human_dropped: {clean_reason}"));
+        st.updated_at = now_ts;
+        {
+            let mut store = self.lock_memory()?;
+            store.upsert_subtask(&st)?;
+        }
+        let sweep = self.sweep_goal_boards(now_ts)?;
+        let mut latest = {
+            let store = self.lock_memory()?;
+            store.get_subtask(subtask_id)?.unwrap_or(st)
+        };
+        self.hydrate_subtask_review_state(&mut latest);
+        Ok((latest, sweep.dispatches))
+    }
+
+    /// Admin recovery: grants extra retries (or extra review rounds for `NeedsDecision`) and
+    /// resets the subtask to `Ready`, reactivating a `Blocked`/`Failed` parent goal immediately.
+    pub fn retry_failed_subtask(
+        &self,
+        subtask_id: &str,
+        extra_retries: u32,
+        note: Option<String>,
+        now_ts: i64,
+    ) -> Result<(SubtaskRecord, Vec<DispatchInstruction>), ErrCode> {
         let bump = u8::try_from(extra_retries.clamp(1, 10)).unwrap_or(1);
+        let cur_status = {
+            let store = self.lock_memory()?;
+            store
+                .get_subtask(subtask_id)?
+                .ok_or(ErrCode::InvalidPayload)?
+                .status
+        };
+        if cur_status == SubtaskStatus::NeedsDecision {
+            return self.continue_subtask_decision(subtask_id, bump, note, now_ts);
+        }
+        let mut st = {
+            let store = self.lock_memory()?;
+            store
+                .get_subtask(subtask_id)?
+                .ok_or(ErrCode::InvalidPayload)?
+        };
         st.max_retries = st.max_retries.saturating_add(bump);
         st.status = SubtaskStatus::Ready;
         st.active_turn_id = None;
@@ -4404,7 +4873,7 @@ impl HubEngine {
             let mut store = self.lock_memory()?;
             store.upsert_subtask(&st)?;
             if let Some(mut goal) = store.get_goal(&goal_id)?
-                && goal.status == GoalStatus::Failed
+                && matches!(goal.status, GoalStatus::Failed | GoalStatus::Blocked)
             {
                 goal.status = GoalStatus::Active;
                 goal.updated_at = now_ts;
@@ -4412,16 +4881,17 @@ impl HubEngine {
             }
         }
         let sweep = self.sweep_goal_boards(now_ts)?;
-        let latest = {
+        let mut latest = {
             let store = self.lock_memory()?;
             store.get_subtask(subtask_id)?.unwrap_or(st)
         };
+        self.hydrate_subtask_review_state(&mut latest);
         Ok((latest, sweep.dispatches))
     }
 
-    /// Admin override: accepts a `Failed` or `InReview` subtask as `Done` (e.g. adopting a verified
-    /// patch while deferring non-blocking edge cases), reactivates a `Failed` parent goal, and
-    /// immediately unblocks downstream DAG subtasks.
+    /// Admin override: accepts a `NeedsDecision`, `Failed`, `InReview`, or `Ready` subtask as
+    /// `Done` (archiving remaining verifier feedback as a non-blocking follow-up), reactivates
+    /// a `Blocked`/`Failed` parent goal, and immediately unblocks downstream DAG subtasks.
     pub fn accept_subtask_override(
         &self,
         subtask_id: &str,
@@ -4436,10 +4906,32 @@ impl HubEngine {
         };
         if !matches!(
             st.status,
-            SubtaskStatus::Failed | SubtaskStatus::InReview | SubtaskStatus::Ready
+            SubtaskStatus::NeedsDecision
+                | SubtaskStatus::Failed
+                | SubtaskStatus::InReview
+                | SubtaskStatus::Ready
         ) {
             return Err(ErrCode::InvalidPayload);
         }
+        let mut review = self.load_subtask_review_state(subtask_id);
+        review.decision_brief = None;
+        if let Some(last_fb) = st
+            .last_feedback
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty() && !s.starts_with("admin_override_accepted:"))
+        {
+            let _ = self.record_goal_followups(
+                &st.goal_id,
+                &st.subtask_id,
+                "admin_override",
+                &[last_fb.chars().take(280).collect()],
+                Some("human_decision"),
+                now_ts,
+            );
+        }
+        self.save_subtask_review_state(subtask_id, &review, now_ts);
+
         st.status = SubtaskStatus::Done;
         st.active_turn_id = None;
         let clean_note = note
@@ -4454,7 +4946,7 @@ impl HubEngine {
             let mut store = self.lock_memory()?;
             store.upsert_subtask(&st)?;
             if let Some(mut goal) = store.get_goal(&goal_id)?
-                && goal.status == GoalStatus::Failed
+                && matches!(goal.status, GoalStatus::Failed | GoalStatus::Blocked)
             {
                 goal.status = GoalStatus::Active;
                 goal.updated_at = now_ts;
@@ -4462,10 +4954,11 @@ impl HubEngine {
             }
         }
         let sweep = self.sweep_goal_boards(now_ts)?;
-        let latest = {
+        let mut latest = {
             let store = self.lock_memory()?;
             store.get_subtask(subtask_id)?.unwrap_or(st)
         };
+        self.hydrate_subtask_review_state(&mut latest);
         Ok((latest, sweep.dispatches))
     }
 
@@ -4476,8 +4969,9 @@ impl HubEngine {
         verifier_node_id: &str,
         now_ts: i64,
     ) -> Result<DispatchInstruction, ErrCode> {
-        let verify_round = st.retries.saturating_add(1);
-        let prompt = json!({
+        let review = self.load_subtask_review_state(&st.subtask_id);
+        let verify_round = review.review_rounds.saturating_add(1);
+        let mut prompt_val = json!({
             "kind": "goal_subtask_verify",
             "goal_id": goal.goal_id,
             "objective": goal.objective,
@@ -4487,12 +4981,35 @@ impl HubEngine {
             "content": st.content,
             "result_summary": st.result_summary,
             "verify_round": verify_round,
-            "max_retries": st.max_retries,
+            "max_review_rounds": review.max_review_rounds,
             "previous_feedback": st.last_feedback,
             "verify_tool": WORLD_TOOL_SUBTASK_VERIFY,
             "artifact_tool": WORLD_TOOL_ARTIFACT_PUT,
-        })
-        .to_string();
+        });
+        if let Some(obj) = prompt_val.as_object_mut() {
+            if let Some(ref dir) = review.human_directive {
+                obj.insert("human_decision_directive".to_string(), json!(dir));
+            }
+            if !review.review_history.is_empty() {
+                let compact_hist: Vec<Value> = review
+                    .review_history
+                    .iter()
+                    .rev()
+                    .take(4)
+                    .rev()
+                    .map(|r| {
+                        json!({
+                            "round": r.round,
+                            "verifier": r.verifier_node_id,
+                            "approved": r.approved,
+                            "feedback": r.feedback.chars().take(240).collect::<String>(),
+                        })
+                    })
+                    .collect();
+                obj.insert("review_history".to_string(), Value::Array(compact_hist));
+            }
+        }
+        let prompt = prompt_val.to_string();
         let from_id = st.owner_node_id.as_deref().unwrap_or(&goal.created_by);
         self.submit_client_input(
             from_id,
@@ -23052,6 +23569,115 @@ mod tests {
             }
         }
         assert_eq!(total_extra, 0);
+        Ok(())
+    }
+
+    #[test]
+    fn peer_review_rejection_pauses_in_needs_decision_with_brief_and_human_directive()
+    -> Result<(), ErrCode> {
+        let hub = HubEngine::new()?;
+        let mut sp = make_space("sp_rev", vec!["n_owner", "n_reviewer"]);
+        sp.gov_policy = GovPolicy::Autonomous;
+        hub.create_space(sp)?;
+        hub.handle_node_register(make_reg("n_owner"), 1_000)?;
+        hub.handle_node_register(make_reg("n_reviewer"), 1_001)?;
+        let goal = hub.create_goal(
+            "admin_0",
+            CreateGoalBody {
+                goal_id: Some("g_rev".to_string()),
+                space_id: "sp_rev".to_string(),
+                objective: "Ship storage optimization safely".to_string(),
+                acceptance_criteria: Some("All tests pass".to_string()),
+                max_retries: Some(1),
+            },
+            1_005,
+        )?;
+        let _ = hub.add_subtask(
+            &goal.goal_id,
+            CreateSubtaskBody {
+                subtask_id: Some("st_rev_1".to_string()),
+                owner_node_id: Some("n_owner".to_string()),
+                verifier_node_id: Some("n_reviewer".to_string()),
+                depends_on: Vec::new(),
+                required_caps: Vec::new(),
+                resource_locks: Vec::new(),
+                reasoning_effort: None,
+                content: "Reduce SQLite write amplification".to_string(),
+                max_retries: Some(1),
+            },
+            1_010,
+        )?;
+
+        // Simulate 4 rounds of peer-review rejections (exceeding execution max_retries=1!):
+        // Rounds 1..3 must return Ready without ever bumping execution `retries` or failing.
+        for round in 1..=4u8 {
+            let ts = 1_020 + i64::from(round) * 10;
+            let (in_rev, _) = hub.complete_subtask(
+                "n_owner",
+                "st_rev_1",
+                true,
+                format!("Round {round} patch submitted"),
+                ts,
+            )?;
+            assert_eq!(in_rev.status, SubtaskStatus::InReview);
+            let (after_rej, _) = hub.verify_subtask(
+                "n_reviewer",
+                "st_rev_1",
+                false,
+                format!("Round {round} objection: fix case {round}"),
+                ts + 2,
+            )?;
+            assert_eq!(after_rej.retries, 0);
+            assert_eq!(after_rej.review_rounds, round);
+            if round < 4 {
+                assert_ne!(after_rej.status, SubtaskStatus::Failed);
+                assert_ne!(after_rej.status, SubtaskStatus::NeedsDecision);
+            } else {
+                // Round 4 hits max_review_rounds -> NeedsDecision (NOT Failed!), Goal is Blocked (NOT Failed!).
+                assert_eq!(after_rej.status, SubtaskStatus::NeedsDecision);
+                assert_eq!(after_rej.review_history.len(), 4);
+                let brief = after_rej.decision_brief.as_deref().unwrap_or("");
+                assert!(brief.contains("NOT marked Failed"));
+                assert!(brief.contains("Round 4 objection"));
+                let bundle = hub.get_goal_with_subtasks("g_rev")?;
+                assert_eq!(bundle.goal.status, GoalStatus::Blocked);
+            }
+        }
+
+        // Human continues with +2 rounds and a 1-line tie-breaker directive.
+        let (resumed, dispatches) = hub.continue_subtask_decision(
+            "st_rev_1",
+            2,
+            Some("Skip cosmetic naming and pass once core unit tests are green".to_string()),
+            1_100,
+        )?;
+        assert_eq!(resumed.max_review_rounds, 6);
+        assert_eq!(
+            resumed.human_directive.as_deref(),
+            Some("Skip cosmetic naming and pass once core unit tests are green")
+        );
+        assert!(!dispatches.is_empty());
+        assert!(dispatches[0].payload.input.content.contains("human_decision_directive"));
+        let bundle_after = hub.get_goal_with_subtasks("g_rev")?;
+        assert_eq!(bundle_after.goal.status, GoalStatus::Active);
+
+        // Owner submits Round 5 -> verifier dispatch must also carry `human_decision_directive`.
+        let (in_rev_5, rev_dispatches) = hub.complete_subtask(
+            "n_owner",
+            "st_rev_1",
+            true,
+            "Round 5 patch following human directive".to_string(),
+            1_110,
+        )?;
+        assert_eq!(in_rev_5.status, SubtaskStatus::InReview);
+        assert!(!rev_dispatches.is_empty());
+        assert!(rev_dispatches[0].payload.input.content.contains("human_decision_directive"));
+
+        // Human can explicitly accept the current delivery to unblock and complete the goal.
+        let (done_st, _) = hub.accept_subtask_override("st_rev_1", Some("LGTM".to_string()), 1_120)?;
+        assert_eq!(done_st.status, SubtaskStatus::Done);
+        let final_bundle = hub.get_goal_with_subtasks("g_rev")?;
+        assert_eq!(final_bundle.goal.status, GoalStatus::Completed);
         Ok(())
     }
 }

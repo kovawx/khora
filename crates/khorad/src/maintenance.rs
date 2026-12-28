@@ -361,6 +361,45 @@ pub fn spawn_maintenance_loop(state: Arc<HubState>, cfg: MaintenanceConfig) -> J
                         }
                     });
                 }
+                Ok(HubEvent::WorldStimulus(ws)) if ws.trajectory_kind == "subtask_needs_decision" => {
+                    let gid = ws
+                        .data
+                        .get("goal_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown");
+                    let st_id = ws
+                        .data
+                        .get("subtask_id")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or("unknown");
+                    let rounds = ws
+                        .data
+                        .get("review_rounds")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let max_rounds = ws
+                        .data
+                        .get("max_review_rounds")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(4);
+                    let brief = ws
+                        .data
+                        .get("decision_brief")
+                        .and_then(serde_json::Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or_else(|| {
+                            format!(
+                                "Review checkpoint reached for `{st_id}` ({rounds}/{max_rounds} rounds) in `{gid}`. Reply `/continue 2 [directive]`, `/accept`, or `/drop`."
+                            )
+                        });
+                    bridge_state.emit_webhook_event(
+                        "subtask_needs_decision",
+                        format!("Review Checkpoint (Needs Decision): {st_id} ({rounds}/{max_rounds})"),
+                        brief,
+                        ws.data.clone(),
+                    );
+                }
                 Ok(HubEvent::WorldStimulus(ws)) if ws.trajectory_kind == "subtask_blocked" => {
                     let gid = ws
                         .data

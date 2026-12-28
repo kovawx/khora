@@ -88,8 +88,12 @@ fn unmapped_or_mistyped_discriminants_are_rejected() -> Result<(), serde_json::E
     // Unmapped numeric discriminants must fail, not silently coerce.
     assert!(serde_json::from_str::<LifecycleState>("7").is_err());
     assert!(serde_json::from_str::<LifecycleState>("-1").is_err());
-    assert!(serde_json::from_str::<SubtaskStatus>("7").is_err());
+    assert!(serde_json::from_str::<SubtaskStatus>("8").is_err());
     assert_eq!(serde_json::from_str::<SubtaskStatus>("6")?, SubtaskStatus::Waiting);
+    assert_eq!(
+        serde_json::from_str::<SubtaskStatus>("7")?,
+        SubtaskStatus::NeedsDecision
+    );
     assert!(serde_json::from_str::<GoalStatus>("4").is_err());
     assert!(serde_json::from_str::<OpCode>("100").is_err());
     assert_eq!(OpCode::try_from(100), Err(ErrCode::InvalidPayload));

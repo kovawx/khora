@@ -1560,6 +1560,30 @@ export class KhoraRestClient {
     });
   }
 
+  async continueSubtaskDecision(
+    subtaskId: string,
+    extraRounds = 2,
+    directive?: string,
+  ): Promise<{ ok: boolean; dispatched: number }> {
+    return this.request(`/v1/subtasks/${encodeURIComponent(subtaskId)}/continue`, {
+      method: 'POST',
+      body: JSON.stringify({
+        extra_rounds: extraRounds,
+        directive: directive?.trim() ? directive.trim() : undefined,
+      }),
+    });
+  }
+
+  async dropSubtaskDecision(
+    subtaskId: string,
+    reason?: string,
+  ): Promise<{ ok: boolean; dispatched: number }> {
+    return this.request(`/v1/subtasks/${encodeURIComponent(subtaskId)}/drop`, {
+      method: 'POST',
+      body: JSON.stringify({ reason: reason?.trim() ? reason.trim() : undefined }),
+    });
+  }
+
   async getGoalBudget(goalId: string): Promise<{
     ok: boolean;
     budget: {

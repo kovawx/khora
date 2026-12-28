@@ -130,6 +130,7 @@ export function GoalsView({
   const [exportCopied, setExportCopied] = useState<boolean>(false);
   const [subtaskActionBusy, setSubtaskActionBusy] = useState<string | null>(null);
   const [subtaskActionMsg, setSubtaskActionMsg] = useState<string | null>(null);
+  const [directiveBySubtask, setDirectiveBySubtask] = useState<Record<string, string>>({});
 
   const handleSubtaskRetry = async (subtaskId: string) => {
     if (!hubUrl || !token) return;
@@ -142,6 +143,45 @@ export function GoalsView({
       await onRefreshGoals();
     } catch (err) {
       setSubtaskActionMsg(err instanceof Error ? `重试失败：${err.message}` : '重试失败');
+    } finally {
+      setSubtaskActionBusy(null);
+    }
+  };
+
+  const handleSubtaskContinueDecision = async (subtaskId: string, extraRounds = 2) => {
+    if (!hubUrl || !token) return;
+    setSubtaskActionBusy(subtaskId);
+    setSubtaskActionMsg(null);
+    try {
+      const client = new KhoraRestClient(hubUrl, token);
+      const directive = (directiveBySubtask[subtaskId] ?? '').trim();
+      await client.continueSubtaskDecision(subtaskId, extraRounds, directive || undefined);
+      setSubtaskActionMsg(
+        directive
+          ? `已为子任务 ${subtaskId} 追加 +${extraRounds} 轮评审额度并注入拍板意见，已重新调度。`
+          : `已为子任务 ${subtaskId} 追加 +${extraRounds} 轮评审额度并重新调度。`,
+      );
+      setDirectiveBySubtask((prev) => ({ ...prev, [subtaskId]: '' }));
+      await onRefreshGoals();
+    } catch (err) {
+      setSubtaskActionMsg(err instanceof Error ? `续跑失败：${err.message}` : '续跑失败');
+    } finally {
+      setSubtaskActionBusy(null);
+    }
+  };
+
+  const handleSubtaskDropDecision = async (subtaskId: string) => {
+    if (!hubUrl || !token) return;
+    setSubtaskActionBusy(subtaskId);
+    setSubtaskActionMsg(null);
+    try {
+      const client = new KhoraRestClient(hubUrl, token);
+      const reason = (directiveBySubtask[subtaskId] ?? '').trim() || 'Stopped by human decision in Console';
+      await client.dropSubtaskDecision(subtaskId, reason);
+      setSubtaskActionMsg(`已人工止损并终止子任务 ${subtaskId}。`);
+      await onRefreshGoals();
+    } catch (err) {
+      setSubtaskActionMsg(err instanceof Error ? `终止失败：${err.message}` : '终止失败');
     } finally {
       setSubtaskActionBusy(null);
     }
@@ -1736,11 +1776,16 @@ export function GoalsView({
                             验收:{st.verifier_node_id}
                           </span>
                         )}
+                        {(st.review_rounds ?? 0) > 0 && (
+                          <span className="badge tone-amber" style={{ fontSize: 10.5 }}>
+                            评审:R{st.review_rounds}/{st.max_review_rounds ?? 4}
+                          </span>
+                        )}
                         <span
-                          className={`badge ${st.retries > 0 ? 'tone-amber' : 'tone-neutral'}`}
+                          className={`badge ${st.retries > 0 ? 'tone-rose' : 'tone-neutral'}`}
                           style={{ fontSize: 10.5 }}
                         >
-                          重试:{st.retries}/{st.max_retries}
+                          故障重试:{st.retries}/{st.max_retries}
                         </span>
                       </div>
                     </div>
@@ -1799,40 +1844,127 @@ export function GoalsView({
                       </div>
                     )}
 
+                    {st.review_history && st.review_history.length > 0 && (
+                      <div
+                        style={{
+                          fontSize: 11.5,
+                          padding: '8px 10px',
+                          borderRadius: 8,
+                          background: 'rgba(245, 158, 11, 0.08)',
+                          border: '1px solid rgba(245, 158, 11, 0.25)',
+                          display: 'flex',
+                          flexDirection: 'column',
+                          gap: 4,
+                        }}
+                      >
+                        <div style={{ fontWeight: 600, color: 'var(--accent-amber)' }}>
+                          评审修订轨迹（共 {st.review_history.length} 轮）
+                        </div>
+                        {st.review_history.map((rh) => (
+                          <div key={rh.round} style={{ lineHeight: 1.45, color: 'var(--text-secondary)' }}>
+                            <span className="mono" style={{ fontWeight: 600 }}>
+                              R{rh.round}
+                            </span>{' '}
+                            [{rh.verifier_node_id} · {rh.approved ? '通过' : '退回修订'}]：
+                            {rh.feedback}
+                          </div>
+                        ))}
+                      </div>
+                    )}
+
+                    {st.status === 7 && st.decision_brief && (
+                      <pre
+                        style={{
+                          margin: 0,
+                          whiteSpace: 'pre-wrap',
+                          fontSize: 11.5,
+                          lineHeight: 1.5,
+                          padding: '8px 10px',
+                          borderRadius: 8,
+                          background: 'var(--bg-surface-subtle)',
+                          border: '1px solid rgba(245, 158, 11, 0.45)',
+                          color: 'var(--text-primary)',
+                          fontFamily: 'inherit',
+                        }}
+                      >
+                        {st.decision_brief}
+                      </pre>
+                    )}
+
                     {mode === 'live' &&
                       hubUrl &&
                       token &&
-                      (st.status === 5 || st.status === 3) && (
+                      (st.status === 7 || st.status === 5 || st.status === 3) && (
                         <div
                           style={{
                             display: 'flex',
+                            flexDirection: 'column',
                             gap: 6,
-                            flexWrap: 'wrap',
                             marginTop: 4,
                             paddingTop: 6,
                             borderTop: '1px dashed var(--border-subtle)',
                           }}
                         >
-                          {st.status === 5 && (
+                          {st.status === 7 && (
+                            <input
+                              type="text"
+                              className="input"
+                              style={{ fontSize: 12, padding: '5px 8px' }}
+                              placeholder="可选：输入一句拍板意见（注入下一轮执行与验收，如：先不管样式，把核心单测修绿就过）"
+                              value={directiveBySubtask[st.subtask_id] ?? ''}
+                              onChange={(e) =>
+                                setDirectiveBySubtask((prev) => ({
+                                  ...prev,
+                                  [st.subtask_id]: e.target.value,
+                                }))
+                              }
+                            />
+                          )}
+                          <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap' }}>
+                            {st.status === 7 && (
+                              <button
+                                type="button"
+                                className="btn btn-xs btn-primary"
+                                disabled={subtaskActionBusy === st.subtask_id}
+                                onClick={() => void handleSubtaskContinueDecision(st.subtask_id, 2)}
+                                title="追加 +2 轮评审额度（可附拍板意见）并立即恢复调度"
+                              >
+                                <RefreshCw size={11} /> 继续修订 (+2 轮)
+                              </button>
+                            )}
+                            {st.status === 5 && (
+                              <button
+                                type="button"
+                                className="btn btn-xs"
+                                disabled={subtaskActionBusy === st.subtask_id}
+                                onClick={() => void handleSubtaskRetry(st.subtask_id)}
+                                title="增加 +1 次故障重试额度并重新唤醒父目标调度"
+                              >
+                                <RefreshCw size={11} /> +1 重试继续
+                              </button>
+                            )}
                             <button
                               type="button"
                               className="btn btn-xs"
                               disabled={subtaskActionBusy === st.subtask_id}
-                              onClick={() => void handleSubtaskRetry(st.subtask_id)}
-                              title="增加 +1 次重试额度并重新唤醒父目标调度"
+                              onClick={() => void handleSubtaskAcceptOverride(st.subtask_id)}
+                              title="管理员采纳当前补丁/成果直接标记通过，剩余意见归入后续跟进"
                             >
-                              <RefreshCw size={11} /> +1 重试继续
+                              <CheckCircle2 size={11} /> 采纳当前成果并放行
                             </button>
-                          )}
-                          <button
-                            type="button"
-                            className="btn btn-xs btn-primary"
-                            disabled={subtaskActionBusy === st.subtask_id}
-                            onClick={() => void handleSubtaskAcceptOverride(st.subtask_id)}
-                            title="管理员采纳当前补丁/成果直接标记通过，并立即解锁下游依赖子任务"
-                          >
-                            <CheckCircle2 size={11} /> 采纳当前成果并放行
-                          </button>
+                            {st.status === 7 && (
+                              <button
+                                type="button"
+                                className="btn btn-xs"
+                                style={{ color: 'var(--accent-rose)' }}
+                                disabled={subtaskActionBusy === st.subtask_id}
+                                onClick={() => void handleSubtaskDropDecision(st.subtask_id)}
+                                title="人工确认止损放弃此子任务（标记为失败）"
+                              >
+                                <AlertTriangle size={11} /> 止损终止
+                              </button>
+                            )}
+                          </div>
                         </div>
                       )}
                   </div>

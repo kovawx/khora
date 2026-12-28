@@ -813,7 +813,7 @@ async fn dispatch_tool(
                         .filter(|s| !s.is_empty())
                     && let Ok(Some(st)) = state.engine().get_subtask(st_id)
                     && st.status == khora_proto::SubtaskStatus::InReview
-                    && st.retries >= 1
+                    && (st.review_rounds >= 1 || st.retries >= 1)
                 {
                     let fb = effective_args
                         .get("feedback")

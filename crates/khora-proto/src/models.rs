@@ -579,6 +579,24 @@ pub const fn default_goal_max_retries() -> u8 {
     2
 }
 
+/// Default maximum automatic peer-review revision rounds before pausing for human decision.
+#[must_use]
+pub const fn default_subtask_max_review_rounds() -> u8 {
+    4
+}
+
+/// Persisted record of a single peer-review verification round on a subtask.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewRoundRecord {
+    pub round: u8,
+    pub verifier_node_id: String,
+    pub approved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner_summary: Option<String>,
+    pub feedback: String,
+    pub ts: i64,
+}
+
 /// Persistent node in a Goal subtask DAG with optional auto-verifier & self-healing retries.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SubtaskRecord {
@@ -606,6 +624,21 @@ pub struct SubtaskRecord {
     pub retries: u8,
     #[serde(default = "default_goal_max_retries")]
     pub max_retries: u8,
+    /// Number of peer-review revision rounds completed so far (tracked separately from execution `retries`).
+    #[serde(default)]
+    pub review_rounds: u8,
+    /// Maximum automatic peer-review revision rounds before pausing in `NeedsDecision (7)`.
+    #[serde(default = "default_subtask_max_review_rounds")]
+    pub max_review_rounds: u8,
+    /// Chronological round-by-round peer-review ledger (owner delivery + verifier verdict/feedback).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub review_history: Vec<ReviewRoundRecord>,
+    /// Optional human tie-breaker directive injected into subsequent owner & verifier dispatches.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub human_directive: Option<String>,
+    /// Structured human-readable decision brief populated when the subtask enters `NeedsDecision (7)`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub decision_brief: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_turn_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

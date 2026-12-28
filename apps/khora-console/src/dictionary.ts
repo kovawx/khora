@@ -189,8 +189,9 @@ export const SUBTASK_STATUS_DICT: Record<number, DictEntry> = {
   2: { code: 2, label: '执行中', desc: 'SubtaskStatus::Running — 执行者正在处理 turn', tone: 'blue' },
   3: { code: 3, label: '待验收', desc: 'SubtaskStatus::InReview — 已自动派发独立验收者复核', tone: 'amber' },
   4: { code: 4, label: '已完成', desc: 'SubtaskStatus::Done — 通过验收并解锁下游', tone: 'emerald' },
-  5: { code: 5, label: '已失败', desc: 'SubtaskStatus::Failed — 超过 max_retries 上限', tone: 'rose' },
+  5: { code: 5, label: '已失败', desc: 'SubtaskStatus::Failed — 执行异常且超过重试上限，或人工确认止损', tone: 'rose' },
   6: { code: 6, label: '异步等待中', desc: 'SubtaskStatus::Waiting — 已挂起等待外部构建/CI，释放节点调度权', tone: 'violet' },
+  7: { code: 7, label: '评审待拍板', desc: 'SubtaskStatus::NeedsDecision — 达到自动评审轮次上限暂停，等待人类查看决策简报后决定继续/放行/终止', tone: 'amber' },
 };
 
 export const OP_CODE_DICT: Record<number, DictEntry> = {

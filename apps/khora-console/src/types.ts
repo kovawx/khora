@@ -458,7 +458,7 @@ export interface HudFeedItem {
 }
 
 export type GoalStatus = 0 | 1 | 2 | 3;
-export type SubtaskStatus = 0 | 1 | 2 | 3 | 4 | 5 | 6;
+export type SubtaskStatus = 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7;
 
 export interface GoalRecord {
   goal_id: string;
@@ -494,6 +494,18 @@ export interface SubtaskRecord {
   wait_reason?: string | null;
   checkpoint?: string | null;
   wait_hold_locks?: boolean;
+  review_rounds?: number;
+  max_review_rounds?: number;
+  review_history?: Array<{
+    round: number;
+    verifier_node_id: string;
+    approved: boolean;
+    owner_summary?: string | null;
+    feedback: string;
+    ts: number;
+  }>;
+  human_directive?: string | null;
+  decision_brief?: string | null;
   created_at: number;
   updated_at: number;
 }

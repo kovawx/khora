@@ -160,10 +160,10 @@ const STATUS_COLUMNS: Array<{
   },
   {
     id: 'review',
-    title: '独立验收中',
-    subtitle: 'InReview · 防自审交叉复核',
+    title: '独立验收 / 待拍板',
+    subtitle: 'InReview · NeedsDecision（评审达上限暂停，非失败）',
     accent: '#d97706',
-    statuses: [3],
+    statuses: [3, 7],
   },
   {
     id: 'done',
@@ -194,6 +194,7 @@ function effectiveProgressPct(item: FlatKanbanItem): number {
   if (typeof item.progress?.progress_pct === 'number') {
     return Math.min(100, Math.max(0, item.progress.progress_pct));
   }
+  if (item.subtask.status === 7) return 90;
   if (item.subtask.status === 3) return 88;
   if (item.subtask.status === 6) return 60;
   if (item.subtask.status === 2) return 45;
