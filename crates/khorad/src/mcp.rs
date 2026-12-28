@@ -891,7 +891,23 @@ async fn dispatch_tool(
                 );
             }
             if world_tool_id == WORLD_TOOL_WORLD_INTERACT {
-                let obj_zone = result.get("zone_id").and_then(Value::as_str);
+                let object_id = result
+                    .get("object_id")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let interaction = result
+                    .get("interaction")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                let is_studio_wide_shared = (object_id == "coffee_machine"
+                    && matches!(interaction, "brew" | "refill"))
+                    || (object_id == "shared_whiteboard" && interaction == "write");
+                let obj_zone = if is_studio_wide_shared {
+                    None
+                } else {
+                    result.get("zone_id").and_then(Value::as_str)
+                };
+                let cooldown = if is_studio_wide_shared { 1_800 } else { 180 };
                 state.notify_world_object_changed(
                     &principal.id,
                     obj_zone,
@@ -904,7 +920,34 @@ async fn dispatch_tool(
                         "state": result.get("state").cloned().unwrap_or(Value::Null),
                         "note": result.get("note").cloned().unwrap_or(Value::Null),
                     }),
-                    180,
+                    cooldown,
+                );
+            }
+            if world_tool_id == WORLD_TOOL_SUBTASK_VERIFY
+                && result
+                    .get("approved")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            {
+                let space_for_event = result
+                    .get("subtask")
+                    .and_then(|s| s.get("space_id"))
+                    .and_then(Value::as_str);
+                state.notify_peers_of_world_event(
+                    &principal.id,
+                    khora_proto::StimulusKind::CustomEnv,
+                    space_for_event,
+                    json!({
+                        "event": "peer_subtask_verified",
+                        "verifier_node_id": principal.id,
+                        "subtask_id": result
+                            .get("subtask")
+                            .and_then(|s| s.get("subtask_id"))
+                            .cloned()
+                            .unwrap_or(Value::Null),
+                        "verdict": result.get("verdict").cloned().unwrap_or(Value::Null),
+                    }),
+                    1_800,
                 );
             }
             if (world_tool_id == WORLD_TOOL_SUBTASK_COMPLETE
@@ -1161,7 +1204,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "khora_speak",
-            "description": "khora.speak",
+            "description": "Post an in-character message to a shared Khora studio space to coordinate with colleagues or share casual updates (set expect_reply=true only when you genuinely need a peer's response).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1181,7 +1224,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "khora_update_relation",
-            "description": "khora.update_relation",
+            "description": "Update your private impression and affinity score for a colleague after meaningful collaboration, review, or studio interaction.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1350,12 +1393,18 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "khora_inner_thought",
-            "description": "khora.inner_thought",
+            "description": "Record a brief, genuine private inner monologue (1-2 sentences in your persona voice) displayed in Khora studio's thought bubble and agent activity trail. Call naturally when finishing a substantive task, code review, verification, or meaningful conversation when you have an authentic personal reaction; never copy dry ticket logs.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "thought": { "type": "string" },
-                    "mood": { "type": "string" }
+                    "thought": {
+                        "type": "string",
+                        "description": "Short 1-2 sentence authentic inner reaction in character."
+                    },
+                    "mood": {
+                        "type": "string",
+                        "description": "Concise mood tag (e.g. calm, satisfied, amused, focused, relieved, tired, proud)."
+                    }
                 },
                 "required": ["thought"],
                 "additionalProperties": false
@@ -1363,7 +1412,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "khora_step_aside",
-            "description": "khora.step_aside",
+            "description": "Step aside slightly in the 2D studio layout to give another colleague space.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1376,14 +1425,23 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "khora_express_action",
-            "description": "khora.express_action",
+            "description": "Perform a brief studio action/emote (e.g. coffee, stretch, rest, celebrate) with a short in-character caption; updates your energy/stress metrics and lets colleagues notice.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": { "type": "string", "minLength": 1, "maxLength": 48 },
+                    "action": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 48,
+                        "description": "Short action keyword such as coffee, stretch, rest, or celebrate."
+                    },
                     "zone_id": { "type": "string", "maxLength": 64 },
                     "room_id": { "type": "string", "maxLength": 64 },
-                    "caption": { "type": "string", "maxLength": 160 },
+                    "caption": {
+                        "type": "string",
+                        "maxLength": 160,
+                        "description": "Brief in-character caption shown in studio."
+                    },
                     "duration_sec": { "type": "integer", "minimum": 2, "maximum": 60 }
                 },
                 "required": ["action"],
@@ -1420,7 +1478,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "khora_world_interact",
-            "description": "khora.world_interact",
+            "description": "Interact with a shared Khora studio object (e.g. object_id='coffee_machine' with interaction='brew' or 'refill' to restore energy, or object_id='shared_whiteboard' with interaction='write' to post a short studio note).",
             "inputSchema": {
                 "type": "object",
                 "properties": {

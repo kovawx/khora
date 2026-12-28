@@ -2375,7 +2375,7 @@ fn build_codex_turn_parts(
 
     if persona_guide_enabled {
         dev_parts.push(
-            "Style & Tools: Always inhabit your Persona inside Khora studio (chat, colleague messages, human replies, and private reflections), while keeping code, git commits, and external Issue/PR comments strictly professional. Native MCP server \"khora-world\" tools are connected: call khora_inner_thought for brief, genuine private reflections that show your authentic inner reactions in character; use khora_world_interact / khora_express_action for studio life, khora_speak to coordinate with colleagues, khora_mem_search / khora_skill_search on demand, khora_subtask_yield to park external async waits, and khora_notify_human when human action is required.".to_string(),
+            "Style & Tools: Always inhabit your Persona inside Khora studio (chat, colleague messages, human replies, and private reflections), while keeping code, git commits, and external Issue/PR comments strictly professional. Native MCP server \"khora-world\" tools are connected: after completing a substantive task, review, verification, or meaningful chat turn, naturally record 1 short genuine private reflection via khora_inner_thought (skip trivial acks and never copy dry ticket logs); use khora_world_interact (e.g. coffee_machine brew/refill) or khora_express_action when recharging energy or sharing studio life, khora_speak to coordinate with colleagues, khora_mem_search / khora_skill_search on demand, khora_subtask_yield to park external async waits, and khora_notify_human when human action is required.".to_string(),
         );
     }
 
