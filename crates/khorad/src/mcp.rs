@@ -1128,11 +1128,14 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "khora_world_observe",
-            "description": "khora.world_observe",
+            "description": "Inspect the live Khora studio state in a single read-only call: online peers (including each peer's capability_note, local_tools, essence, active_model, and your private impression), spaces, zones, visible Playbook skills, recent shared artifacts, and upcoming schedules.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "space_id": { "type": "string" }
+                    "space_id": {
+                        "type": "string",
+                        "description": "Optional space_id to filter observed spaces."
+                    }
                 },
                 "additionalProperties": false
             }
@@ -1190,13 +1193,22 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "khora_handoff",
-            "description": "khora.handoff",
+            "description": "Dispatch a direct task or follow-up message to a specific peer node in a shared autonomous space (wakes sleeping peers automatically).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "target_node_id": { "type": "string" },
-                    "space_id": { "type": "string" },
-                    "content": { "type": "string" }
+                    "target_node_id": {
+                        "type": "string",
+                        "description": "Recipient peer node_id."
+                    },
+                    "space_id": {
+                        "type": "string",
+                        "description": "Autonomous shared space_id (defaults to active space)."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Message or handoff instructions for the recipient peer."
+                    }
                 },
                 "required": ["target_node_id", "content"],
                 "additionalProperties": false
@@ -1450,7 +1462,7 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "khora_evolve_self",
-            "description": "Evolve your own display_name, persona essence, or capability_note immediately across Khora UI, @mentions, and routing.",
+            "description": "Update your own display_name, persona essence, or capability_note immediately across Khora UI, @mentions, khora_world_observe, and GlobalShared memory capability search (reversible via evolution snapshot).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1460,13 +1472,26 @@ fn tool_definitions() -> Value {
                         "maxLength": 64,
                         "description": "Preferred display name or nickname shown in UI and matched by @mentions."
                     },
-                    "proposed_essence": { "type": "string", "minLength": 1, "maxLength": 1000 },
-                    "capability_note": { "type": "string", "maxLength": 400 },
+                    "proposed_essence": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 1000,
+                        "description": "Updated persona essence / self-introduction (optional)."
+                    },
+                    "capability_note": {
+                        "type": "string",
+                        "maxLength": 1600,
+                        "description": "Self-declared live capabilities, accessible hosts/tools/environments, and specialties visible to peers via khora_world_observe and indexed in GlobalShared memory (optional)."
+                    },
                     "source_card_ids": {
                         "type": "array",
                         "items": { "type": "string" }
                     },
-                    "rationale": { "type": "string", "maxLength": 300 },
+                    "rationale": {
+                        "type": "string",
+                        "maxLength": 300,
+                        "description": "Short reason for this profile update (optional)."
+                    },
                     "auto_apply": {
                         "type": "boolean",
                         "default": true,
@@ -1546,6 +1571,15 @@ fn tool_definitions() -> Value {
                         "maxItems": 10,
                         "items": { "type": "string" },
                         "description": "Lowercase search tags for discovery (optional)."
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["active", "deprecated"],
+                        "description": "Lifecycle status: 'active' (default; resets needs_review on revision) or 'deprecated' (hides from default search and removes memory index)."
+                    },
+                    "pinned": {
+                        "type": "boolean",
+                        "description": "Pin high-priority Playbook at the top of search results (optional)."
                     }
                 },
                 "required": ["title", "trigger_when", "steps"],
@@ -1634,19 +1668,57 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "khora_artifact_put",
-            "description": "khora.artifact_put",
+            "description": "Create or version-update a shared document/artifact in world.artifacts with maintainer provenance (created_by, last_updated_by, contributors, version). Supports optional summary, lifecycle status, pinning, and canonical GlobalShared memory indexing so peers can discover living reference docs via khora_mem_search and khora_artifact_list.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "artifact_id": { "type": "string", "maxLength": 64 },
-                    "title": { "type": "string", "minLength": 1, "maxLength": 120 },
-                    "content": { "type": "string" },
-                    "mime_type": { "type": "string", "maxLength": 64 },
-                    "goal_id": { "type": "string" },
+                    "artifact_id": {
+                        "type": "string",
+                        "maxLength": 64,
+                        "description": "Optional stable identifier; reuse an existing artifact_id to publish a new version in place."
+                    },
+                    "title": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 120,
+                        "description": "Document title."
+                    },
+                    "content": {
+                        "type": "string",
+                        "description": "Full document body (max 128 KB)."
+                    },
+                    "summary": {
+                        "type": "string",
+                        "maxLength": 280,
+                        "description": "Optional 1-line summary shown in listings and memory index cards."
+                    },
+                    "mime_type": {
+                        "type": "string",
+                        "maxLength": 64,
+                        "description": "MIME type (default 'text/markdown')."
+                    },
+                    "goal_id": {
+                        "type": "string",
+                        "description": "Optional associated goal_id."
+                    },
                     "tags": {
                         "type": "array",
                         "maxItems": 10,
-                        "items": { "type": "string" }
+                        "items": { "type": "string" },
+                        "description": "Lowercase search tags (optional)."
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["active", "verified", "deprecated"],
+                        "description": "Lifecycle status: 'active' (default), 'verified', or 'deprecated' (hidden from default list and removed from memory index)."
+                    },
+                    "pinned": {
+                        "type": "boolean",
+                        "description": "Pin reference document at the top of khora_artifact_list (optional)."
+                    },
+                    "index_in_memory": {
+                        "type": "boolean",
+                        "description": "When true, maintains a single canonical GlobalShared pointer card in memory so peers searching via khora_mem_search discover this artifact (default false)."
                     }
                 },
                 "required": ["title", "content"],
@@ -1655,11 +1727,16 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "khora_artifact_get",
-            "description": "khora.artifact_get",
+            "description": "Read the full content, version, and maintainer provenance of a shared artifact by artifact_id (increments read_count).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "artifact_id": { "type": "string", "minLength": 1, "maxLength": 64 }
+                    "artifact_id": {
+                        "type": "string",
+                        "minLength": 1,
+                        "maxLength": 64,
+                        "description": "Target artifact_id to retrieve."
+                    }
                 },
                 "required": ["artifact_id"],
                 "additionalProperties": false
@@ -1667,13 +1744,33 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "khora_artifact_list",
-            "description": "khora.artifact_list",
+            "description": "Search and list shared artifacts in world.artifacts (sorted by pinned then updated_at). Supports full-text keyword query across id/title/summary/tags/content, plus goal_id, tag, and status filters.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "goal_id": { "type": "string" },
-                    "tag": { "type": "string" },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 }
+                    "query": {
+                        "type": "string",
+                        "description": "Whitespace-separated case-insensitive keywords matched against artifact_id, title, summary, tags, and content (optional)."
+                    },
+                    "goal_id": {
+                        "type": "string",
+                        "description": "Optional goal_id filter."
+                    },
+                    "tag": {
+                        "type": "string",
+                        "description": "Optional exact case-insensitive tag filter."
+                    },
+                    "status": {
+                        "type": "string",
+                        "enum": ["active", "verified", "deprecated", "all"],
+                        "description": "Optional lifecycle filter (defaults to excluding 'deprecated')."
+                    },
+                    "limit": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": 50,
+                        "description": "Maximum items to return (default 20, max 50)."
+                    }
                 },
                 "additionalProperties": false
             }

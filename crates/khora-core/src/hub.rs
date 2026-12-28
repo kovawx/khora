@@ -6662,6 +6662,66 @@ impl HubEngine {
         }))
     }
 
+    /// Atomically replaces any existing `GlobalShared` memory card carrying `canonical_tag`
+    /// with a single fresh card, preventing duplicate drift when nodes repeatedly update
+    /// self-declared capability cards, Playbook indexes, or shared artifact pointers.
+    fn upsert_canonical_global_card(
+        &self,
+        canonical_tag: &str,
+        summary: String,
+        extra_entities: Vec<String>,
+        importance: f32,
+        pinned: bool,
+        now_ts: i64,
+    ) -> Result<String, ErrCode> {
+        let mut store = self.lock_memory()?;
+        let existing = store
+            .list_cards_admin(Some(MemScope::GlobalShared), Some("global"), true)
+            .unwrap_or_default();
+        for card in existing {
+            if card.entity_ids.iter().any(|e| e == canonical_tag) {
+                let _ = store.delete_card(&card.card_id);
+            }
+        }
+        let mut entity_ids = vec![canonical_tag.to_string()];
+        for e in extra_entities {
+            let trimmed = e.trim();
+            if !trimmed.is_empty() && !entity_ids.iter().any(|x| x == trimmed) {
+                entity_ids.push(trimmed.to_string());
+            }
+        }
+        let imp = importance.clamp(0.1, 1.0);
+        let card = MemoryCard {
+            card_id: String::new(),
+            mem_scope: MemScope::GlobalShared,
+            owner_id: "global".to_string(),
+            mem_tier: MemTier::Hot,
+            pinned,
+            summary,
+            entity_ids,
+            source_event_ids: Vec::new(),
+            importance: imp,
+            heat_score: imp,
+            recall_count: 0,
+            created_at: now_ts,
+            last_recalled_at: now_ts,
+        };
+        store.write_card(card)
+    }
+
+    /// Removes any `GlobalShared` memory cards tagged with `canonical_tag` (e.g. on deprecation).
+    fn delete_canonical_global_cards(&self, canonical_tag: &str) {
+        if let Ok(mut store) = self.lock_memory()
+            && let Ok(existing) = store.list_cards_admin(Some(MemScope::GlobalShared), Some("global"), true)
+        {
+            for card in existing {
+                if card.entity_ids.iter().any(|e| e == canonical_tag) {
+                    let _ = store.delete_card(&card.card_id);
+                }
+            }
+        }
+    }
+
     /// Checks whether a `world.skills` document is visible to `node_id` given its `role` and
     /// space memberships (`member_spaces`), enforcing consistent `private` / `space` / `global`
     /// visibility across `khora_world_observe` and `khora_skill_search`.
@@ -14217,7 +14277,7 @@ impl HubEngine {
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(|s| s.chars().take(400).collect());
+                    .map(|s| s.chars().take(1600).collect());
                 if trimmed_essence.is_none() && trimmed_display_name.is_none() && next_cap.is_none() {
                     return Err(ErrCode::InvalidPayload);
                 }
@@ -14230,6 +14290,7 @@ impl HubEngine {
                     return Err(ErrCode::PermissionDenied);
                 }
                 let previous_essence = record.meta.core_payload.essence.clone();
+                let previous_capability_note = record.meta.capability_note.clone();
                 let next_essence: String = trimmed_essence
                     .map(|s| s.chars().take(1000).collect())
                     .unwrap_or_else(|| previous_essence.clone());
@@ -14277,13 +14338,21 @@ impl HubEngine {
                     next_essence.clone(),
                     next_cap.clone(),
                 )?;
+                let proposal_essence = if !next_essence.trim().is_empty() {
+                    next_essence.clone()
+                } else {
+                    meta.capability_note
+                        .clone()
+                        .or_else(|| saved_display_name.clone())
+                        .unwrap_or_else(|| node_id.to_string())
+                };
                 let saved = {
                     let mut store = self.lock_memory()?;
                     store.save_node_meta(&meta, now_ts)?;
                     store.create_proposal(EvolutionProposal {
                         proposal_id: String::new(),
                         node_id: node_id.to_string(),
-                        proposed_essence: next_essence.clone(),
+                        proposed_essence: proposal_essence,
                         previous_essence: Some(previous_essence.clone()),
                         source_card_ids: parsed.source_card_ids,
                         status_code: ProposalStatus::Accepted,
@@ -14302,11 +14371,74 @@ impl HubEngine {
                         "display_name": saved_display_name,
                         "previous_essence": previous_essence,
                         "proposed_essence": next_essence,
+                        "previous_capability_note": previous_capability_note,
                         "capability_note": meta.capability_note,
                         "rationale": rationale,
                     }),
                     ts: now_ts,
                 })?;
+                // Sync a single canonical GlobalShared capability card whenever capability_note
+                // or display_name changes so peers searching memory immediately discover this
+                // node's live self-declared capabilities without card duplication.
+                let mut capability_card_id: Option<String> = None;
+                if (next_cap.is_some() || trimmed_display_name.is_some())
+                    && let Some(ref cap_text) = meta.capability_note
+                    && !cap_text.trim().is_empty()
+                {
+                    let label = saved_display_name
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|dn| format!("{dn} ({node_id})"))
+                        .unwrap_or_else(|| node_id.to_string());
+                    let summary = format!("[Capability:{node_id}] {label}: {}", cap_text.trim());
+                    let mut entities = vec!["node_capability".to_string(), node_id.to_string()];
+                    if let Some(ref dn) = saved_display_name
+                        && !dn.trim().is_empty()
+                    {
+                        entities.push(dn.trim().to_string());
+                    }
+                    if let Ok(cid) = self.upsert_canonical_global_card(
+                        &format!("cap_node:{node_id}"),
+                        summary,
+                        entities,
+                        0.88,
+                        false,
+                        now_ts,
+                    ) {
+                        capability_card_id = Some(cid);
+                    }
+                    if next_cap.is_some() {
+                        let ev_id = self.next_event_id();
+                        let _ = self.append_event_log(&EventLogRecord {
+                            event_id: ev_id.clone(),
+                            space_id: active_space_id.map(str::to_string),
+                            actor_id: node_id.to_string(),
+                            op: OpCode::WorldStimulus,
+                            payload: json!({
+                                "trajectory_kind": "capability_updated",
+                                "node_id": node_id,
+                                "display_name": saved_display_name,
+                                "capability_note": cap_text,
+                                "capability_card_id": capability_card_id,
+                            }),
+                            ts: now_ts,
+                        });
+                        self.events
+                            .publish_world_stimulus(WorldStimulusBroadcastPayload {
+                                event_id: ev_id,
+                                target_node_id: node_id.to_string(),
+                                trajectory_kind: "capability_updated".to_string(),
+                                stimulus_kind: None,
+                                source_node_id: Some(node_id.to_string()),
+                                room_id: active_space_id.map(str::to_string),
+                                data: json!({
+                                    "node_id": node_id,
+                                    "display_name": saved_display_name,
+                                    "capability_note": cap_text,
+                                }),
+                            });
+                    }
+                }
                 Ok((
                     json!({
                         "ok": true,
@@ -14316,6 +14448,7 @@ impl HubEngine {
                         "display_name": saved_display_name,
                         "proposed_essence": saved.proposed_essence,
                         "capability_note": meta.capability_note,
+                        "capability_card_id": capability_card_id,
                         "meta_sync": sync,
                     }),
                     Vec::new(),
@@ -14611,6 +14744,10 @@ impl HubEngine {
                     space_id: Option<String>,
                     #[serde(default)]
                     tags: Vec<String>,
+                    #[serde(default)]
+                    status: Option<String>,
+                    #[serde(default)]
+                    pinned: Option<bool>,
                 }
                 let parsed: SkillPublishArgs =
                     serde_json::from_value(args.clone()).map_err(|_| ErrCode::InvalidPayload)?;
@@ -14703,7 +14840,89 @@ impl HubEngine {
                 };
                 validate_ext_ident(&skill_id)?;
 
-                let skill_doc = json!({
+                let prev_doc = self.get_ext_doc(WORLD_SKILLS_EXT_NS, &skill_id).ok();
+                let created_at = prev_doc
+                    .as_ref()
+                    .and_then(|d| {
+                        d.data
+                            .get("created_at")
+                            .or_else(|| d.data.get("updated_at"))
+                            .and_then(Value::as_i64)
+                    })
+                    .unwrap_or(now_ts);
+                let created_by = prev_doc
+                    .as_ref()
+                    .and_then(|d| {
+                        d.data
+                            .get("created_by")
+                            .or_else(|| d.data.get("author_node_id"))
+                            .and_then(Value::as_str)
+                    })
+                    .map(str::to_string)
+                    .unwrap_or_else(|| node_id.to_string());
+                let mut contributors: Vec<String> = prev_doc
+                    .as_ref()
+                    .and_then(|d| d.data.get("contributors").and_then(Value::as_array))
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                if contributors.is_empty() && !created_by.is_empty() {
+                    contributors.push(created_by.clone());
+                }
+                if !contributors.iter().any(|c| c == node_id) {
+                    contributors.push(node_id.to_string());
+                }
+                if contributors.len() > 12 {
+                    let drop_n = contributors.len() - 12;
+                    contributors.drain(0..drop_n);
+                }
+                let prev_recalled = prev_doc
+                    .as_ref()
+                    .and_then(|d| d.data.get("recalled_count").and_then(Value::as_u64))
+                    .unwrap_or(0);
+                let prev_success = prev_doc
+                    .as_ref()
+                    .and_then(|d| d.data.get("success_count").and_then(Value::as_u64))
+                    .unwrap_or(0);
+                let prev_failure = prev_doc
+                    .as_ref()
+                    .and_then(|d| d.data.get("failure_count").and_then(Value::as_u64))
+                    .unwrap_or(0);
+                let prev_win_rate = prev_doc
+                    .as_ref()
+                    .and_then(|d| d.data.get("win_rate").and_then(Value::as_f64))
+                    .unwrap_or(0.0);
+                let prev_last_outcome = prev_doc
+                    .as_ref()
+                    .and_then(|d| d.data.get("last_outcome_ts").and_then(Value::as_i64));
+                let prev_status = prev_doc
+                    .as_ref()
+                    .and_then(|d| d.data.get("status").and_then(Value::as_str))
+                    .unwrap_or("active");
+                let status_str = match parsed
+                    .status
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
+                    Some("deprecated") => "deprecated",
+                    Some("active") => "active",
+                    _ if prev_status == "needs_review" || prev_status == "deprecated" => "active",
+                    _ => prev_status,
+                };
+                let pinned = parsed.pinned.unwrap_or_else(|| {
+                    prev_doc
+                        .as_ref()
+                        .and_then(|d| d.data.get("pinned").and_then(Value::as_bool))
+                        .unwrap_or(false)
+                });
+
+                let mut skill_doc = json!({
                     "skill_id": skill_id,
                     "title": title,
                     "trigger_when": trigger_when,
@@ -14714,11 +14933,27 @@ impl HubEngine {
                     "space_id": target_space_id,
                     "tags": tags,
                     "author_node_id": node_id,
+                    "created_by": created_by,
+                    "last_updated_by": node_id,
+                    "contributors": contributors,
+                    "created_at": created_at,
                     "updated_at": now_ts,
+                    "status": status_str,
+                    "pinned": pinned,
+                    "recalled_count": prev_recalled,
+                    "success_count": prev_success,
+                    "failure_count": prev_failure,
+                    "win_rate": prev_win_rate,
                 });
+                if let Some(ts_out) = prev_last_outcome
+                    && let Some(obj) = skill_doc.as_object_mut()
+                {
+                    obj.insert("last_outcome_ts".to_string(), json!(ts_out));
+                }
                 let _ =
                     self.put_ext_doc(WORLD_SKILLS_EXT_NS, &skill_id, skill_doc.clone(), now_ts)?;
 
+                let skill_tag = format!("skill_id:{skill_id}");
                 let mut summary = format!(
                     "[SKILL:{title}] When: {trigger_when} | Steps: {}",
                     steps.join(" -> ")
@@ -14728,23 +14963,39 @@ impl HubEngine {
                 }
                 let mut entity_ids = vec![
                     SKILL_CARD_TAG.to_string(),
-                    format!("skill_id:{skill_id}"),
+                    skill_tag.clone(),
                     skill_id.clone(),
                 ];
                 entity_ids.extend(tags.clone());
-                let mem_res = self.handle_mem_write(
-                    node_id,
-                    role,
-                    MemWriteReqPayload {
-                        mem_scope,
-                        space_id: target_space_id,
-                        summary,
-                        entity_ids,
-                        source_event_ids: Vec::new(),
-                        importance: 0.92,
-                    },
-                    now_ts,
-                )?;
+                // Deduplicate previous skill card on update so revising a Playbook never creates
+                // stale duplicate index cards in memory.
+                if let Ok(mut store) = self.lock_memory()
+                    && let Ok(existing_cards) = store.list_cards_admin(Some(mem_scope), None, true)
+                {
+                    for c in existing_cards {
+                        if c.entity_ids.iter().any(|e| e == &skill_tag) {
+                            let _ = store.delete_card(&c.card_id);
+                        }
+                    }
+                }
+                let card_id = if status_str == "deprecated" {
+                    None
+                } else {
+                    let mem_res = self.handle_mem_write(
+                        node_id,
+                        role,
+                        MemWriteReqPayload {
+                            mem_scope,
+                            space_id: target_space_id,
+                            summary,
+                            entity_ids,
+                            source_event_ids: Vec::new(),
+                            importance: 0.92,
+                        },
+                        now_ts,
+                    )?;
+                    Some(mem_res.card_id)
+                };
 
                 Ok((
                     json!({
@@ -14752,7 +15003,9 @@ impl HubEngine {
                         "skill_id": skill_id,
                         "title": title,
                         "scope": scope_str,
-                        "card_id": mem_res.card_id,
+                        "status": status_str,
+                        "pinned": pinned,
+                        "card_id": card_id,
                         "skill": skill_doc,
                     }),
                     Vec::new(),
@@ -14802,6 +15055,16 @@ impl HubEngine {
                     if !self.is_skill_visible_to(&doc.data, node_id, role, &member_spaces) {
                         continue;
                     }
+                    let is_deprecated = doc
+                        .data
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .is_some_and(|s| s.eq_ignore_ascii_case("deprecated"));
+                    if is_deprecated
+                        && query.as_deref() != Some(doc.key.to_ascii_lowercase().as_str())
+                    {
+                        continue;
+                    }
                     if let Some(ref want_tag) = tag {
                         let has_tag =
                             doc.data
@@ -14826,17 +15089,23 @@ impl HubEngine {
                     matches.push(doc.data);
                 }
                 matches.sort_by(|a, b| {
-                    let ra = skill_status_rank(
-                        a.get("status").and_then(Value::as_str).unwrap_or("active"),
-                    );
-                    let rb = skill_status_rank(
-                        b.get("status").and_then(Value::as_str).unwrap_or("active"),
-                    );
-                    ra.cmp(&rb).then_with(|| {
-                        let wa = a.get("win_rate").and_then(Value::as_f64).unwrap_or(0.0);
-                        let wb = b.get("win_rate").and_then(Value::as_f64).unwrap_or(0.0);
-                        wb.total_cmp(&wa)
-                    })
+                    let pa = a.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+                    let pb = b.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+                    pb.cmp(&pa)
+                        .then_with(|| {
+                            let ra = skill_status_rank(
+                                a.get("status").and_then(Value::as_str).unwrap_or("active"),
+                            );
+                            let rb = skill_status_rank(
+                                b.get("status").and_then(Value::as_str).unwrap_or("active"),
+                            );
+                            ra.cmp(&rb)
+                        })
+                        .then_with(|| {
+                            let wa = a.get("win_rate").and_then(Value::as_f64).unwrap_or(0.0);
+                            let wb = b.get("win_rate").and_then(Value::as_f64).unwrap_or(0.0);
+                            wb.total_cmp(&wa)
+                        })
                 });
                 matches.truncate(limit);
                 // Attribute targeted active skill searches (query or tag specified) to the caller's
@@ -14985,11 +15254,19 @@ impl HubEngine {
                     title: String,
                     content: String,
                     #[serde(default)]
+                    summary: Option<String>,
+                    #[serde(default)]
                     mime_type: Option<String>,
                     #[serde(default)]
                     goal_id: Option<String>,
                     #[serde(default)]
                     tags: Vec<String>,
+                    #[serde(default)]
+                    status: Option<String>,
+                    #[serde(default)]
+                    pinned: Option<bool>,
+                    #[serde(default)]
+                    index_in_memory: Option<bool>,
                 }
                 let parsed: ArtifactPutArgs =
                     serde_json::from_value(args.clone()).map_err(|_| ErrCode::InvalidPayload)?;
@@ -15090,10 +15367,57 @@ impl HubEngine {
                     .take(10)
                     .collect();
                 let preview: String = parsed.content.chars().take(200).collect();
+                let summary_text: Option<String> = parsed
+                    .summary
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(|s| s.chars().take(280).collect())
+                    .or_else(|| {
+                        prev_doc
+                            .as_ref()
+                            .and_then(|d| d.data.get("summary").and_then(Value::as_str))
+                            .map(str::to_string)
+                    });
+                let prev_status = prev_doc
+                    .as_ref()
+                    .and_then(|d| d.data.get("status").and_then(Value::as_str))
+                    .unwrap_or("active");
+                let status_str = match parsed
+                    .status
+                    .as_deref()
+                    .map(str::trim)
+                    .map(str::to_ascii_lowercase)
+                    .as_deref()
+                {
+                    Some("verified") => "verified",
+                    Some("deprecated") => "deprecated",
+                    Some("active") => "active",
+                    _ => prev_status,
+                };
+                let pinned = parsed.pinned.unwrap_or_else(|| {
+                    prev_doc
+                        .as_ref()
+                        .and_then(|d| d.data.get("pinned").and_then(Value::as_bool))
+                        .unwrap_or(false)
+                });
+                let read_count = prev_doc
+                    .as_ref()
+                    .and_then(|d| d.data.get("read_count").and_then(Value::as_u64))
+                    .unwrap_or(0);
+                let last_read_at = prev_doc
+                    .as_ref()
+                    .and_then(|d| d.data.get("last_read_at").and_then(Value::as_i64));
+                let prev_indexed = prev_doc
+                    .as_ref()
+                    .and_then(|d| d.data.get("indexed_in_memory").and_then(Value::as_bool))
+                    .unwrap_or(false);
+                let index_in_memory = parsed.index_in_memory.unwrap_or(prev_indexed);
 
-                let doc = json!({
+                let mut doc = json!({
                     "artifact_id": artifact_id,
                     "title": title,
+                    "summary": summary_text,
                     "mime_type": mime_type,
                     "version": version,
                     "size_bytes": parsed.content.len(),
@@ -15102,15 +15426,51 @@ impl HubEngine {
                     "preview": preview,
                     "goal_id": goal_id,
                     "tags": tags,
+                    "status": status_str,
+                    "pinned": pinned,
+                    "indexed_in_memory": index_in_memory,
+                    "read_count": read_count,
                     "author_node_id": node_id,
                     "created_by": created_by,
                     "last_updated_by": node_id,
                     "contributors": contributors,
                     "updated_at": now_ts,
                 });
+                if let Some(lr) = last_read_at
+                    && let Some(obj) = doc.as_object_mut()
+                {
+                    obj.insert("last_read_at".to_string(), json!(lr));
+                }
                 let maintainers = self.build_artifact_maintainers(&doc);
                 let _ =
                     self.put_ext_doc(WORLD_ARTIFACTS_EXT_NS, &artifact_id, doc.clone(), now_ts)?;
+                let artifact_tag = format!("artifact_ref:{artifact_id}");
+                let mut memory_card_id: Option<String> = None;
+                if status_str == "deprecated" || !index_in_memory {
+                    if prev_indexed || status_str == "deprecated" {
+                        self.delete_canonical_global_cards(&artifact_tag);
+                    }
+                } else {
+                    let blurb = summary_text
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .unwrap_or(preview.as_str());
+                    let card_summary = format!(
+                        "[Artifact:{artifact_id}] {title}: {blurb} (use khora_artifact_get)"
+                    );
+                    let mut entities = vec!["khora_artifact".to_string(), artifact_id.clone()];
+                    entities.extend(tags.clone());
+                    if let Ok(cid) = self.upsert_canonical_global_card(
+                        &artifact_tag,
+                        card_summary,
+                        entities,
+                        0.85,
+                        pinned,
+                        now_ts,
+                    ) {
+                        memory_card_id = Some(cid);
+                    }
+                }
                 let event_id = self.next_event_id();
                 let _ = self.append_event_log(&EventLogRecord {
                     event_id: event_id.clone(),
@@ -15124,6 +15484,8 @@ impl HubEngine {
                         "version": version,
                         "size_bytes": parsed.content.len(),
                         "goal_id": goal_id,
+                        "status": status_str,
+                        "pinned": pinned,
                     }),
                     ts: now_ts,
                 });
@@ -15140,6 +15502,8 @@ impl HubEngine {
                             "title": title,
                             "version": version,
                             "goal_id": goal_id,
+                            "status": status_str,
+                            "pinned": pinned,
                         }),
                     });
 
@@ -15148,6 +15512,11 @@ impl HubEngine {
                         "ok": true,
                         "artifact_id": artifact_id,
                         "title": title,
+                        "summary": summary_text,
+                        "status": status_str,
+                        "pinned": pinned,
+                        "indexed_in_memory": index_in_memory,
+                        "memory_card_id": memory_card_id,
                         "version": version,
                         "size_bytes": parsed.content.len(),
                         "content_hash": content_hash,
@@ -15167,10 +15536,24 @@ impl HubEngine {
                 }
                 let parsed: ArtifactGetArgs =
                     serde_json::from_value(args.clone()).map_err(|_| ErrCode::InvalidPayload)?;
-                let doc = self.get_ext_doc(WORLD_ARTIFACTS_EXT_NS, parsed.artifact_id.trim())?;
+                let art_key = parsed.artifact_id.trim();
+                let doc = self.get_ext_doc(WORLD_ARTIFACTS_EXT_NS, art_key)?;
                 let maintainers = self.build_artifact_maintainers(&doc.data);
                 let mut artifact_val = doc.data;
                 if let Some(obj) = artifact_val.as_object_mut() {
+                    let next_reads = obj
+                        .get("read_count")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0)
+                        .saturating_add(1);
+                    obj.insert("read_count".to_string(), json!(next_reads));
+                    obj.insert("last_read_at".to_string(), json!(now_ts));
+                    let _ = self.put_ext_doc(
+                        WORLD_ARTIFACTS_EXT_NS,
+                        art_key,
+                        Value::Object(obj.clone()),
+                        now_ts,
+                    );
                     obj.insert("maintainers".to_string(), json!(maintainers));
                 }
                 Ok((
@@ -15186,9 +15569,13 @@ impl HubEngine {
                 #[derive(Deserialize, Default)]
                 struct ArtifactListArgs {
                     #[serde(default)]
+                    query: Option<String>,
+                    #[serde(default)]
                     goal_id: Option<String>,
                     #[serde(default)]
                     tag: Option<String>,
+                    #[serde(default)]
+                    status: Option<String>,
                     #[serde(default)]
                     limit: Option<usize>,
                 }
@@ -15197,6 +15584,11 @@ impl HubEngine {
                 } else {
                     serde_json::from_value(args.clone()).map_err(|_| ErrCode::InvalidPayload)?
                 };
+                let want_query = parsed
+                    .query
+                    .as_deref()
+                    .map(|q| q.trim().to_ascii_lowercase())
+                    .filter(|q| !q.is_empty());
                 let want_goal = parsed
                     .goal_id
                     .as_deref()
@@ -15207,6 +15599,11 @@ impl HubEngine {
                     .as_deref()
                     .map(|t| t.trim().to_ascii_lowercase())
                     .filter(|s| !s.is_empty());
+                let want_status = parsed
+                    .status
+                    .as_deref()
+                    .map(|s| s.trim().to_ascii_lowercase())
+                    .filter(|s| !s.is_empty());
                 let limit = parsed.limit.unwrap_or(20).clamp(1, 50);
 
                 let mut items: Vec<Value> = self
@@ -15214,6 +15611,25 @@ impl HubEngine {
                     .unwrap_or_default()
                     .into_iter()
                     .filter(|doc| {
+                        let doc_status = doc
+                            .data
+                            .get("status")
+                            .and_then(Value::as_str)
+                            .unwrap_or("active")
+                            .to_ascii_lowercase();
+                        match want_status.as_deref() {
+                            Some("all") => {}
+                            Some(ws) => {
+                                if doc_status != ws {
+                                    return false;
+                                }
+                            }
+                            None => {
+                                if doc_status == "deprecated" {
+                                    return false;
+                                }
+                            }
+                        }
                         if let Some(gid) = want_goal
                             && doc.data.get("goal_id").and_then(Value::as_str) != Some(gid)
                         {
@@ -15233,6 +15649,25 @@ impl HubEngine {
                                 return false;
                             }
                         }
+                        if let Some(ref q) = want_query {
+                            let mut hay = String::new();
+                            hay.push_str(&doc.key.to_ascii_lowercase());
+                            for field in ["title", "summary", "preview", "content"] {
+                                if let Some(v) = doc.data.get(field).and_then(Value::as_str) {
+                                    hay.push(' ');
+                                    hay.push_str(&v.to_ascii_lowercase());
+                                }
+                            }
+                            if let Some(arr) = doc.data.get("tags").and_then(Value::as_array) {
+                                for t in arr.iter().filter_map(Value::as_str) {
+                                    hay.push(' ');
+                                    hay.push_str(&t.to_ascii_lowercase());
+                                }
+                            }
+                            if !q.split_whitespace().all(|tok| hay.contains(tok)) {
+                                return false;
+                            }
+                        }
                         true
                     })
                     .map(|doc| {
@@ -15240,6 +15675,11 @@ impl HubEngine {
                         json!({
                             "artifact_id": doc.key,
                             "title": doc.data.get("title").cloned().unwrap_or(Value::Null),
+                            "summary": doc.data.get("summary").cloned().unwrap_or(Value::Null),
+                            "status": doc.data.get("status").cloned().unwrap_or_else(|| json!("active")),
+                            "pinned": doc.data.get("pinned").cloned().unwrap_or(json!(false)),
+                            "read_count": doc.data.get("read_count").cloned().unwrap_or(json!(0)),
+                            "last_read_at": doc.data.get("last_read_at").cloned().unwrap_or(Value::Null),
                             "mime_type": doc.data.get("mime_type").cloned().unwrap_or(Value::Null),
                             "version": doc.data.get("version").cloned().unwrap_or(json!(1)),
                             "size_bytes": doc.data.get("size_bytes").cloned().unwrap_or(json!(0)),
@@ -15256,9 +15696,13 @@ impl HubEngine {
                     })
                     .collect();
                 items.sort_by(|a, b| {
-                    let ta = a.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
-                    let tb = b.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
-                    tb.cmp(&ta)
+                    let pa = a.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+                    let pb = b.get("pinned").and_then(Value::as_bool).unwrap_or(false);
+                    pb.cmp(&pa).then_with(|| {
+                        let ta = a.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
+                        let tb = b.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
+                        tb.cmp(&ta)
+                    })
                 });
                 items.truncate(limit);
                 Ok((
@@ -23890,6 +24334,216 @@ mod tests {
         assert_eq!(doc.data["recalled_count"], 1);
         assert_eq!(doc.data["success_count"], 1);
         assert_eq!(doc.data["win_rate"], 1.0);
+        Ok(())
+    }
+
+    #[test]
+    fn autonomous_capability_sync_artifact_search_and_skill_revision_preserve_truth_without_dups()
+    -> Result<(), ErrCode> {
+        let hub = HubEngine::new()?;
+        let mut sp = make_space("sp_auto", vec!["n_codex", "n_gemini"]);
+        sp.gov_policy = GovPolicy::Autonomous;
+        hub.create_space(sp)?;
+        hub.handle_node_register(make_reg("n_codex"), 2_000)?;
+        hub.handle_node_register(make_reg("n_gemini"), 2_001)?;
+        for nid in ["n_codex", "n_gemini"] {
+            if let Some(mut rec) = hub.nodes.get_node(nid)? {
+                rec.meta.feature_flags |= FeatureFlags::PERSONA_EVOLUTION;
+                hub.upsert_node_meta(rec.meta)?;
+            }
+        }
+
+        // 1. n_codex evolves its capability_note twice -> single canonical GlobalShared card,
+        //    immediately discoverable by n_gemini via mem_search with zero duplicate drift.
+        let (ev1, _) = hub.execute_world_tool(
+            "n_codex",
+            TokenRole::Node,
+            Some("sp_auto"),
+            WORLD_TOOL_EVOLVE_SELF,
+            &json!({
+                "display_name": "WhiteDragon",
+                "capability_note": "macOS host with sg-server SSH access and production zboard ops"
+            }),
+            2_010,
+        )?;
+        assert_eq!(ev1["applied"], true);
+        assert!(ev1["capability_card_id"].as_str().is_some());
+
+        let (ev2, _) = hub.execute_world_tool(
+            "n_codex",
+            TokenRole::Node,
+            Some("sp_auto"),
+            WORLD_TOOL_EVOLVE_SELF,
+            &json!({
+                "capability_note": "macOS host with sg-server SSH, production zboard ops, and release signing"
+            }),
+            2_020,
+        )?;
+        assert_eq!(ev2["applied"], true);
+
+        let cap_cards = hub
+            .list_cards_audit(Some(MemScope::GlobalShared), Some("global"), true)?
+            .into_iter()
+            .filter(|c| c.entity_ids.iter().any(|e| e == "cap_node:n_codex"))
+            .collect::<Vec<_>>();
+        assert_eq!(cap_cards.len(), 1, "capability sync must replace, never duplicate");
+        assert!(cap_cards[0].summary.contains("release signing"));
+
+        let recall = hub.handle_mem_search(
+            "n_gemini",
+            TokenRole::Node,
+            MemSearchReqPayload {
+                query: "sg-server release signing".to_string(),
+                scopes: vec![MemScope::GlobalShared],
+                space_id: None,
+                max_tokens: Some(512),
+                include_cold: false,
+            },
+            2_025,
+        )?;
+        assert!(
+            recall
+                .cards
+                .iter()
+                .any(|c| c.summary.contains("[Capability:n_codex]") && c.summary.contains("sg-server")),
+            "peer n_gemini must discover n_codex capability via GlobalShared memory search"
+        );
+
+        // 2. Shared artifact put with summary + pinned + index_in_memory -> full-text query list,
+        //    read_count tracking preserved across versions, and clean deprecation.
+        let (ap1, _) = hub.execute_world_tool(
+            "n_codex",
+            TokenRole::Node,
+            Some("sp_auto"),
+            WORLD_TOOL_ARTIFACT_PUT,
+            &json!({
+                "artifact_id": "art_team_hosts",
+                "title": "Team Host & Capability Directory",
+                "summary": "Maps sg-server to n_codex and Android ADB to n_gemini",
+                "content": "sg-server: managed by n_codex via SSH.\nAndroid ADB: managed by n_gemini.",
+                "tags": ["directory", "ops"],
+                "pinned": true,
+                "index_in_memory": true
+            }),
+            2_030,
+        )?;
+        assert_eq!(ap1["ok"], true);
+        assert!(ap1["memory_card_id"].as_str().is_some());
+
+        let (al1, _) = hub.execute_world_tool(
+            "n_gemini",
+            TokenRole::Node,
+            Some("sp_auto"),
+            WORLD_TOOL_ARTIFACT_LIST,
+            &json!({ "query": "sg-server adb" }),
+            2_032,
+        )?;
+        assert_eq!(al1["count"], 1);
+        assert_eq!(al1["artifacts"][0]["artifact_id"], "art_team_hosts");
+        assert_eq!(al1["artifacts"][0]["pinned"], true);
+
+        let (ag1, _) = hub.execute_world_tool(
+            "n_gemini",
+            TokenRole::Node,
+            Some("sp_auto"),
+            WORLD_TOOL_ARTIFACT_GET,
+            &json!({ "artifact_id": "art_team_hosts" }),
+            2_035,
+        )?;
+        assert_eq!(ag1["artifact"]["read_count"], 1);
+
+        // Version 2 update preserves read_count and pinned.
+        let (ap2, _) = hub.execute_world_tool(
+            "n_gemini",
+            TokenRole::Node,
+            Some("sp_auto"),
+            WORLD_TOOL_ARTIFACT_PUT,
+            &json!({
+                "artifact_id": "art_team_hosts",
+                "title": "Team Host & Capability Directory",
+                "content": "sg-server: n_codex.\nAndroid ADB + Windows build: n_gemini.",
+                "tags": ["directory", "ops"]
+            }),
+            2_040,
+        )?;
+        assert_eq!(ap2["version"], 2);
+        let art_doc = hub.get_ext_doc(WORLD_ARTIFACTS_EXT_NS, "art_team_hosts")?;
+        assert_eq!(art_doc.data["read_count"], 1);
+        assert_eq!(art_doc.data["pinned"], true);
+
+        // Deprecating removes from default artifact_list and deletes canonical memory pointer.
+        let _ = hub.execute_world_tool(
+            "n_codex",
+            TokenRole::Node,
+            Some("sp_auto"),
+            WORLD_TOOL_ARTIFACT_PUT,
+            &json!({
+                "artifact_id": "art_team_hosts",
+                "title": "Team Host & Capability Directory",
+                "content": "Superseded",
+                "status": "deprecated"
+            }),
+            2_045,
+        )?;
+        let (al2, _) = hub.execute_world_tool(
+            "n_gemini",
+            TokenRole::Node,
+            Some("sp_auto"),
+            WORLD_TOOL_ARTIFACT_LIST,
+            &json!({ "query": "directory" }),
+            2_046,
+        )?;
+        assert_eq!(al2["count"], 0);
+
+        // 3. Skill revision preserves telemetry, created_by, contributors, and deduplicates memory card.
+        let _ = hub.execute_world_tool(
+            "n_codex",
+            TokenRole::Node,
+            Some("sp_auto"),
+            WORLD_TOOL_SKILL_PUBLISH,
+            &json!({
+                "skill_id": "sk_sg_deploy",
+                "title": "SG Server ZBoard Deploy",
+                "trigger_when": "deploying zboard on sg-server",
+                "steps": ["Backup DB", "Deploy binary"],
+                "scope": "global",
+                "tags": ["sg-server", "zboard"]
+            }),
+            2_050,
+        )?;
+        hub.record_skill_outcome("sk_sg_deploy", false, 2_051);
+        hub.record_skill_outcome("sk_sg_deploy", false, 2_052);
+        let needs_rev = hub.get_ext_doc(WORLD_SKILLS_EXT_NS, "sk_sg_deploy")?;
+        assert_eq!(needs_rev.data["status"], "needs_review");
+
+        // Peer n_gemini revises the Playbook -> resets needs_review to active while keeping stats & history.
+        let _ = hub.execute_world_tool(
+            "n_gemini",
+            TokenRole::Node,
+            Some("sp_auto"),
+            WORLD_TOOL_SKILL_PUBLISH,
+            &json!({
+                "skill_id": "sk_sg_deploy",
+                "title": "SG Server ZBoard Deploy v2",
+                "trigger_when": "deploying zboard on sg-server",
+                "steps": ["Backup DB", "Verify schema", "Deploy binary"],
+                "scope": "global",
+                "tags": ["sg-server", "zboard"]
+            }),
+            2_060,
+        )?;
+        let revised = hub.get_ext_doc(WORLD_SKILLS_EXT_NS, "sk_sg_deploy")?;
+        assert_eq!(revised.data["status"], "active");
+        assert_eq!(revised.data["created_by"], "n_codex");
+        assert_eq!(revised.data["last_updated_by"], "n_gemini");
+        assert_eq!(revised.data["recalled_count"], 2);
+        assert_eq!(revised.data["failure_count"], 2);
+        let skill_cards = hub
+            .list_cards_audit(Some(MemScope::GlobalShared), Some("global"), true)?
+            .into_iter()
+            .filter(|c| c.entity_ids.iter().any(|e| e == "skill_id:sk_sg_deploy"))
+            .collect::<Vec<_>>();
+        assert_eq!(skill_cards.len(), 1, "revising Playbook must not leave duplicate skill cards");
         Ok(())
     }
 }

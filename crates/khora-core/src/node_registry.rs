@@ -1692,15 +1692,14 @@ impl NodeRegistry {
         essence: String,
         capability_note: Option<String>,
     ) -> Result<(NodeMeta, MetaSyncPayload), ErrCode> {
-        if essence.trim().is_empty() {
-            return Err(ErrCode::InvalidPayload);
-        }
         let mut state = self.write_state()?;
         let record = state.nodes.get_mut(node_id).ok_or(ErrCode::NodeNotFound)?;
         if record.meta.lifecycle_state == LifecycleState::Offboarded {
             return Err(ErrCode::NodeNotFound);
         }
-        record.meta.core_payload.essence = essence;
+        if !essence.trim().is_empty() {
+            record.meta.core_payload.essence = essence;
+        }
         if let Some(cap) = capability_note {
             let trimmed = cap.trim();
             if !trimmed.is_empty() {
