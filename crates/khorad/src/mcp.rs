@@ -1267,12 +1267,15 @@ fn tool_definitions() -> Value {
         },
         {
             "name": "khora_goal_add_subtask",
-            "description": "khora.goal_add_subtask",
+            "description": "Add a subtask to an active Goal. Omit subtask_id to let Hub auto-generate a unique ID; if you supply an explicit subtask_id, it must be globally unique across existing goals.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "goal_id": { "type": "string" },
-                    "subtask_id": { "type": "string" },
+                    "subtask_id": {
+                        "type": "string",
+                        "description": "Optional globally unique subtask_id; omit to auto-generate."
+                    },
                     "owner_node_id": { "type": "string" },
                     "verifier_node_id": { "type": "string" },
                     "depends_on": {

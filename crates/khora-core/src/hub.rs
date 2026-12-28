@@ -3292,16 +3292,29 @@ impl HubEngine {
             }
         }
 
-        let subtask_id = body
+        let requested_id = body
             .subtask_id
             .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| {
-                let seq = self.subtask_seq.fetch_add(1, Ordering::Relaxed);
-                format!("st_{now_ts}_{seq}")
-            });
+            .map(str::to_string);
+        let subtask_id = {
+            let store = self.lock_memory()?;
+            if let Some(explicit) = requested_id {
+                if store.get_subtask(&explicit)?.is_some() {
+                    return Err(ErrCode::InvalidPayload);
+                }
+                explicit
+            } else {
+                loop {
+                    let seq = self.subtask_seq.fetch_add(1, Ordering::Relaxed);
+                    let candidate = format!("st_{now_ts}_{seq}");
+                    if store.get_subtask(&candidate)?.is_none() {
+                        break candidate;
+                    }
+                }
+            }
+        };
 
         let depends_on: Vec<String> = body
             .depends_on
@@ -24529,6 +24542,110 @@ mod tests {
             .filter(|c| c.entity_ids.iter().any(|e| e == "skill_id:sk_sg_deploy"))
             .collect::<Vec<_>>();
         assert_eq!(skill_cards.len(), 1, "revising Playbook must not leave duplicate skill cards");
+        Ok(())
+    }
+
+    #[test]
+    fn add_subtask_rejects_cross_goal_id_collision_and_prune_storage_cleans_aged_terminal_goals()
+    -> Result<(), ErrCode> {
+        let hub = HubEngine::new()?;
+        let mut sp = make_space("sp_prune", vec!["n_a", "n_b"]);
+        sp.gov_policy = GovPolicy::Autonomous;
+        hub.create_space(sp)?;
+        hub.handle_node_register(make_reg("n_a"), 1_000)?;
+        hub.handle_node_register(make_reg("n_b"), 1_001)?;
+
+        let g1 = hub.create_goal(
+            "admin_0",
+            CreateGoalBody {
+                goal_id: Some("g_old".to_string()),
+                space_id: "sp_prune".to_string(),
+                objective: "Old completed nightly goal".to_string(),
+                acceptance_criteria: None,
+                max_retries: Some(1),
+            },
+            1_005,
+        )?;
+        let _ = hub.add_subtask(
+            &g1.goal_id,
+            CreateSubtaskBody {
+                subtask_id: Some("nightly_report".to_string()),
+                owner_node_id: Some("n_a".to_string()),
+                verifier_node_id: Some("n_b".to_string()),
+                depends_on: Vec::new(),
+                required_caps: Vec::new(),
+                resource_locks: Vec::new(),
+                reasoning_effort: None,
+                content: "Old report".to_string(),
+                max_retries: Some(1),
+            },
+            1_010,
+        )?;
+        let _ = hub.complete_subtask("n_a", "nightly_report", true, "old report done".to_string(), 1_015)?;
+        let _ = hub.verify_subtask("n_b", "nightly_report", true, "lgtm".to_string(), 1_020)?;
+        let g1_done = hub.get_goal_with_subtasks(&g1.goal_id)?;
+        assert_eq!(g1_done.goal.status, GoalStatus::Completed);
+
+        // Creating a second goal and reusing `subtask_id = "nightly_report"` must FAIL cleanly
+        // and NEVER mutate g_old's completed subtask back to Pending!
+        let g2 = hub.create_goal(
+            "admin_0",
+            CreateGoalBody {
+                goal_id: Some("g_new".to_string()),
+                space_id: "sp_prune".to_string(),
+                objective: "New nightly goal".to_string(),
+                acceptance_criteria: None,
+                max_retries: Some(1),
+            },
+            2_000,
+        )?;
+        let err = hub
+            .add_subtask(
+                &g2.goal_id,
+                CreateSubtaskBody {
+                    subtask_id: Some("nightly_report".to_string()),
+                    owner_node_id: Some("n_a".to_string()),
+                    verifier_node_id: Some("n_b".to_string()),
+                    depends_on: Vec::new(),
+                    required_caps: Vec::new(),
+                    resource_locks: Vec::new(),
+                    reasoning_effort: None,
+                    content: "New report colliding with old id".to_string(),
+                    max_retries: Some(1),
+                },
+                2_010,
+            )
+            .expect_err("reusing existing subtask_id across goals must be rejected");
+        assert_eq!(err, ErrCode::InvalidPayload);
+        let old_still_done = hub.get_goal_with_subtasks(&g1.goal_id)?;
+        assert_eq!(old_still_done.subtasks[0].status, SubtaskStatus::Done);
+
+        // Omitting subtask_id generates a guaranteed-unique ID cleanly.
+        let (auto_st, _) = hub.add_subtask(
+            &g2.goal_id,
+            CreateSubtaskBody {
+                subtask_id: None,
+                owner_node_id: Some("n_a".to_string()),
+                verifier_node_id: Some("n_b".to_string()),
+                depends_on: Vec::new(),
+                required_caps: Vec::new(),
+                resource_locks: Vec::new(),
+                reasoning_effort: None,
+                content: "Auto-id report".to_string(),
+                max_retries: Some(1),
+            },
+            2_015,
+        )?;
+        assert!(auto_st.subtask_id.starts_with("st_"));
+
+        // Running storage retention >30 days later prunes completed g_old + its subtask,
+        // while keeping active g_new intact!
+        let future_ts = 1_020 + 35 * 86_400;
+        let report = hub.prune_storage(future_ts, false)?;
+        assert_eq!(report.pruned_goals, 1);
+        assert_eq!(report.pruned_subtasks, 1);
+        assert!(hub.get_goal_with_subtasks(&g1.goal_id).is_err());
+        assert!(hub.get_goal_with_subtasks(&g2.goal_id).is_ok());
         Ok(())
     }
 }

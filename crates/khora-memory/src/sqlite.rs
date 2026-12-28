@@ -278,6 +278,10 @@ pub struct StorageRetentionPolicy {
     /// Maximum age in days for `world.artifacts` and `world.subtask_progress` ext docs (`0` disables).
     #[serde(default = "default_artifact_retention_days")]
     pub artifact_retention_days: u32,
+    /// Maximum age in days for terminal `goals` (`Completed`/`Failed`/`Cancelled`), their
+    /// `goal_subtasks`, and auxiliary goal/subtask ext docs (`0` disables).
+    #[serde(default = "default_completed_goal_retention_days")]
+    pub completed_goal_retention_days: u32,
     /// Maximum age in days for resolved `evolution_proposals` (`0` disables).
     #[serde(default = "default_resolved_proposal_retention_days")]
     pub resolved_proposal_retention_days: u32,
@@ -307,6 +311,9 @@ fn default_event_log_max_rows() -> u64 {
 fn default_artifact_retention_days() -> u32 {
     30
 }
+fn default_completed_goal_retention_days() -> u32 {
+    30
+}
 fn default_resolved_proposal_retention_days() -> u32 {
     30
 }
@@ -329,6 +336,7 @@ impl Default for StorageRetentionPolicy {
             event_log_retention_days: default_event_log_retention_days(),
             event_log_max_rows: default_event_log_max_rows(),
             artifact_retention_days: default_artifact_retention_days(),
+            completed_goal_retention_days: default_completed_goal_retention_days(),
             resolved_proposal_retention_days: default_resolved_proposal_retention_days(),
             cold_memory_retention_days: 0,
             inactive_pass_retention_days: default_inactive_pass_retention_days(),
@@ -380,6 +388,10 @@ pub struct StoragePruneReport {
     pub pruned_events: u64,
     pub compacted_event_payloads: u64,
     pub pruned_artifacts: u64,
+    #[serde(default)]
+    pub pruned_goals: u64,
+    #[serde(default)]
+    pub pruned_subtasks: u64,
     pub pruned_proposals: u64,
     pub pruned_cold_cards: u64,
     pub pruned_orphan_synapses: u64,
@@ -2027,6 +2039,21 @@ impl SqliteMemoryStore {
         {
             return Err(ErrCode::InvalidPayload);
         }
+        // Never allow an upsert to silently overwrite a subtask owned by a different goal.
+        let existing_goal: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT goal_id FROM goal_subtasks WHERE subtask_id = ?1",
+                params![subtask.subtask_id],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|_| ErrCode::InternalError)?;
+        if let Some(ref prev_goal) = existing_goal
+            && prev_goal != &subtask.goal_id
+        {
+            return Err(ErrCode::InvalidPayload);
+        }
         let depends_json =
             serde_json::to_string(&subtask.depends_on).map_err(|_| ErrCode::InvalidPayload)?;
         let required_caps_json =
@@ -2923,6 +2950,34 @@ impl SqliteMemoryStore {
 
     /// Permanently deletes a goal and all its cascaded `goal_subtasks`, returning `true` if removed.
     pub fn delete_goal(&self, goal_id: &str) -> Result<bool, ErrCode> {
+        let subtask_ids: Vec<String> = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT subtask_id FROM goal_subtasks WHERE goal_id = ?1")
+                .map_err(|_| ErrCode::InternalError)?;
+            stmt.query_map(params![goal_id], |row| row.get::<_, String>(0))
+                .map_err(|_| ErrCode::InternalError)?
+                .filter_map(Result::ok)
+                .collect()
+        };
+        for sid in &subtask_ids {
+            for ns in ["world.subtask_progress", "world.subtask_reviews"] {
+                let _ = self.conn.execute(
+                    "DELETE FROM ext_documents WHERE namespace = ?1 AND doc_key = ?2",
+                    params![ns, sid],
+                );
+            }
+        }
+        for ns in ["world.goal_budgets", "world.followups"] {
+            let _ = self.conn.execute(
+                "DELETE FROM ext_documents WHERE namespace = ?1 AND doc_key = ?2",
+                params![ns, goal_id],
+            );
+        }
+        let _ = self.conn.execute(
+            "DELETE FROM goal_subtasks WHERE goal_id = ?1",
+            params![goal_id],
+        );
         let affected = self
             .conn
             .execute("DELETE FROM goals WHERE goal_id = ?1", params![goal_id])
@@ -3224,21 +3279,38 @@ impl SqliteMemoryStore {
             }
         }
 
-        // 2. Prune aged `world.artifacts` and `world.subtask_progress` docs (skipping active goal keys).
+        // 2. Prune aged `world.artifacts` and `world.subtask_progress` docs (skipping active goal
+        //    keys and pinned living reference artifacts).
         if policy.artifact_retention_days > 0 {
             let cutoff = now_ts.saturating_sub(i64::from(policy.artifact_retention_days) * 86_400);
             for ns in ["world.artifacts", "world.subtask_progress"] {
                 let mut stmt = self
                     .conn
                     .prepare(
-                        "SELECT doc_key FROM ext_documents WHERE namespace = ?1 AND updated_at < ?2",
+                        "SELECT doc_key, data_json FROM ext_documents WHERE namespace = ?1 AND updated_at < ?2",
                     )
                     .map_err(|_| ErrCode::InternalError)?;
                 let keys: Vec<String> = stmt
-                    .query_map(params![ns, cutoff], |row| row.get::<_, String>(0))
+                    .query_map(params![ns, cutoff], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
                     .map_err(|_| ErrCode::InternalError)?
                     .filter_map(Result::ok)
-                    .filter(|k| !protected_artifact_keys.contains(k))
+                    .filter(|(k, raw)| {
+                        if protected_artifact_keys.contains(k) {
+                            return false;
+                        }
+                        if ns == "world.artifacts"
+                            && serde_json::from_str::<serde_json::Value>(raw)
+                                .ok()
+                                .and_then(|v| v.get("pinned").and_then(serde_json::Value::as_bool))
+                                .unwrap_or(false)
+                        {
+                            return false;
+                        }
+                        true
+                    })
+                    .map(|(k, _)| k)
                     .collect();
                 for k in keys {
                     let deleted = self
@@ -3251,6 +3323,62 @@ impl SqliteMemoryStore {
                     report.pruned_artifacts =
                         report.pruned_artifacts.saturating_add(deleted as u64);
                 }
+            }
+        }
+
+        // 2b. Prune aged terminal `goals` (Completed=2, Failed=3, Cancelled=4) together with their
+        //     `goal_subtasks` and auxiliary goal/subtask ext docs so goal tables stay bounded.
+        if policy.completed_goal_retention_days > 0 {
+            let cutoff =
+                now_ts.saturating_sub(i64::from(policy.completed_goal_retention_days) * 86_400);
+            let expired_goals: Vec<String> = {
+                let mut stmt = self
+                    .conn
+                    .prepare(
+                        "SELECT goal_id FROM goals
+                         WHERE status_code IN (2, 3, 4) AND updated_at < ?1",
+                    )
+                    .map_err(|_| ErrCode::InternalError)?;
+                stmt.query_map(params![cutoff], |row| row.get::<_, String>(0))
+                    .map_err(|_| ErrCode::InternalError)?
+                    .filter_map(Result::ok)
+                    .collect()
+            };
+            for gid in expired_goals {
+                let subtask_ids: Vec<String> = {
+                    let mut stmt = self
+                        .conn
+                        .prepare("SELECT subtask_id FROM goal_subtasks WHERE goal_id = ?1")
+                        .map_err(|_| ErrCode::InternalError)?;
+                    stmt.query_map(params![&gid], |row| row.get::<_, String>(0))
+                        .map_err(|_| ErrCode::InternalError)?
+                        .filter_map(Result::ok)
+                        .collect()
+                };
+                for sid in &subtask_ids {
+                    for ns in ["world.subtask_progress", "world.subtask_reviews"] {
+                        let _ = self.conn.execute(
+                            "DELETE FROM ext_documents WHERE namespace = ?1 AND doc_key = ?2",
+                            params![ns, sid],
+                        );
+                    }
+                }
+                for ns in ["world.goal_budgets", "world.followups"] {
+                    let _ = self.conn.execute(
+                        "DELETE FROM ext_documents WHERE namespace = ?1 AND doc_key = ?2",
+                        params![ns, &gid],
+                    );
+                }
+                let del_st = self
+                    .conn
+                    .execute("DELETE FROM goal_subtasks WHERE goal_id = ?1", params![&gid])
+                    .map_err(|_| ErrCode::InternalError)?;
+                report.pruned_subtasks = report.pruned_subtasks.saturating_add(del_st as u64);
+                let del_g = self
+                    .conn
+                    .execute("DELETE FROM goals WHERE goal_id = ?1", params![&gid])
+                    .map_err(|_| ErrCode::InternalError)?;
+                report.pruned_goals = report.pruned_goals.saturating_add(del_g as u64);
             }
         }
 
